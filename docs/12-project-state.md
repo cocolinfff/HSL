@@ -55,8 +55,9 @@ beta pack 已经带上 CoreCLR 载体，但**托管运行时本身仍不可用**
 
 - 内核只允许**匿名页**可执行（RWX 或 RW↔RX），拒绝文件页可执行 → 官方 CoreCLR 的
   两条原生路径（`WXE=0` 请求 RWX、`WXE=1` 用 memfd 翻 RX）都被封死；
-- 目前错误码 `0x800701E7` / `0x8007000E` 已定位到可执行分配器假设，补丁方案与交叉编译
-  施工单在 `docs/08-coreclr-blocker.md`、`docs/09-coreclr-build-handoff.md`。
+- **补丁版 CoreCLR 已构建完成**（`loader/coreclr/ohos-coreclr.patch`，产物在
+  `build/hsl/runtime/native/`，`sts2-beta` pack 已带上 `libclrgc/libhostfxr/libhostpolicy`）；
+  设备验证与后续接入见 `docs/13-coreclr-integration.md`。
 
 因此 beta pack 的作用是：一旦补丁版 `libcoreclr.so` 就绪，直接替换 pack 内文件即可测试
 DLL mod，不需要重装任何东西。

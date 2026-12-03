@@ -1,0 +1,87 @@
+diff --git a/src/coreclr/gc/unix/numasupport.cpp b/src/coreclr/gc/unix/numasupport.cpp
+index 713811a1e..120097ab3 100644
+--- a/src/coreclr/gc/unix/numasupport.cpp
++++ b/src/coreclr/gc/unix/numasupport.cpp
+@@ -53,7 +53,7 @@ static int GetNodeNum(const char* path, bool firstOnly)
+ 
+ void NUMASupportInitialize()
+ {
+-#ifdef TARGET_LINUX
++#if defined(TARGET_LINUX) && !defined(TARGET_LINUX_MUSL)
+     if (syscall(__NR_get_mempolicy, NULL, NULL, 0, 0, 0) < 0 && errno == ENOSYS)
+         return;
+ 
+diff --git a/src/coreclr/minipal/Unix/doublemapping.cpp b/src/coreclr/minipal/Unix/doublemapping.cpp
+index 67d516fb3..17d4ba5d8 100644
+--- a/src/coreclr/minipal/Unix/doublemapping.cpp
++++ b/src/coreclr/minipal/Unix/doublemapping.cpp
+@@ -38,6 +38,15 @@ static const off_t MaxDoubleMappedSize = UINT_MAX;
+ 
+ bool VMToOSInterface::CreateDoubleMemoryMapper(void** pHandle, size_t *pMaxExecutableCodeSize)
+ {
++#ifdef TARGET_LINUX_MUSL
++    // OpenHarmony denies PROT_EXEC on memfd/file-backed mappings (EACCES) while
++    // allowing anonymous RWX; disable double mapping so ExecutableAllocator
++    // always uses anonymous RWX.
++    (void)pHandle;
++    (void)pMaxExecutableCodeSize;
++    (void)MaxDoubleMappedSize;
++    return false;
++#else
+     if (minipal_detect_rosetta())
+     {
+         // Rosetta doesn't support double mapping correctly
+@@ -78,6 +87,7 @@ bool VMToOSInterface::CreateDoubleMemoryMapper(void** pHandle, size_t *pMaxExecu
+ #endif // !TARGET_OSX
+ 
+     return true;
++#endif // TARGET_LINUX_MUSL
+ }
+ 
+ void VMToOSInterface::DestroyDoubleMemoryMapper(void *mapperHandle)
+diff --git a/src/coreclr/pal/src/map/virtual.cpp b/src/coreclr/pal/src/map/virtual.cpp
+index 3145faac5..5012a44cd 100644
+--- a/src/coreclr/pal/src/map/virtual.cpp
++++ b/src/coreclr/pal/src/map/virtual.cpp
+@@ -720,6 +720,12 @@ VIRTUALCommitMemory(
+     // Commit the pages
+     if (mprotect((void *) StartBoundary, MemSize, nProtect) != 0)
+     {
++        fprintf(stderr,
++                "[pal-ohos] VIRTUALCommitMemory mprotect FAILED addr=%p size=0x%zx nProtect=%d flProtect=0x%x flAlloc=0x%x region=%p regionAlloc=0x%x errno=%d(%s)\n",
++                (void *)StartBoundary, (size_t)MemSize, nProtect, (unsigned)flProtect, (unsigned)flAllocationType,
++                (void *)pInformation, pInformation ? (unsigned)pInformation->allocationType : 0u,
++                errno, strerror(errno));
++        fflush(stderr);
+         ERROR("mprotect() failed! Error(%d)=%s\n", errno, strerror(errno));
+         goto error;
+     }
+@@ -1210,6 +1216,12 @@ VirtualProtect(
+     }
+     else
+     {
++        fprintf(stderr,
++                "[pal-ohos] VirtualProtect mprotect FAILED addr=%p size=0x%zx flNewProtect=0x%x entry=%p entryAlloc=0x%x errno=%d(%s)\n",
++                (void *)StartBoundary, (size_t)MemSize, (unsigned)flNewProtect,
++                (void *)pEntry, pEntry ? (unsigned)pEntry->allocationType : 0u,
++                errno, strerror(errno));
++        fflush(stderr);
+         ERROR( "%s\n", strerror( errno ) );
+         if ( errno == EINVAL )
+         {
+diff --git a/src/coreclr/vm/threads.h b/src/coreclr/vm/threads.h
+index 562b97b68..483ecc9f4 100644
+--- a/src/coreclr/vm/threads.h
++++ b/src/coreclr/vm/threads.h
+@@ -5668,7 +5668,10 @@ inline BOOL IsWriteBarrierCopyEnabled()
+ #ifdef DACCESS_COMPILE
+     return FALSE;
+ #else // DACCESS_COMPILE
+-#ifdef HOST_OSX
++#if defined(HOST_OSX) || defined(TARGET_LINUX_MUSL)
++    // OpenHarmony (using linux-musl ABI) denies mprotect(RWX) on file-backed
++    // libcoreclr .text (EINVAL) while allowing anonymous RWX; copy the write
++    // barrier into ExecutableAllocator memory just like macOS.
+     return TRUE;
+ #else
+     return ExecutableAllocator::IsWXORXEnabled();

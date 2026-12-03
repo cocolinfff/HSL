@@ -44,7 +44,10 @@ ENGINE_LIBS = [
     "libspine_godot.android.template_release.arm64.so",
 ]
 CORE_LIBS = [
-    "libcoreclr.so", "libclrjit.so", "libSystem.Native.so",
+    # Patched build, see loader/coreclr/README.md.
+    "libcoreclr.so", "libclrjit.so", "libclrgc.so", "libclrgcexp.so",
+    "libhostfxr.so", "libhostpolicy.so",
+    "libSystem.Native.so",
     "libSystem.Globalization.Native.so",
     "libSystem.Security.Cryptography.Native.OpenSsl.so",
     "libSystem.IO.Compression.Native.so",

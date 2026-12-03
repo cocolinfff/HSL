@@ -26,7 +26,8 @@
 | `00-feasibility.md` | 阶段 0 可行性结论（历史，仍可作为背景） |
 | `07-coreclr-probe.md` | 探针 App 的构建/运行、`probe.cfg` 与 `--ps probeEnv` 参数通道、日志判读 |
 | `08-coreclr-blocker.md` | 真机实测的映射能力矩阵、两个错误码的成因、`get_mempolicy`/`membarrier` 结论 |
-| `09-coreclr-build-handoff.md` | 给 Linux 侧 agent 的交接：WSL 环境、已踩的坑、PAL 补丁方案、验收标准 |
+| `09-coreclr-build-handoff.md` | 给 Linux 侧 agent 的交接：WSL 环境、已踩的坑、PAL 补丁方案、验收标准（**已完成**） |
+| `13-coreclr-integration.md` | 补丁版 CoreCLR 已就绪；从“能初始化”到“DLL mod 可用”的剩余五个阶段 |
 
 ## 其它
 
