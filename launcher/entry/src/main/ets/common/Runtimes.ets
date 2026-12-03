@@ -119,7 +119,7 @@ export function detectChannel(ch: RuntimeChannel): void {
   }
   // Detection can be refused on non-system apps; fall back to our own record.
   try {
-    const meta = fs.readTextSync(runtimesRoot() + '/' + ch.channel + '/installed.json');
+    const meta = stripBom(fs.readTextSync(runtimesRoot() + '/' + ch.channel + '/installed.json'));
     const parsed = JSON.parse(meta) as RuntimeRecord;
     if (parsed.versionName !== undefined && parsed.versionName.length > 0) {
       ch.installed = true;
@@ -205,6 +205,10 @@ async function unzip(zipPath: string, outDir: string): Promise<void> {
   await zlib.decompressFile(zipPath, outDir);
 }
 
+function stripBom(raw: string): string {
+  return raw.length > 0 && raw.charCodeAt(0) === 0xFEFF ? raw.substring(1) : raw;
+}
+
 function readText(path: string): string {
   try {
     const stat = fs.statSync(path);
@@ -215,7 +219,7 @@ function readText(path: string): string {
     } finally {
       fs.closeSync(rd);
     }
-    return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+    return stripBom(util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf)));
   } catch (e) {
     return '';
   }

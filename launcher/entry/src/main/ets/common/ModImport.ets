@@ -166,14 +166,30 @@ function writeText(path: string, text: string): boolean {
   }
 }
 
+// Windows editors (and most STS2 mod authors) save manifests as UTF-8 *with
+// BOM*; JSON.parse() rejects the leading U+FEFF, which used to make a perfectly
+// good BaseLib.json / LexNinja2.json look "manifest-less" - and the importer then
+// replaced it with a stub, dropping dependencies/affects_gameplay.
+function stripBom(raw: string): string {
+  return raw.length > 0 && raw.charCodeAt(0) === 0xFEFF ? raw.substring(1) : raw;
+}
+
 function readJson(path: string): Record<string, Object> | undefined {
+  let raw: string = '';
   try {
-    const raw: string = fs.readTextSync(path);
-    if (raw.length === 0) {
-      return undefined;
-    }
+    raw = fs.readTextSync(path);
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'readJson open failed %{public}s: %{public}s', path, JSON.stringify(e));
+    return undefined;
+  }
+  raw = stripBom(raw);
+  if (raw.length === 0) {
+    return undefined;
+  }
+  try {
     return JSON.parse(raw) as Record<string, Object>;
   } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'readJson failed %{public}s: %{public}s', path, JSON.stringify(e));
     return undefined;
   }
 }
@@ -534,13 +550,43 @@ function normalizedManifest(mod: DetectedMod, original: Record<string, Object> |
   }
   doc['id'] = mod.id;
   doc['name'] = mod.name;
-  doc['version'] = mod.version;
+  // Never downgrade a real version to '': the original manifest is the source of
+  // truth for anything we did not have to repair.
+  if (mod.version.length > 0) {
+    doc['version'] = mod.version;
+  }
   doc['has_pck'] = mod.hasPck;
   doc['has_dll'] = mod.hasDll;
   if (mod.hasPck) {
     doc['pck_name'] = mod.id + '.pck';
   }
+  // dependencies / affects_gameplay / min_game_version / author / ... are copied
+  // verbatim above via Object.keys(original) and deliberately never touched.
   return JSON.stringify(doc, null, 2);
+}
+
+// The manifest exists on disk but cannot be parsed. Overwriting it with a stub
+// would silently erase `dependencies` / `affects_gameplay` (which reorders mod
+// loading and breaks multiplayer matching), so keep the bytes and tell the user.
+// Keep a manifest verbatim, but drop the BOM so Godot's JSON parser and the
+// game's ModManager both read it cleanly.
+function writeManifestVerbatim(srcPath: string, dstPath: string): boolean {
+  try {
+    writeText(dstPath, stripBom(fs.readTextSync(srcPath)));
+    return true;
+  } catch (e) {
+    hilog.error(DOMAIN, TAG, 'keep manifest failed %{public}s: %{public}s',
+      srcPath, JSON.stringify(e));
+    return false;
+  }
+}
+
+function notePreservedManifest(mod: DetectedMod): void {
+  const note: string = '清单 JSON 解析失败，已保留原文件';
+  if (!mod.repairs.includes(note)) {
+    mod.repairs.push(note);
+  }
+  hilog.warn(DOMAIN, TAG, 'keeping unparsable manifest for %{public}s', mod.id);
 }
 
 function rootFileWithStem(dir: string, stem: string, ext: string): string {
@@ -591,7 +637,14 @@ export function installMod(mod: DetectedMod, instanceId: string): string {
         hilog.error(DOMAIN, TAG, 'flat copy failed %{public}s', pck);
       }
     }
-    writeText(dstJson, normalizedManifest(mod, original));
+    if (mod.manifest.length > 0 && original === undefined) {
+      // Unparsable manifest: keep its text verbatim (BOM dropped) instead of
+      // synthesising a stub that would drop its dependencies.
+      writeManifestVerbatim(mod.sourceDir + '/' + mod.manifest, dstJson);
+      notePreservedManifest(mod);
+    } else {
+      writeText(dstJson, normalizedManifest(mod, original));
+    }
     // A previous install at the same id may also exist as a directory.
     if (isDir(modsRoot + '/' + mod.id) && !mod.hasDll) {
       removeTree(modsRoot + '/' + mod.id);
@@ -656,7 +709,14 @@ export function installMod(mod: DetectedMod, instanceId: string): string {
   // (loader mods reference `mod_manifest.json` in their own docs), else
   // `<id>.json`. Two manifests in one folder would register the mod twice.
   const manifestOut: string = mod.manifest.length > 0 ? mod.manifest : (mod.id + '.json');
-  writeText(target + '/' + manifestOut, normalizedManifest(mod, original));
+  if (mod.manifest.length > 0 && original === undefined) {
+    // copyTree() already placed the original bytes in the target directory;
+    // rewrite just to drop the BOM so every parser downstream accepts it.
+    writeManifestVerbatim(target + '/' + manifestOut, target + '/' + manifestOut);
+    notePreservedManifest(mod);
+  } else {
+    writeText(target + '/' + manifestOut, normalizedManifest(mod, original));
+  }
   removeTree(offRoot + '/' + mod.dirName);
   return mod.dirName;
 }

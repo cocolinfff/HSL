@@ -423,12 +423,19 @@ function writeText(path: string, text: string): void {
   fs.renameSync(tmp, path);
 }
 
+// UTF-8 BOM. Windows-authored manifests and configs carry it, and JSON.parse()
+// rejects the leading U+FEFF - every JSON reader in the launcher goes through
+// readText()/stripBom() so a BOM can never blank out metadata.
+function stripBom(raw: string): string {
+  return raw.length > 0 && raw.charCodeAt(0) === 0xFEFF ? raw.substring(1) : raw;
+}
+
 function readText(path: string): string {
   try {
     if (!exists(path)) {
       return '';
     }
-    return fs.readTextSync(path);
+    return stripBom(fs.readTextSync(path));
   } catch (e) {
     return '';
   }
@@ -567,7 +574,7 @@ export function resolveVersionPck(versionId: string): string {
   // Legacy: the shared launch cache may already hold this version's PCK
   // (written before sandbox-per-version storage). Match by size.
   try {
-    const metaTxt = fs.readTextSync(versionDir(versionId) + '/meta.json');
+    const metaTxt = stripBom(fs.readTextSync(versionDir(versionId) + '/meta.json'));
     const meta = JSON.parse(metaTxt) as VersionMeta;
     const cache = '/data/storage/el2/base/files/games/dev/game.pck';
     if (fs.statSync(cache).size === meta.pckBytes) {

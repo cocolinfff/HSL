@@ -70,9 +70,13 @@ function writeText(path: string, text: string): void {
   }
 }
 
+function stripBom(raw: string): string {
+  return raw.length > 0 && raw.charCodeAt(0) === 0xFEFF ? raw.substring(1) : raw;
+}
+
 function readText(path: string): string {
   try {
-    return exists(path) ? fs.readTextSync(path) : '';
+    return exists(path) ? stripBom(fs.readTextSync(path)) : '';
   } catch (e) {
     return '';
   }
