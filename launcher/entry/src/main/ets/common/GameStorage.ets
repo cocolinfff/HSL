@@ -1,6 +1,7 @@
 import { common, abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
 import { Environment, fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { ProgressCallback, formatBytes, formatSpeed } from './Theme';
 
 // One user-visible data root, following AMCL's GameStorage:
 //   tablet/2in1: Environment.getUserDownloadDir() -> <Download>/HSL
@@ -181,8 +182,69 @@ export function isCacheSyncedFor(srcPck: string, versionId: string): boolean {
   }
 }
 
+// Streams a file in 4 MiB async chunks so large PCK copies report smooth
+// progress and speed instead of blocking without feedback. Accepts either a
+// filesystem path or a file:// URI (e.g. from drag-and-drop / DocumentPicker).
+export async function copyFileWithProgress(
+  srcPathOrUri: string,
+  dstPath: string,
+  phase: string,
+  onProgress?: ProgressCallback
+): Promise<number> {
+  const srcFile: fs.File = fs.openSync(srcPathOrUri, fs.OpenMode.READ_ONLY);
+  let totalSize: number = 0;
+  try {
+    totalSize = fs.statSync(srcFile.fd).size;
+  } catch (e) {
+    try {
+      totalSize = fs.statSync(srcPathOrUri).size;
+    } catch (e2) {
+      totalSize = 0;
+    }
+  }
+  const dstFile: fs.File = fs.openSync(dstPath,
+    fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+  const chunkSize: number = 4 * 1024 * 1024;
+  const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
+  let copied: number = 0;
+  const startMs: number = Date.now();
+  let lastEmitMs: number = 0;
+  try {
+    if (onProgress !== undefined) {
+      onProgress({
+        phase: phase,
+        detail: totalSize > 0 ? ('0 MB / ' + formatBytes(totalSize)) : '准备复制…',
+        percent: totalSize > 0 ? 0 : -1
+      });
+    }
+    while (true) {
+      const n: number = await fs.read(srcFile.fd, buf, { offset: copied, length: chunkSize });
+      if (n <= 0) {
+        break;
+      }
+      await fs.write(dstFile.fd, buf, { offset: copied, length: n });
+      copied += n;
+      const now: number = Date.now();
+      if (onProgress !== undefined && (now - lastEmitMs >= 100 || (totalSize > 0 && copied >= totalSize))) {
+        lastEmitMs = now;
+        const elapsedSec: number = Math.max(0.05, (now - startMs) / 1000);
+        const spd: string = formatSpeed(copied / elapsedSec);
+        const pct: number = totalSize > 0 ? Math.min(100, Math.round((copied / totalSize) * 100)) : -1;
+        const detail: string = totalSize > 0
+          ? (formatBytes(copied) + ' / ' + formatBytes(totalSize) + (spd.length > 0 ? (' · ' + spd) : ''))
+          : (formatBytes(copied) + (spd.length > 0 ? (' · ' + spd) : ''));
+        onProgress({ phase: phase, detail: detail, percent: pct });
+      }
+    }
+  } finally {
+    try { fs.closeSync(srcFile.fd); } catch (e) { }
+    try { fs.closeSync(dstFile.fd); } catch (e) { }
+  }
+  return copied;
+}
+
 export async function ensureGameCacheFor(srcPck: string, versionId: string,
-  onStep?: (msg: string) => void): Promise<boolean> {
+  onStep?: (msg: string) => void, onProgress?: ProgressCallback): Promise<boolean> {
   try {
     if (srcPck.length === 0) {
       return false;
@@ -204,11 +266,15 @@ export async function ensureGameCacheFor(srcPck: string, versionId: string,
     } catch (e) {
     }
     if (onStep !== undefined) {
-      onStep('同步游戏缓存 ' + (sSize / 1e9).toFixed(2) + ' GB…');
+      onStep('同步运行缓存 ' + formatBytes(sSize) + '…');
     }
     hilog.info(DOMAIN, TAG, 'caching %{public}s (%{public}d bytes) -> %{public}s',
       srcPck, sSize, GAME_CACHE);
-    await fs.copyFile(srcPck, GAME_CACHE);
+    const copied: number = await copyFileWithProgress(srcPck, GAME_CACHE, '同步运行缓存', onProgress);
+    if (copied !== sSize) {
+      hilog.error(DOMAIN, TAG, 'cache size mismatch: %{public}d != %{public}d', copied, sSize);
+      return false;
+    }
     writeMarker(versionId + ':' + sSize.toString());
     hilog.info(DOMAIN, TAG, 'cache done');
     return true;
@@ -219,7 +285,16 @@ export async function ensureGameCacheFor(srcPck: string, versionId: string,
 }
 
 export function publishMods(instanceId: string, enabledMods?: string[]): number {
-  const src: string = storageRoot() + '/instances/' + instanceId + '/mods';
+  const flatSrc: string = storageRoot() + '/mods';
+  const legacySrc: string = storageRoot() + '/instances/' + instanceId + '/mods';
+  let src: string = flatSrc;
+  try {
+    if (fs.listFileSync(flatSrc).length === 0 && fs.listFileSync(legacySrc).length > 0) {
+      src = legacySrc;
+    }
+  } catch (e) {
+    src = flatSrc;
+  }
   try {
     fs.mkdirSync(MODS_CACHE, true);
   } catch (e) {

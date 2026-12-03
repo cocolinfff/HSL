@@ -1,14 +1,15 @@
 import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { storeInit, filesDir } from '../common/Store';
+import { storeInit, resolveLogFile } from '../common/Store';
 import {
-  BG_ROOT, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_HI,
-  FG, FG_SUB, DIM, ACCENT, BTN_SEC, ERR, ERR_SOFT, OK, OK_SOFT, formatBytes
+  BG_ROOT, BG_TOP_GLOW, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_HI,
+  FG, FG_SUB, DIM, ACCENT, BTN_SEC, ERR, formatBytes
 } from '../common/Theme';
 
 interface LogFile {
   name: string;
+  path: string;
   size: number;
   isCrash: boolean;
 }
@@ -34,17 +35,12 @@ struct Logs {
     const out: LogFile[] = [];
     for (let i = 0; i < NAMES.length; i++) {
       try {
-        const p: string = filesDir() + '/' + NAMES[i];
-        let ok: boolean = false;
-        try {
-          fs.statSync(p);
-          ok = true;
-        } catch (e) {
-        }
-        if (ok) {
+        const p: string = resolveLogFile(NAMES[i]);
+        if (p.length > 0) {
           const sz: number = fs.statSync(p).size;
           out.push({
             name: NAMES[i],
+            path: p,
             size: sz,
             isCrash: NAMES[i].startsWith('crash.txt') && sz > 0
           });
@@ -63,45 +59,46 @@ struct Logs {
   private open(name: string): void {
     this.current = name;
     try {
-      const p: string = filesDir() + '/' + name;
+      const p: string = resolveLogFile(name);
+      if (p.length === 0) {
+        this.content = '';
+        this.note = '文件不存在';
+        return;
+      }
       const text: string = fs.readTextSync(p);
       const limit: number = 48000;
       this.content = text.length > limit ? ('…(仅显示最后 48 KB)\n' + text.slice(text.length - limit)) : text;
       this.note = '';
     } catch (e) {
       this.content = '';
-      this.note = '读取失败: ' + JSON.stringify(e);
+      this.note = '读取失败';
     }
   }
 
   build() {
     Column() {
       Row() {
-        Column() {
-          Text('运行与崩溃日志').fontSize(20).fontColor(FG).fontWeight(FontWeight.Bold)
-          Text('查看 :game 进程输出的 stdout / stderr / crash.txt 诊断记录').fontSize(12).fontColor(DIM).margin({ top: 2 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-
+        Text('运行日志').fontSize(18).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
         Row({ space: 8 }) {
           Button('刷新', { type: ButtonType.Normal })
-            .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
+            .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
             .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
             .onClick(() => this.refresh())
-          Button('返回启动器', { type: ButtonType.Normal })
-            .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
+          Button('返回', { type: ButtonType.Normal })
+            .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
             .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
             .onClick(() => router.back())
         }
       }
       .width('100%')
-      .height(62)
+      .height(56)
       .padding({ left: 20, right: 20 })
       .backgroundColor(BG_DOCK)
       .border({ width: { bottom: 1 }, color: BORDER })
 
       Row({ space: 14 }) {
         Column({ space: 4 }) {
-          Text('日志文件 (' + this.files.length.toString() + ')')
+          Text('文件 (' + this.files.length.toString() + ')')
             .fontSize(12).fontColor(DIM).padding({ left: 8, top: 6, bottom: 6 })
           ForEach(this.files, (f: LogFile) => {
             Row() {
@@ -109,14 +106,14 @@ struct Logs {
                 Circle({ width: 6, height: 6 }).fill(ERR).margin({ right: 6 })
               }
               Text(f.name)
-                .fontSize(13)
+                .fontSize(12)
                 .fontColor(f.name === this.current ? ACCENT : (f.isCrash ? ERR : FG))
                 .fontWeight(f.name === this.current ? FontWeight.Bold : FontWeight.Normal)
                 .layoutWeight(1)
-              Text(formatBytes(f.size)).fontSize(11).fontColor(DIM)
+              Text(formatBytes(f.size)).fontSize(10).fontColor(DIM)
             }
             .width('100%')
-            .padding({ top: 10, bottom: 10, left: 10, right: 10 })
+            .padding({ top: 9, bottom: 9, left: 10, right: 10 })
             .backgroundColor(f.name === this.current ? BG_CARD_ALT : Color.Transparent)
             .border({ width: 1, color: f.name === this.current ? BORDER_HI : Color.Transparent })
             .borderRadius(8)
@@ -124,11 +121,10 @@ struct Logs {
           }, (f: LogFile) => f.name + '_' + f.size.toString())
 
           if (this.files.length === 0) {
-            Text('还没有日志文件。请先启动一次游戏后再回来查看。')
-              .fontSize(12).fontColor(DIM).padding(10).lineHeight(18)
+            Text('暂无日志').fontSize(12).fontColor(DIM).padding(10)
           }
         }
-        .width(250)
+        .width(236)
         .height('100%')
         .padding(10)
         .borderRadius(14)
@@ -139,7 +135,7 @@ struct Logs {
         Column() {
           if (this.current.length === 0) {
             Column() {
-              Text('选择左侧日志文件查看详细输出').fontSize(13).fontColor(DIM)
+              Text('选择左侧文件查看日志').fontSize(13).fontColor(DIM)
             }.width('100%').height('100%').justifyContent(FlexAlign.Center)
           } else {
             Row() {
@@ -148,7 +144,7 @@ struct Logs {
             }.width('100%').margin({ bottom: 8 })
 
             Scroll() {
-              Text(this.content.length > 0 ? this.content : '(空文件)')
+              Text(this.content.length > 0 ? this.content : '(空)')
                 .fontSize(11)
                 .fontColor(FG_SUB)
                 .fontFamily('monospace')
@@ -184,6 +180,9 @@ struct Logs {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(BG_ROOT)
+    .linearGradient({
+      angle: 180,
+      colors: [[BG_TOP_GLOW, 0.0], [BG_ROOT, 0.35], [BG_ROOT, 1.0]]
+    })
   }
 }

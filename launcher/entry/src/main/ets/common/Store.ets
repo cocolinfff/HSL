@@ -1,8 +1,10 @@
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import {
-  storageRoot, publishMods, ensureGameCacheFor, isCacheSyncedFor, GAME_CACHE
+  storageRoot, publishMods, ensureGameCacheFor, isCacheSyncedFor,
+  copyFileWithProgress, GAME_CACHE
 } from './GameStorage';
 import { applyConsole } from './Console';
+import { ProgressCallback, formatBytes } from './Theme';
 
 // One JSON file per version / instance. No database: the state is tiny, the
 // payload is huge, and a readable tree beats an opaque store when debugging
@@ -60,6 +62,9 @@ export interface LauncherSettings {
   defaultRenderScale: number;
   confirmBeforeDelete: boolean;
   showTechnicalPaths: boolean;
+  installSource: string; // 'auto' | 'cdn' | 'github' | 'custom'
+  customRuntimeUrl: string;
+  customDietUrl: string;
 }
 
 const TAG: string = 'HSLStore';
@@ -79,9 +84,10 @@ export function storeInit(sandboxFilesDir: string): void {
   FILES = root.length > 0 ? root : SANDBOX + '/HSL';
   mkdirp(FILES);
   mkdirp(versionsDir());
-  mkdirp(instancesDir());
-  mkdirp(activeDir());
+  mkdirp(modsDir());
+  mkdirp(inboxDir());
   mkdirp(SANDBOX + '/games');
+  migrateLegacyLayout();
   // Drop stale extraction dirs from interrupted imports.
   const tmp: string = SANDBOX + '/import-tmp';
   try {
@@ -92,6 +98,45 @@ export function storeInit(sandboxFilesDir: string): void {
   } catch (e) {
   }
   console.info(TAG, 'layout public=' + FILES + ' sandbox=' + SANDBOX);
+}
+
+// Migrates older Download/HSL/instances/<id>/mods into flat Download/HSL/mods
+// and removes empty obsolete folders (such as active/) without data loss.
+function migrateLegacyLayout(): void {
+  const legacyInstances: string = FILES + '/instances';
+  if (exists(legacyInstances)) {
+    const dirs: string[] = listDirs(legacyInstances);
+    const dstMods: string = modsDir();
+    for (let i = 0; i < dirs.length; i++) {
+      const srcMods: string = legacyInstances + '/' + dirs[i] + '/mods';
+      if (!exists(srcMods)) {
+        continue;
+      }
+      try {
+        const names: string[] = fs.listFileSync(srcMods);
+        for (let j = 0; j < names.length; j++) {
+          const dst: string = dstMods + '/' + names[j];
+          if (!exists(dst)) {
+            try {
+              fs.copyFileSync(srcMods + '/' + names[j], dst);
+            } catch (ce) {
+            }
+          }
+        }
+      } catch (e) {
+      }
+    }
+  }
+  const legacyActive: string = FILES + '/active';
+  if (exists(legacyActive)) {
+    try {
+      const items: string[] = fs.listFileSync(legacyActive);
+      if (items.length === 0) {
+        fs.rmdirSync(legacyActive);
+      }
+    } catch (e) {
+    }
+  }
 }
 
 export function removeTree(path: string): void {
@@ -131,12 +176,20 @@ export function sandboxPck(id: string): string {
   return sandboxVersionDir(id) + '/game.pck';
 }
 
+export function modsDir(): string {
+  return FILES + '/mods';
+}
+
+export function inboxDir(): string {
+  return FILES + '/inbox';
+}
+
 export function instancesDir(): string {
-  return FILES + '/instances';
+  return SANDBOX + '/profiles';
 }
 
 export function activeDir(): string {
-  return FILES + '/active';
+  return SANDBOX + '/active';
 }
 
 export function activePck(): string {
@@ -152,7 +205,7 @@ export function instanceDir(id: string): string {
 }
 
 export function settingsFilePath(): string {
-  return FILES + '/settings.json';
+  return FILES + '/config.json';
 }
 
 // accessSync returns a boolean on this API level and may also throw on some
@@ -227,13 +280,19 @@ export function defaultLauncherSettings(): LauncherSettings {
     selectedInstanceId: '',
     defaultRenderScale: 0.75,
     confirmBeforeDelete: true,
-    showTechnicalPaths: false
+    showTechnicalPaths: false,
+    installSource: 'auto',
+    customRuntimeUrl: '',
+    customDietUrl: ''
   };
 }
 
 export function loadLauncherSettings(): LauncherSettings {
   const def: LauncherSettings = defaultLauncherSettings();
-  const raw: string = readText(settingsFilePath());
+  let raw: string = readText(settingsFilePath());
+  if (raw.length === 0) {
+    raw = readText(FILES + '/settings.json');
+  }
   if (raw.length === 0) {
     return def;
   }
@@ -243,11 +302,26 @@ export function loadLauncherSettings(): LauncherSettings {
       selectedInstanceId: typeof parsed.selectedInstanceId === 'string' ? parsed.selectedInstanceId : def.selectedInstanceId,
       defaultRenderScale: typeof parsed.defaultRenderScale === 'number' ? parsed.defaultRenderScale : def.defaultRenderScale,
       confirmBeforeDelete: typeof parsed.confirmBeforeDelete === 'boolean' ? parsed.confirmBeforeDelete : def.confirmBeforeDelete,
-      showTechnicalPaths: typeof parsed.showTechnicalPaths === 'boolean' ? parsed.showTechnicalPaths : def.showTechnicalPaths
+      showTechnicalPaths: typeof parsed.showTechnicalPaths === 'boolean' ? parsed.showTechnicalPaths : def.showTechnicalPaths,
+      installSource: typeof parsed.installSource === 'string' ? parsed.installSource : def.installSource,
+      customRuntimeUrl: typeof parsed.customRuntimeUrl === 'string' ? parsed.customRuntimeUrl : def.customRuntimeUrl,
+      customDietUrl: typeof parsed.customDietUrl === 'string' ? parsed.customDietUrl : def.customDietUrl
     };
   } catch (e) {
     return def;
   }
+}
+
+export function resolveLogFile(name: string): string {
+  const inSandbox: string = SANDBOX + '/' + name;
+  if (exists(inSandbox)) {
+    return inSandbox;
+  }
+  const inFiles: string = FILES + '/' + name;
+  if (exists(inFiles)) {
+    return inFiles;
+  }
+  return '';
 }
 
 export function saveLauncherSettings(settings: LauncherSettings): void {
@@ -421,9 +495,40 @@ export function ensureDevActive(): boolean {
 
 // --- instances ----------------------------------------------------------
 
+function makeReadableVersionId(displayName: string): string {
+  const lower: string = displayName.toLowerCase();
+  const base: string = lower.indexOf('diet') >= 0 ? 'sts2-diet' : 'sts2';
+  if (!exists(versionDir(base)) && !exists(sandboxVersionDir(base))) {
+    return base;
+  }
+  for (let i = 2; i < 100; i++) {
+    const cand: string = base + '-' + i.toString();
+    if (!exists(versionDir(cand)) && !exists(sandboxVersionDir(cand))) {
+      return cand;
+    }
+  }
+  return newId('v');
+}
+
 export function listInstances(): InstanceMeta[] {
   const out: InstanceMeta[] = [];
-  const dirs: string[] = listDirs(instancesDir());
+  mkdirp(instancesDir());
+  let dirs: string[] = listDirs(instancesDir());
+  // Migrate legacy Download/HSL/instances/<id>/instance.json on first load
+  if (dirs.length === 0 && exists(FILES + '/instances')) {
+    const legacyDirs: string[] = listDirs(FILES + '/instances');
+    for (let i = 0; i < legacyDirs.length; i++) {
+      const legacyJson: string = readText(FILES + '/instances/' + legacyDirs[i] + '/instance.json');
+      if (legacyJson.length > 0) {
+        try {
+          const parsed = JSON.parse(legacyJson) as InstanceMeta;
+          saveInstance(parsed);
+        } catch (e) {
+        }
+      }
+    }
+    dirs = listDirs(instancesDir());
+  }
   for (let i = 0; i < dirs.length; i++) {
     const raw: string = readText(instanceDir(dirs[i]) + '/instance.json');
     if (raw.length === 0) {
@@ -464,7 +569,7 @@ export function findInstance(id: string): InstanceMeta | undefined {
 
 export function saveInstance(instance: InstanceMeta): void {
   mkdirp(instanceDir(instance.id));
-  mkdirp(instanceDir(instance.id) + '/mods');
+  mkdirp(modsDir());
   writeText(instanceDir(instance.id) + '/instance.json', JSON.stringify(instance, null, 2));
 }
 
@@ -539,8 +644,8 @@ export function touchInstance(id: string): void {
 
 // --- mods ---------------------------------------------------------------
 
-export function listModFiles(instanceId: string): string[] {
-  const dir: string = instanceDir(instanceId) + '/mods';
+export function listModFiles(_instanceId?: string): string[] {
+  const dir: string = modsDir();
   mkdirp(dir);
   const out: string[] = [];
   try {
@@ -557,7 +662,7 @@ export function listModFiles(instanceId: string): string[] {
 }
 
 export function listInstanceMods(instance: InstanceMeta): ModEntry[] {
-  const dir: string = instanceDir(instance.id) + '/mods';
+  const dir: string = modsDir();
   const files: string[] = listModFiles(instance.id);
   const out: ModEntry[] = [];
   for (let i = 0; i < files.length; i++) {
@@ -620,8 +725,8 @@ export function listInstanceMods(instance: InstanceMeta): ModEntry[] {
   return out;
 }
 
-export function importMod(instanceId: string, srcPath: string, fileName: string): void {
-  const dir: string = instanceDir(instanceId) + '/mods';
+export function importMod(_instanceId: string, srcPath: string, fileName: string): void {
+  const dir: string = modsDir();
   mkdirp(dir);
   try {
     fs.copyFileSync(srcPath, dir + '/' + fileName);
@@ -630,8 +735,8 @@ export function importMod(instanceId: string, srcPath: string, fileName: string)
   }
 }
 
-export async function importModUri(instanceId: string, uri: string): Promise<string> {
-  const dir: string = instanceDir(instanceId) + '/mods';
+export async function importModUri(_instanceId: string, uri: string): Promise<string> {
+  const dir: string = modsDir();
   mkdirp(dir);
   const fu = new fileUri.FileUri(uri);
   const name: string = fu.name;
@@ -651,10 +756,10 @@ export async function importModUri(instanceId: string, uri: string): Promise<str
 }
 
 // Imports a Workshop-style mod folder (flat: <name>.pck + <name>.json) into
-// the instance. Extra files (readme, dll) are copied too, so the manifest and
-// pack stay next to each other as the engine loader expects.
-export async function importModFolderUri(instanceId: string, uri: string): Promise<string[]> {
-  const dir: string = instanceDir(instanceId) + '/mods';
+// Download/HSL/mods/. Extra files (readme, dll) are copied too, so the manifest
+// and pack stay next to each other as the engine loader expects.
+export async function importModFolderUri(_instanceId: string, uri: string): Promise<string[]> {
+  const dir: string = modsDir();
   mkdirp(dir);
   const src: string = new fileUri.FileUri(uri).path;
   const names: string[] = fs.listFileSync(src);
@@ -676,8 +781,8 @@ export async function importModFolderUri(instanceId: string, uri: string): Promi
   return copied;
 }
 
-export function deleteModFile(instanceId: string, fileName: string): void {
-  const dir: string = instanceDir(instanceId) + '/mods';
+export function deleteModFile(_instanceId: string, fileName: string): void {
+  const dir: string = modsDir();
   try {
     fs.unlinkSync(dir + '/' + fileName);
   } catch (e) {
@@ -701,15 +806,36 @@ export interface ImportResult {
   version?: VersionMeta;
 }
 
+export function findGamePckInDir(dir: string): string {
+  const exact: string[] = ['SlayTheSpire2.pck', 'SlayTheSpire2.diet.pck'];
+  for (let i = 0; i < exact.length; i++) {
+    const p: string = dir + '/' + exact[i];
+    if (exists(p)) {
+      return p;
+    }
+  }
+  try {
+    const names: string[] = fs.listFileSync(dir);
+    for (let i = 0; i < names.length; i++) {
+      const lower: string = names[i].toLowerCase();
+      if (lower.endsWith('.pck') && lower.indexOf('slaythespire2') >= 0) {
+        return dir + '/' + names[i];
+      }
+    }
+  } catch (e) {
+  }
+  return '';
+}
+
 export function locateGameRoot(root: string): string {
-  if (exists(root + '/SlayTheSpire2.pck')) {
+  if (findGamePckInDir(root).length > 0) {
     return root;
   }
   const names: string[] = fs.listFileSync(root);
   for (let i = 0; i < names.length; i++) {
     const p: string = root + '/' + names[i];
     try {
-      if (fs.statSync(p).isDirectory() && exists(p + '/SlayTheSpire2.pck')) {
+      if (fs.statSync(p).isDirectory() && findGamePckInDir(p).length > 0) {
         return p;
       }
     } catch (e) {
@@ -719,7 +845,7 @@ export function locateGameRoot(root: string): string {
 }
 
 export async function importGameFolder(srcRoot: string, displayName: string,
-  onStep: (msg: string) => void): Promise<ImportResult> {
+  onStep: (msg: string) => void, onProgress?: ProgressCallback): Promise<ImportResult> {
   let root: string = '';
   try {
     root = locateGameRoot(srcRoot);
@@ -730,34 +856,33 @@ export async function importGameFolder(srcRoot: string, displayName: string,
     return { ok: false, message: '目录里没有 SlayTheSpire2.pck' };
   }
 
-  const id: string = newId('v');
+  const pckSrc: string = findGamePckInDir(root);
+  if (pckSrc.length === 0) {
+    return { ok: false, message: '目录里没有 SlayTheSpire2.pck' };
+  }
+
+  const id: string = makeReadableVersionId(displayName);
   const dir: string = versionDir(id);
   mkdirp(dir);
   const pckDst: string = sandboxPck(id);
   mkdirp(sandboxVersionDir(id));
 
-  const pckSrc: string = root + '/SlayTheSpire2.pck';
   let pckBytes: number = 0;
   try {
     pckBytes = fs.statSync(pckSrc).size;
   } catch (e) {
   }
-  onStep('复制游戏数据 ' + (pckBytes / 1e9).toFixed(2) + ' GB …');
+  onStep('复制游戏本体 ' + formatBytes(pckBytes) + '…');
   try {
-    await fs.copyFile(pckSrc, pckDst);
+    const copied: number = await copyFileWithProgress(pckSrc, pckDst, '导入游戏本体', onProgress);
+    if (copied <= 0 || (pckBytes > 0 && copied !== pckBytes)) {
+      throw new Error('size mismatch');
+    }
+    pckBytes = copied;
   } catch (e) {
     removeTree(dir);
     removeTree(sandboxVersionDir(id));
     return { ok: false, message: '复制 PCK 失败: ' + JSON.stringify(e) };
-  }
-  try {
-    if (fs.statSync(pckDst).size !== pckBytes || pckBytes <= 0) {
-      throw new Error('size mismatch');
-    }
-  } catch (ve) {
-    removeTree(dir);
-    removeTree(sandboxVersionDir(id));
-    return { ok: false, message: 'PCK 复制校验失败: ' + JSON.stringify(ve) };
   }
 
   // Managed assemblies are only needed by the CoreCLR milestone (P2), but
@@ -775,6 +900,9 @@ export async function importGameFolder(srcRoot: string, displayName: string,
         continue;
       }
       onStep('复制 ' + wanted[i]);
+      if (onProgress !== undefined) {
+        onProgress({ phase: '复制程序集', detail: wanted[i], percent: Math.round(((i + 1) / wanted.length) * 100) });
+      }
       try {
         await fs.copyFile(src, dataDst + '/' + wanted[i]);
         hasData = true;
@@ -793,6 +921,9 @@ export async function importGameFolder(srcRoot: string, displayName: string,
   };
   writeText(dir + '/meta.json', JSON.stringify(meta, null, 2));
   onStep('完成');
+  if (onProgress !== undefined) {
+    onProgress({ phase: '完成', detail: meta.name, percent: 100 });
+  }
   return { ok: true, message: '导入成功', version: meta };
 }
 
@@ -803,33 +934,26 @@ export interface LaunchResult {
   message: string;
 }
 
-// Import a bare PCK file (drag-drop). Same on-disk layout as a folder import.
-export async function importPckFile(pckPath: string, displayName: string,
-  onStep: (msg: string) => void): Promise<ImportResult> {
-  let size: number = 0;
-  try {
-    size = fs.statSync(pckPath).size;
-  } catch (e) {
-    return { ok: false, message: '无法读取 PCK' };
-  }
-  if (size <= 0) {
-    return { ok: false, message: 'PCK 为空' };
-  }
-  const id: string = newId('v');
+// Import a bare PCK file (drag-drop or download). Accepts filesystem path or
+// file:// URI so dragged files with temporary URI grants work cleanly.
+export async function importPckFile(pckPathOrUri: string, displayName: string,
+  onStep: (msg: string) => void, onProgress?: ProgressCallback): Promise<ImportResult> {
+  const id: string = makeReadableVersionId(displayName);
   const dir: string = versionDir(id);
   mkdirp(dir);
   const pckDst: string = sandboxPck(id);
   mkdirp(sandboxVersionDir(id));
-  onStep('复制游戏数据 ' + (size / 1e9).toFixed(2) + ' GB …');
+  onStep('导入游戏本体…');
+  let size: number = 0;
   try {
-    await fs.copyFile(pckPath, pckDst);
-    if (fs.statSync(pckDst).size !== size) {
-      throw new Error('size mismatch');
+    size = await copyFileWithProgress(pckPathOrUri, pckDst, '导入游戏本体', onProgress);
+    if (size <= 0) {
+      throw new Error('empty pck');
     }
   } catch (e) {
     removeTree(dir);
     removeTree(sandboxVersionDir(id));
-    return { ok: false, message: '复制 PCK 失败: ' + JSON.stringify(e) };
+    return { ok: false, message: '读取或复制 PCK 失败' };
   }
   const meta: VersionMeta = {
     id: id,
@@ -840,36 +964,45 @@ export async function importPckFile(pckPath: string, displayName: string,
   };
   writeText(dir + '/meta.json', JSON.stringify(meta, null, 2));
   onStep('完成');
+  if (onProgress !== undefined) {
+    onProgress({ phase: '完成', detail: meta.name, percent: 100 });
+  }
   return { ok: true, message: '导入成功', version: meta };
 }
 
 export async function prepareLaunch(instance: InstanceMeta,
-  onStep?: (msg: string) => void): Promise<LaunchResult> {
+  onStep?: (msg: string) => void, onProgress?: ProgressCallback): Promise<LaunchResult> {
   const pck: string = resolveVersionPck(instance.versionId);
   if (pck.length === 0) {
     if (instance.versionId === 'dev') {
-      return { ok: false, message: '还没有导入游戏 PCK' };
+      return { ok: false, message: '还没有导入游戏本体' };
     }
     const version: VersionMeta | undefined = findVersion(instance.versionId);
     if (version === undefined) {
-      return { ok: false, message: '实例引用的游戏本体版本不存在' };
+      return { ok: false, message: '所选游戏本体不存在' };
     }
-    return { ok: false, message: '所选游戏版本缺少 game.pck' };
+    return { ok: false, message: '游戏本体文件缺失' };
   }
 
   if (pck !== GAME_CACHE) {
-    const cached: boolean = await ensureGameCacheFor(pck, instance.versionId, onStep);
+    const cached: boolean = await ensureGameCacheFor(pck, instance.versionId, onStep, onProgress);
     if (!cached) {
-      return { ok: false, message: '同步游戏 PCK 到运行缓存失败' };
+      return { ok: false, message: '同步运行缓存失败' };
     }
   }
 
   if (onStep !== undefined) {
-    onStep('镜像 Mod 与启动配置…');
+    onStep('应用 Mod 与启动配置…');
+  }
+  if (onProgress !== undefined) {
+    onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
   }
   publishMods(instance.id, instance.mods);
   writeMpHost(instance.mpHost.trim());
   applyConsole(instance.consoleUnlocked === true);
+  if (onProgress !== undefined) {
+    onProgress({ phase: '准备启动', detail: '正在启动游戏…', percent: 100 });
+  }
   return { ok: true, message: 'ok' };
 }
 

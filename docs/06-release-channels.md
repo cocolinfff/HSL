@@ -65,3 +65,18 @@ load time are no worse than the stable pack.
 | 5 remapped scenes load | ✅ |
 | base UID resolution after mount | ✅ |
 | global class list after mount (without guard) | ❌ 72 → 0 |
+
+## Installing beta over the user's own builds
+
+The installed bundle may carry a higher `versionCode` (the launcher module is
+edited in parallel), and `bm install` refuses downgrades (`9568263`). Two ways
+out:
+
+1. Rebuild beta from the current launcher source with `HSL_PAYLOAD=build/payload-beta`
+   (keeps the beta engine and picks up the newest shell code).
+2. Repack an already-built beta HAP: rewrite `versionCode` inside `module.json`
+   in the zip and re-sign (`build/hsl-beta/bump/` holds such a copy at 7000019).
+
+Never rebuild only one of the two HAPs: shell and runtime module must share the
+same `versionCode`, and a runtime module built without `HSL_PAYLOAD` silently
+drops the beta engine (falls back to `build/hap-payload`).

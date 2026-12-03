@@ -1,25 +1,30 @@
 import { common } from '@kit.AbilityKit';
-import { picker, fileUri } from '@kit.CoreFileKit';
+import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { zlib } from '@kit.BasicServicesKit';
 import { router } from '@kit.ArkUI';
-import { fileIo as fs } from '@kit.CoreFileKit';
 import {
-  importGameFolder, ImportResult, storeInit, filesDir, mkdirp, removeTree, exists,
-  createInstance, loadLauncherSettings, saveLauncherSettings
+  importGameFolder, importPckFile, ImportResult, storeInit, sandboxRoot,
+  mkdirp, removeTree, locateGameRoot, findGamePckInDir,
+  findInstance, listInstances, createInstance, saveInstance,
+  loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
 import {
-  BG_ROOT, BG_DOCK, BG_CARD, BG_INPUT, BORDER, BORDER_HI,
-  FG, FG_SUB, DIM, ACCENT, ACCENT_SOFT, ACCENT_TEXT, BTN_SEC,
-  OK, OK_SOFT, WARN, WARN_SOFT, formatBytes
+  BG_ROOT, BG_TOP_GLOW, BG_DOCK, BG_CARD, BG_INPUT, BORDER, BORDER_SOFT, BORDER_HI,
+  FG, FG_SUB, DIM, ACCENT, ACCENT_TEXT, BTN_SEC, OK, OK_SOFT,
+  ProgressInfo, formatBytes
 } from '../common/Theme';
 
 @Entry
 @Component
 struct Import {
   @State pickedPath: string = '';
+  @State pickedIsFile: boolean = false;
   @State displayName: string = 'Slay the Spire 2';
-  @State status: string = '请选择包含 SlayTheSpire2.pck 的游戏目录或 zip 压缩包';
+  @State status: string = '选择游戏目录、.pck 文件或 .zip 压缩包';
   @State busy: boolean = false;
+  @State progressPhase: string = '';
+  @State progressDetail: string = '';
+  @State progressPercent: number = -1;
   @State found: boolean = false;
   @State pckSize: number = 0;
 
@@ -29,18 +34,23 @@ struct Import {
   }
 
   aboutToDisappear(): void {
-    // A 2 GB extraction must not outlive the import screen.
     this.cleanupTmp();
   }
 
-  // Anything under filesDir/import-tmp belongs to this screen; safe to drop.
   private cleanupTmp(): void {
-    const base: string = filesDir() + '/import-tmp';
+    const base: string = sandboxRoot() + '/import-tmp';
     const p: string = this.pickedPath;
     if (p.length > base.length && p.startsWith(base)) {
       removeTree(p);
       this.pickedPath = '';
     }
+  }
+
+  private setProgress(info: ProgressInfo): void {
+    this.progressPhase = info.phase;
+    this.progressDetail = info.detail;
+    this.progressPercent = info.percent;
+    this.status = info.phase + ' · ' + info.detail;
   }
 
   private async pickFolder(): Promise<void> {
@@ -54,10 +64,50 @@ struct Import {
       if (uris.length === 0) {
         return;
       }
+      this.pickedIsFile = false;
       this.pickedPath = new fileUri.FileUri(uris[0]).path;
       this.scan();
     } catch (e) {
-      this.status = '选择目录失败: ' + JSON.stringify(e);
+      this.status = '选择目录失败';
+    }
+  }
+
+  private async pickPck(): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    try {
+      const p = new picker.DocumentViewPicker(ctx);
+      const opt = new picker.DocumentSelectOptions();
+      opt.maxSelectNumber = 1;
+      opt.selectMode = picker.DocumentSelectMode.FILE;
+      opt.fileSuffixFilters = ['.pck'];
+      const uris: string[] = await p.select(opt);
+      if (uris.length === 0) {
+        return;
+      }
+      const fu = new fileUri.FileUri(uris[0]);
+      this.pickedIsFile = true;
+      this.pickedPath = uris[0];
+      if (fu.name.toLowerCase().indexOf('diet') >= 0) {
+        this.displayName = 'Slay the Spire 2 (Diet)';
+      } else {
+        this.displayName = 'Slay the Spire 2';
+      }
+      try {
+        const f: fs.File = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+        try {
+          this.pckSize = fs.statSync(f.fd).size;
+        } finally {
+          fs.closeSync(f.fd);
+        }
+        this.found = this.pckSize > 0;
+        this.status = this.found ? ('已选择 ' + fu.name + ' (' + formatBytes(this.pckSize) + ')') : 'PCK 文件为空';
+      } catch (se) {
+        this.found = true;
+        this.pckSize = 0;
+        this.status = '已选择 ' + fu.name;
+      }
+    } catch (e) {
+      this.status = '选择 PCK 失败';
     }
   }
 
@@ -74,9 +124,10 @@ struct Import {
         return;
       }
       this.busy = true;
+      this.pickedIsFile = false;
       this.cleanupTmp();
-      this.status = '正在解压 zip（约 2 GB 的包需要几分钟）…';
-      const tmp: string = filesDir() + '/import-tmp/' + Date.now().toString(36);
+      this.setProgress({ phase: '解压中', detail: '正在解压压缩包…', percent: -1 });
+      const tmp: string = sandboxRoot() + '/import-tmp/' + Date.now().toString(36);
       mkdirp(tmp);
       await zlib.decompressFile(uris[0], tmp);
       this.pickedPath = tmp;
@@ -84,7 +135,7 @@ struct Import {
       this.scan();
     } catch (e) {
       this.busy = false;
-      this.status = '解压失败: ' + JSON.stringify(e);
+      this.status = '解压失败';
     }
   }
 
@@ -93,42 +144,41 @@ struct Import {
     if (p.length === 0) {
       return;
     }
+    this.pickedIsFile = false;
     try {
-      let root: string = p;
-      let pck: string = root + '/SlayTheSpire2.pck';
-      if (!exists(pck)) {
-        // zips often carry a single top-level folder.
-        let dirs: string[] = [];
-        try {
-          dirs = fs.listFileSync(root);
-        } catch (e) {
-        }
-        for (let i = 0; i < dirs.length; i++) {
-          const sub: string = root + '/' + dirs[i];
-          try {
-            if (exists(sub + '/SlayTheSpire2.pck')) {
-              root = sub;
-              pck = sub + '/SlayTheSpire2.pck';
-              break;
-            }
-          } catch (e) {
-          }
-        }
-      }
-      this.found = exists(pck);
-      if (this.found) {
+      const root: string = locateGameRoot(p);
+      if (root.length > 0) {
+        const pck: string = findGamePckInDir(root);
         this.pickedPath = root;
-        this.pckSize = fs.statSync(pck).size;
-        this.status = '已识别 SlayTheSpire2.pck (' + formatBytes(this.pckSize) + ')';
+        this.found = pck.length > 0;
+        this.pckSize = this.found ? fs.statSync(pck).size : 0;
+        if (pck.toLowerCase().indexOf('diet') >= 0) {
+          this.displayName = 'Slay the Spire 2 (Diet)';
+        }
+        this.status = '已识别游戏包 (' + formatBytes(this.pckSize) + ')';
       } else {
+        this.found = false;
         this.pckSize = 0;
-        this.status = '当前目录下未找到 SlayTheSpire2.pck';
+        this.status = '未找到 SlayTheSpire2.pck';
       }
     } catch (e) {
       this.found = false;
       this.pckSize = 0;
-      this.status = '当前目录下未找到 SlayTheSpire2.pck 或无法直接读取';
+      this.status = '无法读取该目录';
     }
+  }
+
+  private bindVersion(versionId: string): void {
+    const settings = loadLauncherSettings();
+    let inst = settings.selectedInstanceId.length > 0 ? findInstance(settings.selectedInstanceId) : undefined;
+    if (inst === undefined) {
+      const all = listInstances();
+      inst = all.length > 0 ? all[0] : createInstance('默认配置', versionId, settings.defaultRenderScale);
+    }
+    inst.versionId = versionId;
+    saveInstance(inst);
+    settings.selectedInstanceId = inst.id;
+    saveLauncherSettings(settings);
   }
 
   private async doImport(): Promise<void> {
@@ -136,70 +186,79 @@ struct Import {
       return;
     }
     this.busy = true;
-    const res: ImportResult = await importGameFolder(this.pickedPath.trim(), this.displayName.trim(), (msg: string) => {
-      this.status = msg;
-    });
+    let res: ImportResult;
+    if (this.pickedIsFile) {
+      res = await importPckFile(
+        this.pickedPath.trim(),
+        this.displayName.trim(),
+        (msg: string) => { this.status = msg; },
+        (info: ProgressInfo) => { this.setProgress(info); }
+      );
+    } else {
+      res = await importGameFolder(
+        this.pickedPath.trim(),
+        this.displayName.trim(),
+        (msg: string) => { this.status = msg; },
+        (info: ProgressInfo) => { this.setProgress(info); }
+      );
+    }
     this.busy = false;
     this.cleanupTmp();
     if (!res.ok) {
       this.status = res.message;
       return;
     }
-    this.status = '导入成功';
     if (res.version !== undefined) {
-      const settings = loadLauncherSettings();
-      const inst = createInstance(res.version.name, res.version.id, settings.defaultRenderScale);
-      settings.selectedInstanceId = inst.id;
-      saveLauncherSettings(settings);
+      this.bindVersion(res.version.id);
     }
-    this.getUIContext().getPromptAction().showToast({ message: '游戏本体导入成功' });
+    this.getUIContext().getPromptAction().showToast({ message: '游戏包导入成功' });
     router.back();
   }
 
   build() {
     Column() {
       Row() {
-        Column() {
-          Text('导入游戏本体').fontSize(20).fontColor(FG).fontWeight(FontWeight.Bold)
-          Text('复制 SlayTheSpire2.pck 与托管程序集到启动器版本库，不改动原始文件').fontSize(12).fontColor(DIM).margin({ top: 2 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-
-        Button('返回启动器', { type: ButtonType.Normal })
-          .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
+        Text('导入游戏包').fontSize(18).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+        Button('返回', { type: ButtonType.Normal })
+          .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
           .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
           .onClick(() => router.back())
       }
       .width('100%')
-      .height(62)
+      .height(56)
       .padding({ left: 20, right: 20 })
       .backgroundColor(BG_DOCK)
       .border({ width: { bottom: 1 }, color: BORDER })
 
       Scroll() {
-        Column({ space: 16 }) {
+        Column({ space: 14 }) {
           Column({ space: 12 }) {
-            Text('1. 选择游戏来源').fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold)
-            Row({ space: 12 }) {
-              Button('选择游戏文件夹', { type: ButtonType.Normal })
+            Text('选择来源').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
+            Row({ space: 10 }) {
+              Button('选择 .pck 文件', { type: ButtonType.Normal })
                 .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).fontWeight(FontWeight.Medium)
-                .height(42).borderRadius(9).layoutWeight(1)
+                .height(40).borderRadius(9).layoutWeight(1)
                 .enabled(!this.busy)
-                .onClick(() => { this.pickFolder(); })
+                .onClick(() => { this.pickPck(); })
               Button('选择 .zip 压缩包', { type: ButtonType.Normal })
                 .backgroundColor(BTN_SEC).fontColor(FG)
-                .height(42).borderRadius(9).border({ width: 1, color: BORDER }).layoutWeight(1)
+                .height(40).borderRadius(9).border({ width: 1, color: BORDER_SOFT }).layoutWeight(1)
                 .enabled(!this.busy)
                 .onClick(() => { this.pickZip(); })
+              Button('选择文件夹', { type: ButtonType.Normal })
+                .backgroundColor(BTN_SEC).fontColor(FG)
+                .height(40).borderRadius(9).border({ width: 1, color: BORDER_SOFT }).layoutWeight(1)
+                .enabled(!this.busy)
+                .onClick(() => { this.pickFolder(); })
             }.width('100%')
 
-            Text('或直接填写设备路径').fontSize(12).fontColor(DIM).margin({ top: 4 })
             Row({ space: 8 }) {
-              TextInput({ text: this.pickedPath, placeholder: '/storage/Users/currentUser/Download/SlayTheSpire2' })
-                .layoutWeight(1).height(40).backgroundColor(BG_INPUT).fontColor(FG)
-                .placeholderColor(DIM).borderRadius(8).border({ width: 1, color: BORDER })
+              TextInput({ text: this.pickedPath, placeholder: '或直接输入目录路径' })
+                .layoutWeight(1).height(38).backgroundColor(BG_INPUT).fontColor(FG)
+                .placeholderColor(DIM).fontSize(12).borderRadius(8).border({ width: 1, color: BORDER })
                 .onChange((v: string) => { this.pickedPath = v; })
-              Button('扫描目录', { type: ButtonType.Normal })
-                .backgroundColor(BTN_SEC).fontColor(FG).height(40).borderRadius(8)
+              Button('扫描', { type: ButtonType.Normal })
+                .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(38).borderRadius(8)
                 .border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
                 .onClick(() => this.scan())
             }.width('100%')
@@ -209,39 +268,52 @@ struct Import {
 
           Column({ space: 12 }) {
             Row() {
-              Text('2. 确认版本信息与导入').fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
-              if (this.found) {
+              Text('确认导入').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+              if (this.found && this.pckSize > 0) {
                 Text('已就绪 · ' + formatBytes(this.pckSize))
                   .fontSize(11).fontColor(OK).backgroundColor(OK_SOFT)
                   .padding({ left: 8, right: 8, top: 3, bottom: 3 }).borderRadius(6)
               }
             }.width('100%')
 
-            if (this.pickedPath.length > 0) {
-              Text('来源路径: ' + this.pickedPath)
-                .fontSize(12).fontColor(FG_SUB).wordBreak(WordBreak.BREAK_ALL)
-                .padding(10).width('100%').borderRadius(8).backgroundColor(BG_INPUT)
-            }
-
-            Text('版本显示名称').fontSize(12).fontColor(DIM)
-            TextInput({ text: this.displayName, placeholder: '例如：Slay the Spire 2 (Steam)' })
-              .height(40).backgroundColor(BG_INPUT).fontColor(FG)
+            TextInput({ text: this.displayName, placeholder: '版本名称' })
+              .height(38).backgroundColor(BG_INPUT).fontColor(FG).fontSize(13)
               .placeholderColor(DIM).borderRadius(8).border({ width: 1, color: BORDER })
               .onChange((v: string) => { this.displayName = v; })
 
-            Text(this.status)
-              .fontSize(12)
-              .fontColor(this.found ? OK : (this.busy ? ACCENT : DIM))
-              .padding(10)
-              .width('100%')
-              .borderRadius(8)
-              .backgroundColor(BG_INPUT)
+            if (this.busy) {
+              Column({ space: 6 }) {
+                Row() {
+                  Text(this.progressPhase).fontSize(12).fontColor(ACCENT).fontWeight(FontWeight.Medium)
+                  Blank()
+                  Text(this.progressPercent >= 0 ? (this.progressPercent.toString() + '%') : '处理中…')
+                    .fontSize(12).fontColor(FG_SUB)
+                }.width('100%')
+                Progress({
+                  value: this.progressPercent >= 0 ? this.progressPercent : 35,
+                  total: 100,
+                  type: ProgressType.Linear
+                })
+                  .width('100%').height(5).color(ACCENT).backgroundColor('#1E2536')
+                  .style({ strokeWidth: 5, enableSmoothEffect: true })
+                Text(this.progressDetail).fontSize(11).fontColor(DIM)
+              }
+              .width('100%').padding(12).borderRadius(10).backgroundColor(BG_INPUT)
+            } else {
+              Text(this.status)
+                .fontSize(12)
+                .fontColor(this.found ? OK : DIM)
+                .padding(10)
+                .width('100%')
+                .borderRadius(8)
+                .backgroundColor(BG_INPUT)
+            }
 
-            Button(this.busy ? '正在导入游戏本体…' : '开始导入并创建实例', { type: ButtonType.Capsule })
-              .backgroundColor(this.found && !this.busy ? ACCENT : '#323746')
+            Button(this.busy ? '导入中…' : '开始导入', { type: ButtonType.Capsule })
+              .backgroundColor(this.found && !this.busy ? ACCENT : '#242B3B')
               .fontColor(this.found && !this.busy ? ACCENT_TEXT : DIM)
               .fontWeight(FontWeight.Bold)
-              .width('100%').height(44)
+              .width('100%').height(42)
               .enabled(this.found && !this.busy)
               .onClick(() => { this.doImport(); })
           }
@@ -256,6 +328,9 @@ struct Import {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(BG_ROOT)
+    .linearGradient({
+      angle: 180,
+      colors: [[BG_TOP_GLOW, 0.0], [BG_ROOT, 0.35], [BG_ROOT, 1.0]]
+    })
   }
 }

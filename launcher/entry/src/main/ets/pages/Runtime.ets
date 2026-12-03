@@ -7,9 +7,9 @@ import {
 } from '../common/Runtime';
 import { storeInit } from '../common/Store';
 import {
-  BG_ROOT, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_HI,
+  BG_ROOT, BG_TOP_GLOW, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_SOFT, BORDER_HI,
   FG, FG_SUB, DIM, ACCENT, ACCENT_SOFT, ACCENT_TEXT, BTN_SEC,
-  OK, OK_SOFT, ERR, ERR_SOFT, INFO, INFO_SOFT, formatBytes, formatDateTime
+  OK, OK_SOFT, ERR, ERR_SOFT, INFO, INFO_SOFT, ProgressInfo, formatBytes, formatDateTime
 } from '../common/Theme';
 
 @Entry
@@ -20,6 +20,9 @@ struct RuntimePage {
   @State url: string = '';
   @State status: string = '';
   @State busy: boolean = false;
+  @State progressPhase: string = '';
+  @State progressDetail: string = '';
+  @State progressPercent: number = -1;
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -34,6 +37,13 @@ struct RuntimePage {
   private refresh(): void {
     this.packs = listRuntimePacks();
     this.active = activeRuntimeId();
+  }
+
+  private setProgress(info: ProgressInfo): void {
+    this.progressPhase = info.phase;
+    this.progressDetail = info.detail;
+    this.progressPercent = info.percent;
+    this.status = info.phase + ' · ' + info.detail;
   }
 
   private async importZip(): Promise<void> {
@@ -51,7 +61,7 @@ struct RuntimePage {
       const fu = new fileUri.FileUri(uris[0]);
       await this.install(fu.path, 'import:' + fu.name);
     } catch (e) {
-      this.status = '选择文件失败: ' + JSON.stringify(e);
+      this.status = '选择文件失败';
     }
   }
 
@@ -60,10 +70,13 @@ struct RuntimePage {
       return;
     }
     this.busy = true;
-    this.status = '准备安装…';
-    const res: InstallResult = await installRuntimeZip(zipPath, source, (msg: string) => {
-      this.status = msg;
-    });
+    this.setProgress({ phase: '安装运行时', detail: '准备解压…', percent: -1 });
+    const res: InstallResult = await installRuntimeZip(
+      zipPath,
+      source,
+      (msg: string) => { this.status = msg; },
+      (info: ProgressInfo) => { this.setProgress(info); }
+    );
     this.busy = false;
     this.status = res.message;
     if (res.ok) {
@@ -78,10 +91,13 @@ struct RuntimePage {
     }
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.busy = true;
-    this.status = '连接服务器下载中…';
-    const res: InstallResult = await downloadRuntime(ctx, this.url.trim(), (msg: string) => {
-      this.status = msg;
-    });
+    this.setProgress({ phase: '下载运行时', detail: '正在连接…', percent: -1 });
+    const res: InstallResult = await downloadRuntime(
+      ctx,
+      this.url.trim(),
+      (msg: string) => { this.status = msg; },
+      (info: ProgressInfo) => { this.setProgress(info); }
+    );
     this.busy = false;
     this.status = res.message;
     this.refresh();
@@ -90,37 +106,36 @@ struct RuntimePage {
   @Builder
   packCard(p: RuntimePack) {
     Row() {
-      Circle({ width: 10, height: 10 })
-        .fill(p.id === this.active ? ACCENT : '#363E52')
+      Circle({ width: 9, height: 9 })
+        .fill(p.id === this.active ? ACCENT : '#363F54')
         .margin({ right: 12 })
 
       Column({ space: 4 }) {
         Row({ space: 8 }) {
-          Text(p.id).fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold)
+          Text(p.id).fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
           Text('v' + p.version)
             .fontSize(11).fontColor(p.id === this.active ? ACCENT : FG_SUB)
             .backgroundColor(p.id === this.active ? ACCENT_SOFT : BG_CARD)
-            .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(6)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(5)
           if (p.id === this.active) {
-            Text('当前激活')
-              .fontSize(11).fontColor(OK).backgroundColor(OK_SOFT)
-              .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(6)
+            Text('使用中')
+              .fontSize(10).fontColor(OK).backgroundColor(OK_SOFT)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(5)
           }
           Text(formatBytes(p.bytes))
-            .fontSize(11).fontColor(INFO).backgroundColor(INFO_SOFT)
-            .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(6)
+            .fontSize(10).fontColor(INFO).backgroundColor(INFO_SOFT)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(5)
         }
-        Text('来源: ' + p.source + '  ·  安装于 ' + formatDateTime(p.installedAt) +
-          (p.entry.length > 0 ? ('  ·  入口: ' + p.entry) : ''))
-          .fontSize(11).fontColor(DIM).wordBreak(WordBreak.BREAK_ALL)
+        Text('安装于 ' + formatDateTime(p.installedAt))
+          .fontSize(11).fontColor(DIM)
       }
       .alignItems(HorizontalAlign.Start).layoutWeight(1)
 
       Row({ space: 8 }) {
-        Button(p.id === this.active ? '已使用' : '设为当前', { type: ButtonType.Normal })
+        Button(p.id === this.active ? '当前' : '启用', { type: ButtonType.Normal })
           .backgroundColor(p.id === this.active ? BTN_SEC : ACCENT)
           .fontColor(p.id === this.active ? DIM : ACCENT_TEXT)
-          .fontSize(12).height(34).borderRadius(8).padding({ left: 12, right: 12 })
+          .fontSize(12).height(32).borderRadius(8).padding({ left: 12, right: 12 })
           .enabled(p.id !== this.active)
           .onClick(() => {
             setActiveRuntime(p.id);
@@ -128,7 +143,7 @@ struct RuntimePage {
           })
         Button('删除', { type: ButtonType.Normal })
           .backgroundColor(ERR_SOFT).fontColor(ERR)
-          .fontSize(12).height(34).borderRadius(8).padding({ left: 12, right: 12 })
+          .fontSize(12).height(32).borderRadius(8).padding({ left: 12, right: 12 })
           .onClick(() => {
             removeRuntimePack(p.id);
             this.refresh();
@@ -145,51 +160,62 @@ struct RuntimePage {
   build() {
     Column() {
       Row() {
-        Column() {
-          Text('运行时包管理与安装').fontSize(20).fontColor(FG).fontWeight(FontWeight.Bold)
-          Text('支持本地 .zip 导入、HTTP(S) 下载及 TCP 48700 局域网推送').fontSize(12).fontColor(DIM).margin({ top: 2 })
-        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-
-        Button('返回启动器', { type: ButtonType.Normal })
-          .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
+        Text('运行时管理').fontSize(18).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+        Button('返回', { type: ButtonType.Normal })
+          .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
           .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
           .onClick(() => router.back())
       }
       .width('100%')
-      .height(62)
+      .height(56)
       .padding({ left: 20, right: 20 })
       .backgroundColor(BG_DOCK)
       .border({ width: { bottom: 1 }, color: BORDER })
 
       Scroll() {
-        Column({ space: 16 }) {
+        Column({ space: 14 }) {
           Column({ space: 12 }) {
-            Text('安装新的 Runtime Pack').fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold)
-            Text('运行时以数据 zip 包形式存储在应用数据区，解压后会按 runtime.json 逐文件校验 SHA-256。升级启动器壳不会覆盖运行时。')
-              .fontSize(12).fontColor(FG_SUB).lineHeight(18)
-
+            Text('安装运行时包').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
             Row({ space: 10 }) {
-              TextInput({ text: this.url, placeholder: 'https://…/runtime-sts2-dev.zip' })
-                .layoutWeight(1).height(40).backgroundColor(BG_INPUT).fontColor(FG)
-                .placeholderColor(DIM).borderRadius(8).border({ width: 1, color: BORDER })
+              TextInput({ text: this.url, placeholder: '输入运行时 .zip 链接（https://…）' })
+                .layoutWeight(1).height(38).backgroundColor(BG_INPUT).fontColor(FG).fontSize(12)
+                .placeholderColor(DIM).borderRadius(8).border({ width: 1, color: BORDER_SOFT })
                 .onChange((v: string) => { this.url = v; })
-              Button('从 URL 下载安装', { type: ButtonType.Normal })
+              Button('下载安装', { type: ButtonType.Normal })
                 .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).fontWeight(FontWeight.Medium)
-                .height(40).borderRadius(8).padding({ left: 16, right: 16 })
+                .fontSize(12).height(38).borderRadius(8).padding({ left: 14, right: 14 })
                 .enabled(!this.busy && this.url.trim().length > 0)
                 .onClick(() => { this.download(); })
-              Button('导入本地 .zip', { type: ButtonType.Normal })
+              Button('本地 .zip', { type: ButtonType.Normal })
                 .backgroundColor(BTN_SEC).fontColor(FG)
-                .height(40).borderRadius(8).border({ width: 1, color: BORDER })
-                .padding({ left: 16, right: 16 })
+                .fontSize(12).height(38).borderRadius(8).border({ width: 1, color: BORDER_SOFT })
+                .padding({ left: 14, right: 14 })
                 .enabled(!this.busy)
                 .onClick(() => { this.importZip(); })
             }.width('100%')
 
-            if (this.status.length > 0) {
+            if (this.busy) {
+              Column({ space: 6 }) {
+                Row() {
+                  Text(this.progressPhase).fontSize(12).fontColor(ACCENT).fontWeight(FontWeight.Medium)
+                  Blank()
+                  Text(this.progressPercent >= 0 ? (this.progressPercent.toString() + '%') : '处理中…')
+                    .fontSize(12).fontColor(FG_SUB)
+                }.width('100%')
+                Progress({
+                  value: this.progressPercent >= 0 ? this.progressPercent : 35,
+                  total: 100,
+                  type: ProgressType.Linear
+                })
+                  .width('100%').height(5).color(ACCENT).backgroundColor('#1E2536')
+                  .style({ strokeWidth: 5, enableSmoothEffect: true })
+                Text(this.progressDetail).fontSize(11).fontColor(DIM)
+              }
+              .width('100%').padding(12).borderRadius(10).backgroundColor(BG_INPUT)
+            } else if (this.status.length > 0) {
               Text(this.status)
                 .fontSize(12)
-                .fontColor(this.busy ? ACCENT : FG_SUB)
+                .fontColor(FG_SUB)
                 .padding(10)
                 .width('100%')
                 .borderRadius(8)
@@ -200,14 +226,11 @@ struct RuntimePage {
           .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
 
           Column({ space: 10 }) {
-            Row() {
-              Text('已安装的运行时包 (' + this.packs.length.toString() + ')')
-                .fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
-              Text('安装后在一级主页可直接切换').fontSize(11).fontColor(DIM)
-            }.width('100%')
+            Text('已安装 (' + this.packs.length.toString() + ')')
+              .fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
 
             if (this.packs.length === 0) {
-              Text('尚未安装任何外部运行时包。').fontSize(13).fontColor(DIM).padding(14)
+              Text('未安装外部运行时包，当前使用内置运行时。').fontSize(12).fontColor(DIM).padding(10)
             } else {
               ForEach(this.packs, (p: RuntimePack) => {
                 this.packCard(p)
@@ -225,6 +248,9 @@ struct RuntimePage {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(BG_ROOT)
+    .linearGradient({
+      angle: 180,
+      colors: [[BG_TOP_GLOW, 0.0], [BG_ROOT, 0.35], [BG_ROOT, 1.0]]
+    })
   }
 }
