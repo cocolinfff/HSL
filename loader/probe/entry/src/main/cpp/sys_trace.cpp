@@ -87,7 +87,7 @@ static void read_args(pid_t pid, long out[7]) {
     for (int i = 0; i < 6; i++) {
         out[i] = (long)r.regs[i];  // x0..x5 = syscall arguments
     }
-    out[6] = (long)r.regs[8];  // x8 = syscall number
+    out[6] = (long)r.regs[30];  // x30 = link register (caller)
 #else
     (void)pid;
     (void)out;
@@ -176,10 +176,11 @@ extern "C" int hsl_traced_run(const char *log, int (*body)(void *), void *arg) {
         const char *name = interesting(entry_nr);
         if (name != nullptr && lines < 40000) {
             long ret = read_reg(pid, 0);  // x0 holds the return value at exit
-            fprintf(out, "%s a0=%lx a1=%lx a2=%lx a3=%lx a4=%lx a5=%lx ret=%lx%s\n", name,
+            fprintf(out, "%s a0=%lx a1=%lx a2=%lx a3=%lx ret=%lx%s lr=%lx\n", name,
                     (unsigned long)args[0], (unsigned long)args[1], (unsigned long)args[2],
-                    (unsigned long)args[3], (unsigned long)args[4], (unsigned long)args[5],
-                    (unsigned long)ret, ((long)ret < 0 && (long)ret > -4096) ? " (errno)" : "");
+                    (unsigned long)args[3], (unsigned long)ret,
+                    ((long)ret < 0 && (long)ret > -4096) ? " (errno)" : "",
+                    (unsigned long)args[6]);
             lines++;
             if ((lines & 31) == 0) {
                 fflush(out);

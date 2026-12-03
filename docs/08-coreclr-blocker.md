@@ -123,3 +123,38 @@ So the runtime needs either a CoreCLR/PAL patch that puts all code in anonymous
 pages with an explicit RW→RX flip (a third "single mapping" mode that upstream
 does not implement), or a runtime that never needs writable-executable pages at
 all — the MonoVM interpreter.
+
+## Mapping capabilities, final matrix (device)
+
+| Request | Result |
+|---|---|
+| anonymous `PROT_NONE` reserve (512 MiB / 4 GiB) | OK |
+| anonymous **RWX** `mmap` (fresh) | **OK** |
+| anonymous `PROT_NONE` → `mprotect(RWX)` | **OK** |
+| anonymous `RX` → `mprotect(RW)` | OK |
+| anonymous RW → RX | OK |
+| file-backed memfd `MAP_SHARED`/`PRIVATE` → RX | **EACCES** |
+
+So the kernel does allow anonymous read-write-execute pages; only *file-backed*
+executability is blocked. That rules out the earlier "W^X impossible" reading and
+narrows the remaining CoreCLR failure.
+
+## Where it actually fails now
+
+With `DOTNET_EnableWriteXorExecute=0` the process dies at
+
+```
+mprotect(0x…c000, 0x1000, PROT_READ|PROT_WRITE|PROT_EXEC) -> EINVAL
+```
+
+and `/proc/self/maps` dumped right before `coreclr_initialize` shows that address
+inside libcoreclr's **own file-backed executable segment**
+(`…-…c000 r-xp … /libs/arm64/libcoreclr.so`). In other words PAL commits
+executable memory at an address that is still backed by the image, then fails to
+make it RWX. That is an executable-allocator bookkeeping assumption from the
+Windows/macOS ports, not a kernel capability limit.
+
+Conclusion for route A: a **CoreCLR/PAL source patch** is required (anonymous
+RWX executable allocator + no double mapping + `TARGET_OHOS` NUMA/telemetry
+trim), which is exactly the patch list in item 5 above. The kernel-side data now
+shows this patch is sufficient in principle: anonymous RWX works.

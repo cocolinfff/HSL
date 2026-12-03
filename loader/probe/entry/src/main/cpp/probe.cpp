@@ -354,6 +354,32 @@ int probe_memory() {
         munmap(p, size_t(256) << 20);
     }
 
+    // Direct RWX request: CoreCLR's non-W^X path reserves, commits RW and then
+    // mprotects to RWX (which the kernel rejects). If a *fresh* RWX mapping is
+    // accepted, a shim can emulate the flip by remapping instead of mprotecting.
+    errno = 0;
+    void *rwx = mmap(nullptr, 65536, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    plog("[mem] direct RWX mmap=%s errno=%d", rwx == MAP_FAILED ? "FAILED" : "ok", rwx == MAP_FAILED ? errno : 0);
+    if (rwx != MAP_FAILED) {
+        munmap(rwx, 65536);
+    }
+    errno = 0;
+    void *rxw = mmap(nullptr, 65536, PROT_READ | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int to_rw = rxw == MAP_FAILED ? -1 : mprotect(rxw, 65536, PROT_READ | PROT_WRITE);
+    plog("[mem] mmap RX then mprotect RW = %d errno=%d", to_rw, to_rw == 0 ? 0 : errno);
+    if (rxw != MAP_FAILED) {
+        munmap(rxw, 65536);
+    }
+    errno = 0;
+    void *p_none = mmap(nullptr, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int to_rwx = p_none == MAP_FAILED ? -1 : mprotect(p_none, 65536, PROT_READ | PROT_WRITE | PROT_EXEC);
+    plog("[mem] PROT_NONE then mprotect RWX = %d errno=%d", to_rwx, to_rwx == 0 ? 0 : errno);
+    if (p_none != MAP_FAILED) {
+        munmap(p_none, 65536);
+    }
+
     // W^X style: anonymous writable mapping flipped to executable.
     errno = 0;
     void *rw = mmap(nullptr, size_t(64) << 20, PROT_READ | PROT_WRITE,
@@ -763,6 +789,22 @@ static int coreclr_phase(const std::string &dotnet_dir, const std::string &lib_d
         "false",
         tmp_dir.c_str(),
     };
+
+    // Dump the mapping layout once: a failing mprotect inside an already
+    // mapped region can only be explained by knowing what backs that region.
+    {
+        FILE *maps = fopen("/proc/self/maps", "r");
+        if (maps != nullptr) {
+            char line[512];
+            while (fgets(line, sizeof(line), maps) != nullptr) {
+                if (strstr(line, "libcoreclr") != nullptr || strstr(line, "libclrjit") != nullptr ||
+                        strstr(line, "libhslprobe") != nullptr || strstr(line, "libhslshim") != nullptr) {
+                    plog("[maps] %s", line);
+                }
+            }
+            fclose(maps);
+        }
+    }
 
     void *host = nullptr;
     unsigned int domain = 0;
