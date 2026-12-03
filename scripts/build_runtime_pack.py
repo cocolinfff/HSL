@@ -68,6 +68,8 @@ def main() -> int:
     ap.add_argument("--version", default=time.strftime("%Y.%m.%d"))
     ap.add_argument("--with-coreclr", action="store_true",
                     help="include the linux-musl CoreCLR bits from build/hsl/runtime/native")
+    ap.add_argument("--managed-dir", type=Path, default=None,
+                    help="pack every file of this directory as managed/ (game assemblies)")
     ap.add_argument("--with-managed", action="store_true",
                     help="include the trimmed BCL from the probe manifest")
     ap.add_argument("--out", type=Path, default=None)
@@ -89,6 +91,11 @@ def main() -> int:
             src = env.RUNTIME / "native" / name
             if src.is_file():
                 staged.append((f"libs/{name}", src))
+
+    if args.managed_dir is not None:
+        for f in sorted(args.managed_dir.iterdir()):
+            if f.is_file():
+                staged.append((f"managed/{f.name}", f))
 
     if args.with_managed:
         sys.path.insert(0, str(env.HSL / "scripts"))

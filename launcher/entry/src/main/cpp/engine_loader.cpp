@@ -150,8 +150,11 @@ bool hsl_engine_load_pack(char *err, size_t err_len)
 	// The project lists only "C#" in application/config/features, so the mono
 	// module skips initialization. Forcing it currently crashes inside
 	// GDMono::initialize (see docs/13), so it stays opt-in via this env var.
-	if (getenv("HSL_FORCE_DOTNET") == nullptr) {
-		setenv("HSL_FORCE_DOTNET", "0", 1);
+	setenv("HSL_FORCE_DOTNET", "1", 1);
+	// Managed payload (sts2.dll + BCL) lives next to the engine in the pack.
+	std::string managed = libs + "/../managed";
+	if (file_exists((managed + "/sts2.dll").c_str())) {
+		setenv("HSL_MANAGED_DIR", managed.c_str(), 1);
 	}
 	// Diagnose: which GDExtensions load, and which weak symbols end up as null.
 	setenv("HSL_ELF_VERBOSE", "1", 1);

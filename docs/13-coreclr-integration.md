@@ -147,3 +147,30 @@ hdc file recv /data/app/el2/100/base/com.sts2ohos.hslprobe/files/probe.log build
 `active.json` 指向 `sts2-beta`，用 `HSL_PACK_LIBS` 让它加载 `libhostfxr.so`，
 再打开 `HSL_FORCE_DOTNET=1`，观察 `GDMono::initialize()` 的三段日志。
 这也是 `docs/12` 里把 beta pack 定位为“DLL mod 试验载体”的原因。
+
+---
+
+## 2026-12-03 追加 2：loader 的 ABS64 少了 addend
+
+`R_AARCH64_ABS64` 必须是 `S + A`，我们之前和 `GLOB_DAT`/`JUMP_SLOT` 共用了一个分支、丢掉了
+addend。症状很有辨识度：崩溃地址像 ASCII 字符串（`0x746f646f67357e`），因为被指向了
+符号名/字符串表附近。修掉之后：
+
+```
+[hsldbg] .NET assemblies_dir=/data/storage/el1/bundle/libs/arm64
+[hsldbg] .NET aot attempt
+```
+
+说明 `GDMono::initialize()` 终于跑起来了（此前连第一行日志都到不了）。同时暴露了三个新问题：
+
+1. `HSL_MANAGED_DIR` 没生效：`assemblies_dir` 仍是 `HAP/libs/arm64`。需要确认
+   `engine_loader.cpp` 里的 `file_exists(<pack>/../managed/sts2.dll)` 判定，以及
+   `DirAccess::dir_exists_absolute()` 对公共目录（下载目录 ACL）的结果。
+2. `load_hostfxr()` 用的是直接 `dlopen("libhostfxr.so")`，不走我们的
+   `open_dynamic_library` 钩子，所以 pack 里的 `libhostfxr.so` 找不到；要把 hostfxr
+   也接到 loader 上（或在 hostfxr 搜索路径里加 `<pack>/libs`）。
+3. 音频写回调再次撞上 **CFI 墙**（`SIGTRAP @ __cfi_slowpath_diag`），说明
+   `HSL_AUDIO_DUMMY=1` 没让引擎切到 Dummy —— 这是当前唯一挡住后续观察的问题。
+
+下一步顺序：先让音频真正 Dummy（查 `audio_driver` 是否被 cmdline/`AudioDriverManager`
+抢先决定），再修 hostfxr 与 managed 目录，然后观察 AOT/hostfxr 两条路的完整日志。

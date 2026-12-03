@@ -459,7 +459,6 @@ void relocate_object(Object *o) {
                 case R_AARCH64_RELATIVE:
                     *where = o->pub.bias + (uintptr_t)r[i].r_addend;
                     break;
-                case R_AARCH64_ABS64:
                 case R_AARCH64_GLOB_DAT:
                 case R_AARCH64_JUMP_SLOT: {
                     const char *name = sym_name(o, symidx);
@@ -482,6 +481,24 @@ void relocate_object(Object *o) {
                         }
                     }
                     *where = (uintptr_t)v;
+                    break;
+                }
+                case R_AARCH64_ABS64: {
+                    // S + A: section-relative symbols rely on the addend, so
+                    // dropping it produces pointers into unrelated data (this
+                    // showed up as addresses that looked like ASCII strings).
+                    const char *name = sym_name(o, symidx);
+                    void *v = nullptr;
+                    if (o->symtab != nullptr && o->symtab[symidx].st_shndx == SHN_ABS) {
+                        v = (void *)o->symtab[symidx].st_value;
+                    } else if (o->symtab != nullptr && o->symtab[symidx].st_shndx != SHN_UNDEF) {
+                        v = (void *)sym_value(o, o->symtab[symidx]);
+                    } else {
+                        v = lookup_in(o, name);
+                        if (v == nullptr) v = lookup_global(name);
+                        if (v == nullptr) report_unresolved(o, tag, name);
+                    }
+                    *where = (uintptr_t)v + (uintptr_t)r[i].r_addend;
                     break;
                 }
                 case R_AARCH64_TLSDESC: {
