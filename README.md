@@ -65,7 +65,7 @@
 | **测试版（CoreCLR）** | `HSL 运行时 CoreCLR` | <img src="runtime-host/channel-assets/coreclr/app_icon.png" alt="CoreCLR 图标" width="40" /> | 内置 .NET 9 与 Harmony 兼容层，原生运行 C# `.dll` 模组与大型扩展内容 |
 
 > [!NOTE]
-> 由于 HarmonyOS 应用签名机制限制，Releases 中公开发布的 `.hap` 均为**未签名版**。安装到本机前，请使用 **HOKIT** 或个人开发者证书进行自签名后再安装（具体签名命令见 [从零构建与签名指南](docs/building.md)）。
+> 由于 HarmonyOS 应用签名机制限制，Releases 中公开发布的 `.hap` 均为**未签名版**。安装到本机前，请使用 **[HoKit](https://github.com/yabi-zzh/HoKit)** 或个人开发者证书进行自签名后再安装（具体签名命令见 [从零构建与签名指南](docs/building.md)）。
 
 ### 2. 导入游戏本体
 
@@ -119,6 +119,25 @@
 | [docs/ohos-quirks.md](docs/ohos-quirks.md) | HarmonyOS PC 平台限制、`dlopen` 边界与错误码排查 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 参与贡献指南与代码规范 |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方开源组件与许可声明 |
+
+---
+
+## 致谢与友链
+
+### 相关仓库与友链
+
+- **[sts2-ohos](https://github.com/cocolinfff/sts2-ohos)** — 本项目作者的《杀戮尖塔 2》鸿蒙 PC 早期移植实验与引擎构建仓库
+- **[AMCL](https://github.com/LZZLHY/amcl)** — 鸿蒙原生《我的世界》Java 版启动器（HSL 的 `Download/HSL` 公共目录管理思路与启动器架构设计均深受其启发）
+- **[HoKit](https://github.com/yabi-zzh/HoKit)** — HarmonyOS NEXT / PC 一站式调试与可视化重签名安装工具（推荐配合本项目发布的未签名 `.hap` 使用）
+
+### 学习参考的移植与运行时项目（致谢）
+
+- **[kdada/godot](https://github.com/kdada/godot)**（`openharmony` 分支）— Godot OpenHarmony 平台后端（Vulkan / OHAudio / 窗口与 NAPI 桥接）
+- **[ChanseyIsTheBest/sts2_nx](https://github.com/ChanseyIsTheBest/sts2_nx)** — Switch 端《杀戮尖塔 2》移植项目（Mono.Cecil 静态织入与 NativeAOT 链路参考）
+- **[jhaizhou-ops/sts2-ios](https://github.com/jhaizhou-ops/sts2-ios)** — iOS 端《杀戮尖塔 2》移植项目（织入器与原生库适配参考）
+- **[Ekyso/StS2-Launcher](https://github.com/Ekyso/StS2-Launcher)** & **[ModinMobileSTS/Sts2MobileLauncher](https://github.com/ModinMobileSTS/Sts2MobileLauncher)** — 移动端《杀戮尖塔 2》启动器与平台补丁参考
+- **[OpenHarmony-NET/runtime](https://github.com/OpenHarmony-NET/runtime)** & **[CeSun/OpenHarmonyRuntime.Net](https://github.com/CeSun/OpenHarmonyRuntime.Net)** — OpenHarmony 平台 .NET / NativeAOT 运行时适配参考
+- 感谢 **Godot Engine**、**.NET Runtime**、**MonoMod / Harmony** 以及 **BaseLib**、**RitsuLib** 等社区模组与工具作者。
 
 ---
 
