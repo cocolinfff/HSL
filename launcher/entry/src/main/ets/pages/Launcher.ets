@@ -473,7 +473,10 @@ struct Launcher {
       }
       await this.runModImport(inst, uris);
     } catch (e) {
-      this.statusTip = '导入 Mod 失败';
+      // Picker/import errors used to vanish: always log AND surface them.
+      hilog.error(DOMAIN, TAG, 'pick mods failed: %{public}s', JSON.stringify(e));
+      this.statusTip = '选择或导入 Mod 失败';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
     }
   }
 
@@ -494,7 +497,9 @@ struct Launcher {
       }
       await this.runModImport(inst, uris);
     } catch (e) {
-      this.statusTip = '导入 Mod 文件夹失败';
+      hilog.error(DOMAIN, TAG, 'pick mod folder failed: %{public}s', JSON.stringify(e));
+      this.statusTip = '选择或导入 Mod 文件夹失败';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
     }
   }
 
@@ -510,7 +515,9 @@ struct Launcher {
       });
     } catch (e) {
       this.endBusy();
-      this.statusTip = '导入 Mod 失败';
+      hilog.error(DOMAIN, TAG, 'mod import failed: %{public}s', JSON.stringify(e));
+      this.statusTip = '导入 Mod 失败（' + (e instanceof Error ? e.message : '未知错误') + '）';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
     this.endBusy();

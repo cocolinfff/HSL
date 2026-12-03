@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
@@ -71,9 +72,13 @@ struct RuntimePage {
         return;
       }
       const fu = new fileUri.FileUri(uris[0]);
-      uri = fu.path;
+      // Keep the picker URI: its temporary read grant covers Desktop/Documents,
+      // where the bare path is not readable. importRuntimePackage() falls back
+      // to fu.path if the URI cannot be opened.
+      uri = uris[0];
       name = fu.name;
     } catch (e) {
+      hilog.error(0x3301, 'HSLRuntimePage', 'pick failed: %{public}s', JSON.stringify(e));
       this.status = '选择文件失败';
       return;
     }

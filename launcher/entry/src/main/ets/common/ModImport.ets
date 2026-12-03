@@ -841,12 +841,81 @@ function stripScheme(uri: string): string {
   return uri;
 }
 
-function analyzeZip(zipPath: string, workBase: string, seq: number): DetectedMod[] {
-  const out: string = workBase + '/z' + seq.toString() + '-' + Date.now().toString(36);
+// Can this path be opened as-is? A DocumentViewPicker grant lives on the URI it
+// returned, so a bare path outside Download/HSL often cannot be opened even
+// though the user just picked the file.
+function canRead(path: string): boolean {
+  try {
+    const f: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
+    fs.closeSync(f.fd);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Copy `rawUriOrPath` (or `strippedPath` as a fallback) into the sandbox.
+ *
+ * Tries the picker URI first - that is the string the temporary read grant is
+ * attached to - and only then the plain path. Throws when neither can be read.
+ */
+function stageUriToFile(rawUriOrPath: string, strippedPath: string, dst: string): void {
+  const candidates: string[] = [];
+  if (rawUriOrPath.length > 0) {
+    candidates.push(rawUriOrPath);
+  }
+  if (strippedPath.length > 0 && strippedPath !== rawUriOrPath) {
+    candidates.push(strippedPath);
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    let input: fs.File | undefined = undefined;
+    let output: fs.File | undefined = undefined;
+    try {
+      input = fs.openSync(candidates[i], fs.OpenMode.READ_ONLY);
+      output = fs.openSync(dst, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      fs.copyFileSync(input.fd, output.fd);
+      return;
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'stage failed for %{public}s: %{public}s',
+        candidates[i], JSON.stringify(e));
+    } finally {
+      if (input !== undefined) {
+        try { fs.closeSync(input.fd); } catch (e) { }
+      }
+      if (output !== undefined) {
+        try { fs.closeSync(output.fd); } catch (e) { }
+      }
+    }
+  }
+  throw new Error('cannot read: ' + rawUriOrPath);
+}
+
+/**
+ * Extract one archive and return the mods inside it.
+ *
+ * `zlib.decompressFile` is ASYNC: without `await` the scan below ran against a
+ * half-extracted (or empty) directory, which is how a 62 MB LexNinja2.zip ended
+ * up reported as "压缩包里没有找到 Mod". The archive is staged into the sandbox
+ * first so a picker grant from Desktop/Documents keeps working.
+ */
+async function analyzeZip(rawUriOrPath: string, strippedPath: string,
+  workBase: string, seq: number): Promise<DetectedMod[]> {
+  const stamp: string = Date.now().toString(36);
+  const stagedZip: string = workBase + '/in' + seq.toString() + '-' + stamp + '.zip';
+  const out: string = workBase + '/z' + seq.toString() + '-' + stamp;
+  stageUriToFile(rawUriOrPath, strippedPath, stagedZip);
   mkdirp(out);
-  zlib.decompressFile(zipPath, out);
-  // Keep the extracted tree alive: importModsInto() installs from it below and
-  // removes workBase in its finally block.
+  try {
+    await zlib.decompressFile(stagedZip, out);
+  } finally {
+    removeTree(stagedZip);
+  }
+  if (listNames(out).length === 0) {
+    throw new Error('empty extract');
+  }
+  // Keep `out` alive: importModsInto() installs from it and removes workBase in
+  // its own finally block.
   return scanModTree(out);
 }
 
@@ -893,8 +962,10 @@ export async function importModsInto(
         }
         let found: DetectedMod[] = [];
         try {
-          found = analyzeZip(path, workBase, i);
+          found = await analyzeZip(raw, path, workBase, i);
         } catch (e) {
+          hilog.error(DOMAIN, TAG, 'unzip failed for %{public}s: %{public}s',
+            path.substring(path.lastIndexOf('/') + 1), JSON.stringify(e));
           notes.push('解压失败: ' + path.substring(path.lastIndexOf('/') + 1));
           continue;
         }
@@ -903,6 +974,22 @@ export async function importModsInto(
         }
         for (let j = 0; j < found.length; j++) {
           mods.push(found[j]);
+        }
+        continue;
+      }
+      // A loose pick (Desktop/Documents) carries its read grant on the URI, not on
+      // the bare path: stage it into the sandbox so installing it actually works.
+      if (!canRead(path)) {
+        const looseDir: string = workBase + '/loose' + i.toString();
+        mkdirp(looseDir);
+        const name: string = path.substring(path.lastIndexOf('/') + 1);
+        const stagedLoose: string = looseDir + '/' + name;
+        try {
+          stageUriToFile(raw, path, stagedLoose);
+          filePaths.push(stagedLoose);
+        } catch (e) {
+          hilog.error(DOMAIN, TAG, 'cannot read loose file %{public}s', name);
+          notes.push('无法读取: ' + name);
         }
         continue;
       }

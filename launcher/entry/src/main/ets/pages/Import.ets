@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { zlib } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { router } from '@kit.ArkUI';
 import {
   importGameFolder, importPckFile, ImportResult, storeInit, sandboxRoot,
@@ -131,12 +132,32 @@ struct Import {
       this.setProgress({ phase: '解压中', detail: '正在解压压缩包…', percent: -1 });
       const tmp: string = sandboxRoot() + '/import-tmp/' + Date.now().toString(36);
       mkdirp(tmp);
-      await zlib.decompressFile(uris[0], tmp);
+      // Stage the picker URI into the sandbox first: the temporary read grant is
+      // attached to the URI (Desktop/Documents), and zlib needs a plain path.
+      const stagedZip: string = tmp + '/in.zip';
+      let input: fs.File | undefined = undefined;
+      let output: fs.File | undefined = undefined;
+      try {
+        input = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+        output = fs.openSync(stagedZip,
+          fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        fs.copyFileSync(input.fd, output.fd);
+      } finally {
+        if (input !== undefined) {
+          try { fs.closeSync(input.fd); } catch (e) { }
+        }
+        if (output !== undefined) {
+          try { fs.closeSync(output.fd); } catch (e) { }
+        }
+      }
+      await zlib.decompressFile(stagedZip, tmp);
+      try { fs.unlinkSync(stagedZip); } catch (e) { }
       this.pickedPath = tmp;
       this.busy = false;
       this.scan();
     } catch (e) {
       this.busy = false;
+      hilog.error(0x3301, 'HSLImport', 'zip pick failed: %{public}s', JSON.stringify(e));
       this.status = '解压失败';
     }
   }

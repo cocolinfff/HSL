@@ -12,7 +12,7 @@
  * caller shows the remaining step to the user.
  */
 import { bundleManager, common } from '@kit.AbilityKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { zlib } from '@kit.BasicServicesKit';
 import { sharedRoot } from './Store';
@@ -163,24 +163,46 @@ function ensureDir(path: string): void {
   }
 }
 
-function copyFile(src: string, dst: string): void {
+function copyFile(src: string, dst: string, fallbackSrc?: string): void {
   ensureDir(dst.substring(0, dst.lastIndexOf('/')));
-  const input = fs.openSync(src, fs.OpenMode.READ_ONLY);
-  try {
-    const output = fs.openSync(dst, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-    try {
-      fs.copyFileSync(input.fd, output.fd);
-    } finally {
-      fs.closeSync(output);
-    }
-  } finally {
-    fs.closeSync(input);
+  const candidates: string[] = [];
+  if (src.length > 0) {
+    candidates.push(src);
   }
+  if (fallbackSrc !== undefined && fallbackSrc.length > 0 && fallbackSrc !== src) {
+    candidates.push(fallbackSrc);
+  }
+  let lastError: string = '';
+  for (let i = 0; i < candidates.length; i++) {
+    let input: fs.File | undefined = undefined;
+    try {
+      // The picker URI carries the temporary read grant; the plain path only
+      // works for locations the app can already read (Download/HSL, sandbox).
+      input = fs.openSync(candidates[i], fs.OpenMode.READ_ONLY);
+      const output: fs.File = fs.openSync(dst,
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.copyFileSync(input.fd, output.fd);
+      } finally {
+        fs.closeSync(output);
+      }
+      return;
+    } catch (e) {
+      lastError = JSON.stringify(e);
+    } finally {
+      if (input !== undefined) {
+        try { fs.closeSync(input.fd); } catch (e) { }
+      }
+    }
+  }
+  throw new Error('cannot read ' + src + ': ' + lastError);
 }
 
-function unzip(zipPath: string, outDir: string): void {
+// zlib.decompressFile() is async: awaiting it is mandatory, otherwise the
+// caller reads a half-extracted directory (a 62 MB zip looked "empty").
+async function unzip(zipPath: string, outDir: string): Promise<void> {
   ensureDir(outDir);
-  zlib.decompressFile(zipPath, outDir);
+  await zlib.decompressFile(zipPath, outDir);
 }
 
 function readText(path: string): string {
@@ -213,11 +235,11 @@ interface HapMeta {
 }
 
 /** Reads app.bundleName/versionCode/versionName out of a HAP's module.json. */
-function readHapMeta(hapPath: string, workDir: string): HapMeta {
+async function readHapMeta(hapPath: string, workDir: string): Promise<HapMeta> {
   const meta: HapMeta = { bundle: '', versionName: '', versionCode: 0 };
   const unpacked: string = workDir + '/unpacked';
   try {
-    unzip(hapPath, unpacked);
+    await unzip(hapPath, unpacked);
   } catch (e) {
     return meta;
   }
@@ -271,8 +293,16 @@ export async function importRuntimePackage(uri: string, fileName: string,
     onStep('读取安装包…');
   }
   const staged: string = work + '/' + fileName;
+  let pathForm: string = uri;
+  if (uri.startsWith('file://')) {
+    try {
+      pathForm = new fileUri.FileUri(uri).path;
+    } catch (e) {
+      pathForm = uri;
+    }
+  }
   try {
-    copyFile(uri, staged);
+    copyFile(uri, staged, pathForm);
   } catch (e) {
     return fail('复制安装包失败');
   }
@@ -284,7 +314,7 @@ export async function importRuntimePackage(uri: string, fileName: string,
     }
     const out: string = work + '/zip';
     try {
-      unzip(staged, out);
+      await unzip(staged, out);
     } catch (e) {
       return fail('解压 zip 失败');
     }
@@ -308,7 +338,7 @@ export async function importRuntimePackage(uri: string, fileName: string,
   if (onStep !== undefined) {
     onStep('校验安装包…');
   }
-  const meta: HapMeta = readHapMeta(hapPath, work);
+  const meta: HapMeta = await readHapMeta(hapPath, work);
   if (meta.bundle.length === 0) {
     return fail('安装包缺少 module.json（不是有效的 HAP）');
   }
