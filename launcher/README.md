@@ -75,7 +75,7 @@ product after the in-HAP loader can start the engine from a runtime pack.
 ```
 py -3 -I HSL/scripts/build_runtime_pack.py --id sts2-dev
 # device: Runtime page -> import zip / URL, or the debug LAN inbox
-py -3 -I HSL/scripts/push_runtime.py --host 192.168.31.138     --file build/hsl/runtime-pack/runtime-sts2-dev.zip
+py -3 -I HSL/scripts/push_runtime.py --host <device-ip>     --file build/hsl/runtime-pack/runtime-sts2-dev.zip
 ```
 
 The shell verifies `runtime.json` (size + SHA-256 per file) and publishes to
@@ -110,8 +110,8 @@ Same HoKit chain as the rest of the project:
 ```
 set HOKIT_P12_PWD=...
 py -3 scripts/sign_hap_hokit.py --hap build/hsl/launcher/hsl-launcher-unsigned.hap \
-    --connect 192.168.31.138:40483
+    --connect <device-ip>:40483
 py -3 -I scripts/run_device.py install --hap build/device/hsl-launcher-unsigned-hokit-signed.hap \
-    --connect 192.168.31.138:40483
-py -3 -I scripts/run_device.py launch --connect 192.168.31.138:40483
+    --connect <device-ip>:40483
+py -3 -I scripts/run_device.py launch --connect <device-ip>:40483
 ```

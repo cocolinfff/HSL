@@ -40,10 +40,16 @@ export interface RuntimeImportResult {
 
 const LAUNCHER_BUNDLE: string = 'com.sts2ohos.hsl';
 
+// Two shipping channels (+ one legacy alias). The labels and capability notes
+// are user-visible, so they say what actually differs: only CoreCLR can load
+// C# DLL mods (Harmony/BaseLib/RitsuLib), AOT is the stable resource-mod channel.
 const DESCRIPTORS: string[][] = [
-  ['aot', 'aot', 'AOT 稳定版', '引擎 + .NET AOT，原版游戏包即可运行'],
-  ['coreclr', 'coreclr', 'CoreCLR 测试版', '完整 .NET 运行时，可加载 DLL Mod'],
-  ['beta', 'beta', '测试版', '预发布引擎，功能最新但可能不稳定']
+  ['aot', 'aot', '稳定版（AOT）',
+    '内置 NativeAOT 运行时，启动快、只支持资源类 Mod（.pck），不支持 C# DLL Mod'],
+  ['coreclr', 'coreclr', '测试版（CoreCLR / DLL Mod）',
+    '完整 .NET 9 CoreCLR，支持 C# DLL Mod：Harmony / BaseLib / RitsuLib / 随机数预测等'],
+  ['beta', 'beta', '测试版（旧 beta 通道）',
+    '预发布 AOT 引擎，功能最新但可能不稳定；不支持 DLL Mod']
 ];
 
 export function runtimesRoot(): string {
@@ -56,6 +62,21 @@ export function packagesDir(): string {
 
 export function channelBundle(channel: string): string {
   return LAUNCHER_BUNDLE + '.runtime.' + channel;
+}
+
+// Only the CoreCLR channel hosts a managed runtime, so DLL/Harmony mods load
+// there. Used by the launcher to warn before launching AOT with DLL mods on.
+export function channelSupportsDll(channel: string): boolean {
+  return channel === 'coreclr';
+}
+
+export function channelLabel(channel: string): string {
+  for (const d of DESCRIPTORS) {
+    if (d[0] === channel) {
+      return d[2];
+    }
+  }
+  return channel;
 }
 
 export function runtimeChannels(): RuntimeChannel[] {

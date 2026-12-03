@@ -1,18 +1,21 @@
 import { common } from '@kit.AbilityKit';
-import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
+import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
-import { channelBundle } from '../common/Runtimes';
+import {
+  channelBundle, channelSupportsDll, channelLabel, RuntimeChannel, detectAll
+} from '../common/Runtimes';
+import { importModsInto, ModImportResult, DetectedMod } from '../common/ModImport';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import {
-  activeRuntimeId, findRuntimePack, listRuntimePacks, setActiveRuntime,
-  installRuntimeZip, RuntimePack, InstallResult, DownloadCancelToken
+  activeRuntimeId, findRuntimePack, listRuntimePacks,
+  RuntimePack, DownloadCancelToken
 } from '../common/Runtime';
 import {
   InstanceMeta, VersionMeta, ModEntry, LauncherSettings,
   storeInit, listInstances, listVersions, findVersion, findInstance,
   saveInstance, createInstance, touchInstance, prepareLaunch,
-  listInstanceMods, importModUri, importModFolderUri, deleteModFile,
+  listInstanceMods, setModEnabled, deleteModEntry, ensureInstanceDirs,
   isVersionReady, isInstanceCacheSynced, resolveVersionPck, filesDir,
   publicVersionPck, instanceDir, inboxDir,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings
@@ -89,6 +92,7 @@ struct Launcher {
 
   @State versions: VersionMeta[] = [];
   @State runtimePacks: RuntimePack[] = [];
+  @State channels: RuntimeChannel[] = [];
   @State activeRuntime: string = '';
 
   @State profileId: string = '';
@@ -201,6 +205,7 @@ struct Launcher {
     this.versions = listVersions();
     this.runtimePacks = listRuntimePacks();
     this.activeRuntime = activeRuntimeId();
+    this.channels = detectAll();
     this.consoleFileCount = settingsFiles().length;
     this.hasCrashLog = this.checkCrashLog();
 
@@ -230,12 +235,26 @@ struct Launcher {
   }
 
   private checkCrashLog(): boolean {
+    // Shell-side logs first, then the per-instance dir the runtime writes to.
     try {
       const p: string = resolveLogFile('crash.txt');
-      return p.length > 0 && fs.statSync(p).size > 0;
+      if (p.length > 0 && fs.statSync(p).size > 0) {
+        return true;
+      }
+    } catch (e) {
+    }
+    try {
+      const all: InstanceMeta[] = listInstances();
+      for (let i = 0; i < all.length; i++) {
+        const c: string = instanceDir(all[i].id) + '/logs/crash.txt';
+        if (fs.statSync(c).size > 0) {
+          return true;
+        }
+      }
     } catch (e) {
       return false;
     }
+    return false;
   }
 
   private activeProfile(): InstanceMeta | undefined {
@@ -359,10 +378,24 @@ struct Launcher {
     return '全屏';
   }
 
-  private chooseRuntime(id: string): void {
-    setActiveRuntime(id);
-    this.activeRuntime = id;
-    this.statusTip = '已切换运行时 ' + id;
+  private chooseChannel(channel: string): void {
+    if (channel === this.settings.runtimeChannel) {
+      return;
+    }
+    this.settings.runtimeChannel = channel;
+    saveLauncherSettings(this.settings);
+    this.statusTip = '已选择 ' + channelLabel(channel);
+    this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    this.refresh();
+  }
+
+  private channelInstalled(channel: string): boolean {
+    for (let i = 0; i < this.channels.length; i++) {
+      if (this.channels[i].channel === channel && this.channels[i].installed) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private chooseVersion(versionId: string): void {
@@ -371,20 +404,16 @@ struct Launcher {
     this.saveEdits('已选择 ' + (v !== undefined ? v.name : versionId));
   }
 
+  // Enabling/disabling physically moves the mod between <instance>/mods and
+  // <instance>/mods-disabled, because the runtime scans only the former.
   private toggleMod(fileName: string, on: boolean): void {
     const inst: InstanceMeta | undefined = this.activeProfile();
     if (inst === undefined) {
       return;
     }
-    const idx: number = inst.mods.indexOf(fileName);
-    if (on && idx < 0) {
-      inst.mods.push(fileName);
-    } else if (!on && idx >= 0) {
-      inst.mods.splice(idx, 1);
-    }
-    saveInstance(inst);
+    const res = setModEnabled(inst.id, fileName, on);
     this.modEntries = listInstanceMods(inst);
-    this.statusTip = (on ? '已启用 ' : '已禁用 ') + fileName;
+    this.statusTip = res.message;
   }
 
   private removeMod(fileName: string): void {
@@ -392,14 +421,38 @@ struct Launcher {
     if (inst === undefined) {
       return;
     }
-    const idx: number = inst.mods.indexOf(fileName);
-    if (idx >= 0) {
-      inst.mods.splice(idx, 1);
-      saveInstance(inst);
-    }
-    deleteModFile(inst.id, fileName);
+    deleteModEntry(inst.id, fileName);
     this.modEntries = listInstanceMods(inst);
     this.statusTip = '已移除 ' + fileName;
+  }
+
+  private dllModsBlocked(): boolean {
+    if (channelSupportsDll(this.settings.runtimeChannel)) {
+      return false;
+    }
+    for (let i = 0; i < this.modEntries.length; i++) {
+      if (this.modEntries[i].enabled && this.modEntries[i].hasDll) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private dllModCount(): number {
+    let n: number = 0;
+    for (let i = 0; i < this.modEntries.length; i++) {
+      if (this.modEntries[i].hasDll) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  private switchToCoreclr(): void {
+    this.settings.runtimeChannel = 'coreclr';
+    saveLauncherSettings(this.settings);
+    this.statusTip = '已切换到 ' + channelLabel('coreclr') + '，DLL Mod 生效';
+    this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
   }
 
   private async pickAndAddMods(): Promise<void> {
@@ -413,25 +466,14 @@ struct Launcher {
       const opt = new picker.DocumentSelectOptions();
       opt.maxSelectNumber = 12;
       opt.selectMode = picker.DocumentSelectMode.FILE;
-      opt.fileSuffixFilters = ['.pck', '.json', '.dll'];
+      opt.fileSuffixFilters = ['.zip', '.pck', '.dll', '.json'];
       const uris: string[] = await p.select(opt);
       if (uris.length === 0) {
         return;
       }
-      let added: number = 0;
-      for (let i = 0; i < uris.length; i++) {
-        const name: string = await importModUri(inst.id, uris[i]);
-        if ((name.endsWith('.pck') || name.endsWith('.dll')) && !inst.mods.includes(name)) {
-          inst.mods.push(name);
-        }
-        added++;
-      }
-      saveInstance(inst);
-      this.modEntries = listInstanceMods(inst);
-      this.statusTip = '已添加 ' + added.toString() + ' 个 Mod 文件';
-      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      await this.runModImport(inst, uris);
     } catch (e) {
-      this.statusTip = '添加 Mod 失败';
+      this.statusTip = '导入 Mod 失败';
     }
   }
 
@@ -450,52 +492,64 @@ struct Launcher {
       if (uris.length === 0) {
         return;
       }
-      const names: string[] = await importModFolderUri(inst.id, uris[0]);
-      for (let i = 0; i < names.length; i++) {
-        if (names[i].endsWith('.pck') && !inst.mods.includes(names[i])) {
-          inst.mods.push(names[i]);
-        }
-      }
-      saveInstance(inst);
-      this.modEntries = listInstanceMods(inst);
-      this.statusTip = '已导入 ' + names.length.toString() + ' 个 Mod 文件';
-      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      await this.runModImport(inst, uris);
     } catch (e) {
       this.statusTip = '导入 Mod 文件夹失败';
     }
   }
 
-  private async quickImportRuntimeZip(): Promise<void> {
-    if (this.busy) {
-      return;
-    }
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+  // One path for zips, folders and loose files: ModImport unwraps the nesting,
+  // splits multi-mod bundles and repairs incomplete manifests.
+  private async runModImport(inst: InstanceMeta, uris: string[]): Promise<void> {
+    this.startBusy('导入 Mod', uris.length > 1 ? (uris.length.toString() + ' 项') : '正在识别…');
+    let res: ModImportResult = { ok: false, message: '', mods: [], notes: [] };
     try {
-      const p = new picker.DocumentViewPicker(ctx);
-      const opt = new picker.DocumentSelectOptions();
-      opt.maxSelectNumber = 1;
-      opt.selectMode = picker.DocumentSelectMode.FILE;
-      opt.fileSuffixFilters = ['.zip'];
-      const uris: string[] = await p.select(opt);
-      if (uris.length === 0) {
-        return;
-      }
-      const fu = new fileUri.FileUri(uris[0]);
-      this.startBusy('安装运行时', fu.name);
-      const res: InstallResult = await installRuntimeZip(
-        fu.path,
-        'import:' + fu.name,
-        (msg: string) => { this.progressDetail = msg; },
-        (info: ProgressInfo) => { this.setProgress(info); }
-      );
-      this.endBusy();
-      this.statusTip = res.message;
-      this.getUIContext().getPromptAction().showToast({ message: res.message });
-      this.refresh();
+      res = await importModsInto(uris, inst.id, (msg: string) => {
+        this.progressDetail = msg;
+        this.statusTip = msg;
+      });
     } catch (e) {
       this.endBusy();
-      this.statusTip = '导入运行时失败';
+      this.statusTip = '导入 Mod 失败';
+      return;
     }
+    this.endBusy();
+    ensureInstanceDirs(inst.id);
+    this.modEntries = listInstanceMods(inst);
+    let msg: string = res.message;
+    const repaired: string[] = [];
+    for (let i = 0; i < res.mods.length; i++) {
+      const m: DetectedMod = res.mods[i];
+      if (m.repairs.length > 0) {
+        repaired.push(m.name + '（' + m.repairs.join('、') + '）');
+      }
+    }
+    if (repaired.length > 0) {
+      msg += ' · 自动修复: ' + repaired.join('；');
+    }
+    if (res.notes.length > 0 && !res.ok) {
+      msg = res.notes.join('；');
+    }
+    this.statusTip = msg;
+    this.getUIContext().getPromptAction().showToast({ message: msg });
+    if (res.mods.length > 0 && !channelSupportsDll(this.settings.runtimeChannel)) {
+      let hasDll: boolean = false;
+      for (let i = 0; i < res.mods.length; i++) {
+        if (res.mods[i].hasDll) {
+          hasDll = true;
+        }
+      }
+      if (hasDll) {
+        this.statusTip = msg + ' · DLL Mod 需要「测试版（CoreCLR）」运行时';
+      }
+    }
+  }
+
+  // Runtime installs are separate HAP bundles (scheme 2), so the picker lives
+  // on the Runtime page; the legacy zip-pack importer is not reachable from the
+  // launcher any more.
+  private quickImportRuntimeZip(): void {
+    router.pushUrl({ url: 'pages/Runtime' });
   }
 
   private async scanDownload(): Promise<void> {
@@ -700,6 +754,7 @@ struct Launcher {
           saveDir: instanceRoot + '/save',
           logDir: instanceRoot + '/logs',
           channel: loadLauncherSettings().runtimeChannel,
+          mpHost: inst.mpHost.trim(),
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
           resHeight: inst.resHeight,
@@ -887,56 +942,44 @@ struct Launcher {
         }
         .width('100%')
 
-        if (this.runtimePacks.length === 0) {
-          Row({ space: 10 }) {
-            Circle({ width: 7, height: 7 }).fill(this.theme.accent)
-            Text('内置运行时')
-              .fontSize(13)
-              .fontColor(this.theme.fg)
-              .layoutWeight(1)
-            this.m3Chip('默认', this.theme.onAccentSoft, this.theme.accentSoft)
-          }
-          .width('100%')
-          .padding({ left: 12, right: 12, top: 10, bottom: 10 })
-          .borderRadius(this.radius.item)
-          .backgroundColor(this.theme.bgCardAlt)
-        } else {
-          Column({ space: 6 }) {
-            ForEach(this.runtimePacks, (p: RuntimePack) => {
-              Row({ space: 10 }) {
-                Circle({ width: 7, height: 7 })
-                  .fill(p.id === this.activeRuntime ? this.theme.accent : this.theme.dim)
-                Column({ space: 2 }) {
-                  Row({ space: 6 }) {
-                    Text(p.id)
-                      .fontSize(13)
-                      .fontColor(p.id === this.activeRuntime ? this.theme.onAccentSoft : this.theme.fg)
-                      .fontWeight(p.id === this.activeRuntime ? FontWeight.Medium : FontWeight.Normal)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .layoutWeight(1)
-                    Text('v' + p.version)
-                      .fontSize(11)
-                      .fontColor(p.id === this.activeRuntime ? this.theme.accent : this.theme.dim)
-                  }
-                  .width('100%')
-                  Text(formatBytes(p.bytes))
-                    .fontSize(11)
-                    .fontColor(this.theme.dim)
+        // Two shipping runtimes: 稳定版（AOT）and 测试版（CoreCLR / DLL Mod）.
+        Column({ space: 6 }) {
+          ForEach(this.channels, (c: RuntimeChannel) => {
+            Row({ space: 10 }) {
+              Circle({ width: 7, height: 7 })
+                .fill(c.channel === this.settings.runtimeChannel
+                  ? this.theme.accent
+                  : (c.installed ? this.theme.ok : this.theme.dim))
+              Column({ space: 2 }) {
+                Row({ space: 6 }) {
+                  Text(c.label)
+                    .fontSize(13)
+                    .fontColor(c.channel === this.settings.runtimeChannel ? this.theme.onAccentSoft : this.theme.fg)
+                    .fontWeight(c.channel === this.settings.runtimeChannel ? FontWeight.Medium : FontWeight.Normal)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                  Text(c.installed ? '已安装' : '未安装')
+                    .fontSize(10)
+                    .fontColor(c.installed ? this.theme.ok : this.theme.dim)
                 }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
+                .width('100%')
+                Text(c.channel === 'coreclr' ? '支持 C# DLL Mod' : (c.channel === 'aot' ? '仅资源 Mod' : '预发布'))
+                  .fontSize(11)
+                  .fontColor(this.theme.dim)
               }
-              .width('100%')
-              .padding({ left: 12, right: 12, top: 9, bottom: 9 })
-              .borderRadius(this.radius.item)
-              .backgroundColor(p.id === this.activeRuntime ? this.theme.accentSoft : this.theme.bgCardAlt)
-              .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
-              .onClick(() => { this.chooseRuntime(p.id); })
-            }, (p: RuntimePack) => p.id + '_' + p.installedAt.toString())
-          }
-          .width('100%')
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+            }
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+            .borderRadius(this.radius.item)
+            .backgroundColor(c.channel === this.settings.runtimeChannel ? this.theme.accentSoft : this.theme.bgCardAlt)
+            .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
+            .onClick(() => { this.chooseChannel(c.channel); })
+          }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' + c.versionCode.toString())
         }
+        .width('100%')
       }
       .width('100%')
       .padding(14)
@@ -1395,7 +1438,7 @@ struct Launcher {
         .layoutWeight(1)
 
         Row({ space: 6 }) {
-          Button('+ 文件', { type: ButtonType.Normal })
+          Button('+ 导入 zip', { type: ButtonType.Normal })
             .height(28)
             .borderRadius(this.radius.btn)
             .fontSize(12)
@@ -1416,14 +1459,40 @@ struct Launcher {
       }
       .width('100%')
 
+      // Non-blocking hint: DLL mods are enabled but the AOT channel cannot load
+      // them, so the game would come up unmodded with no explanation.
+      if (this.dllModsBlocked()) {
+        Row({ space: 8 }) {
+          Text('DLL Mod 需要「' + channelLabel('coreclr') + '」运行时（AOT 通道只能加载资源 Mod）')
+            .fontSize(11)
+            .fontColor(this.theme.warn)
+            .layoutWeight(1)
+          Button('切换', { type: ButtonType.Normal })
+            .height(24)
+            .borderRadius(this.radius.chip)
+            .fontSize(11)
+            .fontColor(this.theme.accentText)
+            .backgroundColor(this.theme.accent)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => { this.switchToCoreclr(); })
+        }
+        .width('100%')
+        .padding({ left: 10, right: 8, top: 6, bottom: 6 })
+        .borderRadius(this.radius.item)
+        .backgroundColor(this.theme.warnSoft)
+      }
+
       if (this.modEntries.length === 0) {
         Column({ space: 8 }) {
           Text('暂无 Mod')
             .fontSize(14)
             .fontColor(this.theme.fgSub)
             .fontWeight(FontWeight.Medium)
-          Text('拖入 .pck / 文件夹，或点击右上角添加')
+          Text('拖入 .zip / 文件夹 / .pck / .dll，会自动识别并整理')
             .fontSize(12)
+            .fontColor(this.theme.dim)
+          Text('多层压缩包、一个包含多个 Mod、清单缺字段都能处理')
+            .fontSize(11)
             .fontColor(this.theme.dim)
         }
         .width('100%')
@@ -1451,11 +1520,19 @@ struct Launcher {
                     if (m.version.length > 0) {
                       this.m3Chip('v' + m.version, this.theme.fgSub, this.theme.bgCard)
                     }
-                    if (m.kind === 'dll') {
-                      this.m3Chip('DLL 不支持', this.theme.err, this.theme.errSoft)
-                    } else if (m.kind === 'autoload') {
-                      this.m3Chip('脚本', this.theme.ok, this.theme.okSoft)
-                    } else if (m.ext === 'pck') {
+                    if (m.hasDll) {
+                      this.m3Chip(
+                        channelSupportsDll(this.settings.runtimeChannel) ? 'DLL' : 'DLL·需 CoreCLR',
+                        channelSupportsDll(this.settings.runtimeChannel) ? this.theme.ok : this.theme.err,
+                        channelSupportsDll(this.settings.runtimeChannel) ? this.theme.okSoft : this.theme.errSoft
+                      )
+                    }
+                    if (m.kind === 'autoload') {
+                      this.m3Chip('脚本', this.theme.info, this.theme.infoSoft)
+                    }
+                    if (m.isDirEntry) {
+                      this.m3Chip('目录', this.theme.fgSub, this.theme.bgCard)
+                    } else if (m.kind === 'content') {
                       this.m3Chip(
                         m.hasManifest ? '资源' : '缺清单',
                         m.hasManifest ? this.theme.info : this.theme.warn,
@@ -1465,7 +1542,9 @@ struct Launcher {
                   }
                   .alignItems(VerticalAlign.Center)
 
-                  Text(m.fileName + ' · ' + formatBytes(m.bytes))
+                  Text(m.fileName + ' · ' + (m.isDirEntry
+                    ? (m.files.toString() + ' 个文件 · ' + formatBytes(m.bytes))
+                    : formatBytes(m.bytes)))
                     .fontSize(11)
                     .fontColor(this.theme.dim)
                     .maxLines(1)
@@ -1579,7 +1658,8 @@ struct Launcher {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            Text((this.activeRuntimePack() !== undefined ? this.activeRuntimePack()!.id : '内置运行时') +
+            Text(channelLabel(this.settings.runtimeChannel) +
+              (this.channelInstalled(this.settings.runtimeChannel) ? '' : '（未安装）') +
               ' · ' +
               (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '未选择游戏包') +
               ' · ' + this.windowModeLabel(this.editWindowMode) +

@@ -86,17 +86,16 @@ export async function requestDownloadPermission(ctx: common.UIAbilityContext): P
   }
 }
 
-// The :game process can open /data/storage/el2/base/files but not the public
-// Download mount, so the shell keeps a cached copy there for the engine. The
-// canonical user file stays in Download/HSL.
+// Legacy zip-pack channel only: the packed engine read a sandbox copy of the
+// pack. The standalone runtime apps read the public Download/HSL pack in place,
+// so this cache is kept solely for the old `GAME_CACHE` fallback path.
+//
+// There is deliberately no mods mirror here anymore: the runtime receives
+// `<instance>/mods` as a Want parameter and reads Download/HSL directly, so
+// copying mods into the sandbox only created a second, stale source of truth.
 export const GAME_CACHE_DIR: string = '/data/storage/el2/base/files/games/dev';
 export const GAME_CACHE: string = GAME_CACHE_DIR + '/game.pck';
 const GAME_CACHE_MARKER: string = GAME_CACHE_DIR + '/.version';
-
-// The engine mounts <main pack dir>/mods/*.pck; the :game process can read the
-// app-level sandbox but not the public Download mount, so mirror the selected
-// instance's mods next to the cached PCK.
-export const MODS_CACHE: string = '/data/storage/el2/base/files/mods';
 
 export interface CacheStatus {
   exists: boolean;
@@ -282,69 +281,6 @@ export async function ensureGameCacheFor(srcPck: string, versionId: string,
     hilog.error(DOMAIN, TAG, 'cache failed: %{public}s', JSON.stringify(e));
     return false;
   }
-}
-
-export function publishMods(instanceId: string, enabledMods?: string[]): number {
-  const flatSrc: string = storageRoot() + '/mods';
-  const legacySrc: string = storageRoot() + '/instances/' + instanceId + '/mods';
-  let src: string = flatSrc;
-  try {
-    if (fs.listFileSync(flatSrc).length === 0 && fs.listFileSync(legacySrc).length > 0) {
-      src = legacySrc;
-    }
-  } catch (e) {
-    src = flatSrc;
-  }
-  try {
-    fs.mkdirSync(MODS_CACHE, true);
-  } catch (e) {
-  }
-  try {
-    const stale: string[] = fs.listFileSync(MODS_CACHE);
-    for (let i = 0; i < stale.length; i++) {
-      try {
-        fs.unlinkSync(MODS_CACHE + '/' + stale[i]);
-      } catch (e) {
-      }
-    }
-  } catch (e) {
-  }
-
-  let allowAll: boolean = enabledMods === undefined;
-  const allowed: string[] = [];
-  if (enabledMods !== undefined) {
-    for (let i = 0; i < enabledMods.length; i++) {
-      const m: string = enabledMods[i];
-      if (!allowed.includes(m)) {
-        allowed.push(m);
-      }
-      if (m.endsWith('.pck')) {
-        const sidecar: string = m.substring(0, m.length - 4) + '.json';
-        if (!allowed.includes(sidecar)) {
-          allowed.push(sidecar);
-        }
-      }
-    }
-  }
-
-  let n: number = 0;
-  try {
-    const names: string[] = fs.listFileSync(src);
-    for (let i = 0; i < names.length; i++) {
-      const name: string = names[i];
-      if (!name.endsWith('.pck') && !name.endsWith('.json')) {
-        continue;
-      }
-      if (!allowAll && !allowed.includes(name)) {
-        continue;
-      }
-      fs.copyFileSync(src + '/' + name, MODS_CACHE + '/' + name);
-      n++;
-    }
-  } catch (e) {
-  }
-  hilog.info(DOMAIN, TAG, 'mods mirrored: %{public}d from %{public}s', n, src);
-  return n;
 }
 
 export async function ensureGameCache(): Promise<boolean> {

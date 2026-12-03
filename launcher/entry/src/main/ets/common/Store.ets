@@ -1,6 +1,6 @@
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import {
-  storageRoot, publishMods, ensureGameCacheFor, isCacheSyncedFor,
+  storageRoot, ensureGameCacheFor, isCacheSyncedFor,
   copyFileWithProgress, GAME_CACHE
 } from './GameStorage';
 import { applyConsole } from './Console';
@@ -36,9 +36,9 @@ export interface InstanceMeta {
 }
 
 export interface ModEntry {
-  fileName: string;
+  fileName: string;   // key inside mods/: a directory name or a flat file name
   stem: string;
-  ext: string;
+  ext: string;        // 'dir' for directory mods, else pck/dll
   bytes: number;
   enabled: boolean;
   hasManifest: boolean;
@@ -46,8 +46,12 @@ export interface ModEntry {
   version: string;
   autoload: string;
   hasDll: boolean;
-  // autoload: Godot script entry; content: mounts resources only;
-  // dll: needs a managed runtime (unsupported by the AOT runtime).
+  hasPck: boolean;
+  isDirEntry: boolean;
+  files: number;
+  // loader: directory mod (RitsuLib/RandomForeseer style, keeps its own tree);
+  // autoload: Godot script entry; content: resources only;
+  // pck+dll / dll: needs the CoreCLR runtime.
   kind: string;
 }
 
@@ -93,10 +97,13 @@ export function storeInit(sandboxFilesDir: string): void {
   FILES = root.length > 0 ? root : SANDBOX + '/HSL';
   mkdirp(FILES);
   mkdirp(versionsDir());
+  mkdirp(instancesDir());
   mkdirp(modsDir());
   mkdirp(inboxDir());
   mkdirp(SANDBOX + '/games');
+  migrateInstanceTrees();
   migrateLegacyLayout();
+  adoptLegacyMods();
   // Drop stale extraction dirs from interrupted imports.
   const tmp: string = SANDBOX + '/import-tmp';
   try {
@@ -109,39 +116,129 @@ export function storeInit(sandboxFilesDir: string): void {
   console.info(TAG, 'layout public=' + FILES + ' sandbox=' + SANDBOX);
 }
 
-// Migrates older Download/HSL/instances/<id>/mods into flat Download/HSL/mods
-// and removes empty obsolete folders (such as active/) without data loss.
-function migrateLegacyLayout(): void {
-  const legacyInstances: string = FILES + '/instances';
-  if (exists(legacyInstances)) {
-    const dirs: string[] = listDirs(legacyInstances);
-    const dstMods: string = modsDir();
-    for (let i = 0; i < dirs.length; i++) {
-      const srcMods: string = legacyInstances + '/' + dirs[i] + '/mods';
-      if (!exists(srcMods)) {
-        continue;
-      }
+// Old builds kept instances under the app sandbox (<files>/profiles/<id>),
+// which the runtime bundle cannot reach. Move every instance tree into the
+// shared Download/HSL/instances/<id>/ once, keeping mods, saves and logs.
+function migrateInstanceTrees(): void {
+  const legacy: string = SANDBOX + '/profiles';
+  if (!exists(legacy)) {
+    return;
+  }
+  const dirs: string[] = listDirs(legacy);
+  for (let i = 0; i < dirs.length; i++) {
+    const src: string = legacy + '/' + dirs[i];
+    const dst: string = instancesDir() + '/' + dirs[i];
+    if (!exists(dst)) {
+      mkdirp(dst);
+      copyTreeInto(src, dst);
+      removeTree(src);
+      console.info(TAG, 'instance migrated ' + dirs[i]);
+      continue;
+    }
+    // Both exist: merge missing files, do not overwrite newer public state.
+    copyTreeInto(src, dst);
+  }
+  try {
+    fs.rmdirSync(legacy);
+  } catch (e) {
+  }
+}
+
+function copyTreeInto(src: string, dst: string): void {
+  mkdirp(dst);
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(src);
+  } catch (e) {
+    return;
+  }
+  for (let i = 0; i < names.length; i++) {
+    const from: string = src + '/' + names[i];
+    const to: string = dst + '/' + names[i];
+    let isDir: boolean = false;
+    try {
+      isDir = fs.statSync(from).isDirectory();
+    } catch (e) {
+      continue;
+    }
+    if (isDir) {
+      copyTreeInto(from, to);
+      continue;
+    }
+    if (exists(to)) {
+      continue;
+    }
+    try {
+      fs.copyFileSync(from, to);
+    } catch (e) {
+    }
+  }
+}
+
+// Pre-per-instance builds kept one flat Download/HSL/mods/ library shared by
+// every instance. Adopt it into the first instance so nothing is lost, then
+// leave the (now empty) folder behind for older builds.
+function adoptLegacyMods(): void {
+  const flat: string = modsDir();
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(flat);
+  } catch (e) {
+    return;
+  }
+  if (names.length === 0) {
+    return;
+  }
+  const all: InstanceMeta[] = listInstances();
+  if (all.length === 0) {
+    return;
+  }
+  const dst: string = instanceModsDir(all[0].id);
+  mkdirp(dst);
+  let moved: number = 0;
+  for (let i = 0; i < names.length; i++) {
+    const src: string = flat + '/' + names[i];
+    const to: string = dst + '/' + names[i];
+    if (exists(to)) {
+      continue;
+    }
+    try {
+      fs.renameSync(src, to);
+      moved++;
+    } catch (e) {
       try {
-        const names: string[] = fs.listFileSync(srcMods);
-        for (let j = 0; j < names.length; j++) {
-          const dst: string = dstMods + '/' + names[j];
-          if (!exists(dst)) {
-            try {
-              fs.copyFileSync(srcMods + '/' + names[j], dst);
-            } catch (ce) {
-            }
-          }
+        if (fs.statSync(src).isDirectory()) {
+          copyTreeInto(src, to);
+        } else {
+          fs.copyFileSync(src, to);
         }
-      } catch (e) {
+        moved++;
+      } catch (ce) {
       }
     }
   }
+  if (moved > 0) {
+    console.info(TAG, 'adopted ' + moved.toString() + ' legacy mod(s) into ' + all[0].id);
+  }
+}
+
+// Removes empty obsolete folders (such as the zip-pack era active/) safely.
+function migrateLegacyLayout(): void {
   const legacyActive: string = FILES + '/active';
   if (exists(legacyActive)) {
     try {
       const items: string[] = fs.listFileSync(legacyActive);
       if (items.length === 0) {
         fs.rmdirSync(legacyActive);
+      }
+    } catch (e) {
+    }
+  }
+  const sandboxActive: string = SANDBOX + '/active';
+  if (exists(sandboxActive)) {
+    try {
+      if (fs.listFileSync(sandboxActive).length === 0) {
+        fs.rmdirSync(sandboxActive);
       }
     } catch (e) {
     }
@@ -193,8 +290,43 @@ export function inboxDir(): string {
   return FILES + '/inbox';
 }
 
+// Instances MUST live in the shared Download/HSL tree: the runtime app is a
+// different bundle and cannot read this app's sandbox, while both bundles hold
+// ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY. <instance>/{mods,save,logs}
+// are handed to the runtime as Want parameters, so a sandbox path here means
+// "launcher works, game sees no mods and writes no saves".
 export function instancesDir(): string {
-  return SANDBOX + '/profiles';
+  return FILES + '/instances';
+}
+
+// Per-instance mod directory (enabled) and its disabled sibling. Presence is
+// the single source of truth: the game scans mods/ and nothing else, so a mod
+// is enabled exactly when it sits there.
+export function instanceModsDir(id: string): string {
+  return instanceDir(id) + '/mods';
+}
+
+export function modsDirFor(id: string): string {
+  return instanceModsDir(id);
+}
+
+export function modsOffDirFor(id: string): string {
+  return instanceDir(id) + '/mods-disabled';
+}
+
+export function instanceSaveDir(id: string): string {
+  return instanceDir(id) + '/save';
+}
+
+export function instanceLogsDir(id: string): string {
+  return instanceDir(id) + '/logs';
+}
+
+export function ensureInstanceDirs(id: string): void {
+  mkdirp(instanceDir(id));
+  mkdirp(instanceModsDir(id));
+  mkdirp(instanceSaveDir(id));
+  mkdirp(instanceLogsDir(id));
 }
 
 export function activeDir(): string {
@@ -625,8 +757,7 @@ export function findInstance(id: string): InstanceMeta | undefined {
 }
 
 export function saveInstance(instance: InstanceMeta): void {
-  mkdirp(instanceDir(instance.id));
-  mkdirp(modsDir());
+  ensureInstanceDirs(instance.id);
   writeText(instanceDir(instance.id) + '/instance.json', JSON.stringify(instance, null, 2));
 }
 
@@ -682,19 +813,14 @@ export function duplicateInstance(sourceId: string): InstanceMeta | undefined {
   };
   saveInstance(clone);
 
-  const srcModsDir: string = instanceDir(src.id) + '/mods';
-  const dstModsDir: string = instanceDir(clone.id) + '/mods';
-  mkdirp(dstModsDir);
-  try {
-    const names: string[] = fs.listFileSync(srcModsDir);
-    for (let i = 0; i < names.length; i++) {
-      try {
-        fs.copyFileSync(srcModsDir + '/' + names[i], dstModsDir + '/' + names[i]);
-      } catch (e) {
-      }
-    }
-  } catch (e) {
+  // Whole mods tree (directory mods keep lib/, compat/, shared/ intact).
+  copyTreeInto(instanceModsDir(src.id), instanceModsDir(clone.id));
+  copyTreeInto(modsOffDirFor(src.id), modsOffDirFor(clone.id));
+  clone.mods = [];
+  for (let i = 0; i < src.mods.length; i++) {
+    clone.mods.push(src.mods[i]);
   }
+  saveInstance(clone);
   return clone;
 }
 
@@ -709,44 +835,167 @@ export function touchInstance(id: string): void {
 
 // --- mods ---------------------------------------------------------------
 
-export function listModFiles(_instanceId?: string): string[] {
-  const dir: string = modsDir();
-  mkdirp(dir);
-  const out: string[] = [];
+export interface ModToggleResult {
+  ok: boolean;
+  message: string;
+}
+
+function isDirPath(path: string): boolean {
   try {
-    const names: string[] = fs.listFileSync(dir);
-    for (let i = 0; i < names.length; i++) {
-      if (names[i].endsWith('.dll') || names[i].endsWith('.pck')) {
-        out.push(names[i]);
+    return fs.statSync(path).isDirectory();
+  } catch (e) {
+    return false;
+  }
+}
+
+function stemOfName(name: string): string {
+  const dot: number = name.lastIndexOf('.');
+  return dot > 0 ? name.substring(0, dot) : name;
+}
+
+function extOfName(name: string): string {
+  const dot: number = name.lastIndexOf('.');
+  return dot >= 0 ? name.substring(dot + 1).toLowerCase() : '';
+}
+
+function listNamesIn(dir: string): string[] {
+  try {
+    return fs.listFileSync(dir);
+  } catch (e) {
+    return [];
+  }
+}
+
+// Finds the manifest of a mod directory: `<dir>.json` first, then the legacy
+// `mod_manifest.json`, then any json that looks like a mod manifest.
+function manifestInDir(dir: string): string {
+  const names: string[] = listNamesIn(dir);
+  const stem: string = dir.substring(dir.lastIndexOf('/') + 1);
+  const preferred: string[] = [stem + '.json', 'mod_manifest.json', 'manifest.json', 'mod.json'];
+  for (let i = 0; i < preferred.length; i++) {
+    for (let j = 0; j < names.length; j++) {
+      if (names[j].toLowerCase() === preferred[i].toLowerCase()) {
+        return dir + '/' + names[j];
       }
     }
-  } catch (e) {
   }
-  out.sort();
+  for (let j = 0; j < names.length; j++) {
+    if (extOfName(names[j]) !== 'json') {
+      continue;
+    }
+    const raw: string = readText(dir + '/' + names[j]);
+    if (raw.length === 0) {
+      continue;
+    }
+    try {
+      const doc = JSON.parse(raw) as Record<string, Object>;
+      if (doc['id'] !== undefined || doc['pck_name'] !== undefined || doc['has_dll'] !== undefined ||
+        doc['has_pck'] !== undefined || doc['autoload'] !== undefined) {
+        return dir + '/' + names[j];
+      }
+    } catch (e) {
+    }
+  }
+  return '';
+}
+
+function dirBytes(dir: string): number {
+  let total: number = 0;
+  const names: string[] = listNamesIn(dir);
+  for (let i = 0; i < names.length; i++) {
+    const full: string = dir + '/' + names[i];
+    if (isDirPath(full)) {
+      total += dirBytes(full);
+    } else {
+      try {
+        total += fs.statSync(full).size;
+      } catch (e) {
+      }
+    }
+  }
+  return total;
+}
+
+function countFiles(dir: string): number {
+  let n: number = 0;
+  const names: string[] = listNamesIn(dir);
+  for (let i = 0; i < names.length; i++) {
+    const full: string = dir + '/' + names[i];
+    if (isDirPath(full)) {
+      n += countFiles(full);
+    } else {
+      n++;
+    }
+  }
+  return n;
+}
+
+// One ModEntry per installed mod of this instance. Directory mods (loader mods
+// with lib/, compat/, shared/) and legacy flat pck/dll pairs are both reported.
+export function listInstanceMods(instance: InstanceMeta): ModEntry[] {
+  const out: ModEntry[] = [];
+  const onDir: string = instanceModsDir(instance.id);
+  const offDir: string = modsOffDirFor(instance.id);
+  mkdirp(onDir);
+  collectModEntries(onDir, true, out);
+  collectModEntries(offDir, false, out);
+  out.sort((a: ModEntry, b: ModEntry): number => {
+    if (a.enabled !== b.enabled) {
+      return a.enabled ? -1 : 1;
+    }
+    if (a.displayName === b.displayName) {
+      return 0;
+    }
+    return a.displayName < b.displayName ? -1 : 1;
+  });
   return out;
 }
 
-export function listInstanceMods(instance: InstanceMeta): ModEntry[] {
-  const dir: string = modsDir();
-  const files: string[] = listModFiles(instance.id);
-  const out: ModEntry[] = [];
-  for (let i = 0; i < files.length; i++) {
-    const fn: string = files[i];
-    const dot: number = fn.lastIndexOf('.');
-    const stem: string = dot > 0 ? fn.substring(0, dot) : fn;
-    const ext: string = dot > 0 ? fn.substring(dot + 1).toLowerCase() : '';
-    let bytes: number = 0;
-    try {
-      bytes = fs.statSync(dir + '/' + fn).size;
-    } catch (e) {
+function collectModEntries(dir: string, enabled: boolean, out: ModEntry[]): void {
+  const names: string[] = listNamesIn(dir);
+  for (let i = 0; i < names.length; i++) {
+    const name: string = names[i];
+    const full: string = dir + '/' + name;
+    const isDir: boolean = isDirPath(full);
+    const ext: string = isDir ? 'dir' : extOfName(name);
+    if (!isDir && ext !== 'pck' && ext !== 'dll') {
+      continue;
     }
-    const manifestPath: string = dir + '/' + stem + '.json';
-    const hasManifest: boolean = exists(manifestPath);
+    const key: string = name;
+    const stem: string = isDir ? name : stemOfName(name);
+    let manifestPath: string = '';
+    let hasManifest: boolean = false;
     let displayName: string = stem;
     let version: string = '';
     let autoload: string = '';
-    let hasDll: boolean = ext === 'dll';
-    let kind: string = ext === 'dll' ? 'dll' : (hasManifest ? 'content' : 'unknown');
+    let hasDll: boolean = !isDir && ext === 'dll';
+    let kind: string = isDir ? 'loader' : (ext === 'dll' ? 'dll' : 'content');
+    let fileCount: number = 1;
+    let bytes: number = 0;
+    let hasPck: boolean = !isDir && ext === 'pck';
+    if (isDir) {
+      manifestPath = manifestInDir(full);
+      hasManifest = manifestPath.length > 0;
+      fileCount = countFiles(full);
+      bytes = dirBytes(full);
+      // Any root payload inside the mod directory counts.
+      const inner: string[] = listNamesIn(full);
+      for (let j = 0; j < inner.length; j++) {
+        const e: string = extOfName(inner[j]);
+        if (e === 'pck') {
+          hasPck = true;
+        } else if (e === 'dll') {
+          hasDll = true;
+        }
+      }
+    } else {
+      manifestPath = dir + '/' + stem + '.json';
+      hasManifest = exists(manifestPath);
+      try {
+        bytes = fs.statSync(full).size;
+      } catch (e) {
+      }
+    }
     if (hasManifest) {
       const raw: string = readText(manifestPath);
       if (raw.length > 0) {
@@ -761,104 +1010,87 @@ export function listInstanceMods(instance: InstanceMeta): ModEntry[] {
           if (m.autoload !== undefined) {
             autoload = m.autoload;
           }
+          if (m.script !== undefined && autoload.length === 0) {
+            autoload = m.script;
+          }
           if (m.has_dll === true) {
             hasDll = true;
           }
-          if (autoload.length > 0) {
-            kind = 'autoload';
-          } else if (hasDll) {
-            kind = 'dll';
+          if (m.has_pck === true) {
+            hasPck = true;
           }
         } catch (e) {
         }
       }
     }
+    if (hasDll) {
+      kind = hasPck ? 'pck+dll' : 'dll';
+    } else if (autoload.length > 0) {
+      kind = 'autoload';
+    }
     out.push({
-      fileName: fn,
+      fileName: key,
       stem: stem,
       ext: ext,
       bytes: bytes,
-      enabled: instance.mods.includes(fn),
+      enabled: enabled,
       hasManifest: hasManifest,
       displayName: displayName,
       version: version,
       autoload: autoload,
       hasDll: hasDll,
+      hasPck: hasPck,
+      isDirEntry: isDir,
+      files: fileCount,
       kind: kind
     });
   }
-  return out;
 }
 
-export function importMod(_instanceId: string, srcPath: string, fileName: string): void {
-  const dir: string = modsDir();
-  mkdirp(dir);
+// Moves a mod between mods/ (enabled) and mods-disabled/ (disabled). The
+// runtime only ever scans the former, so this is what actually turns a mod off.
+export function setModEnabled(instanceId: string, key: string, on: boolean): ModToggleResult {
+  const onDir: string = instanceModsDir(instanceId);
+  const offDir: string = modsOffDirFor(instanceId);
+  mkdirp(onDir);
+  mkdirp(offDir);
+  const from: string = (on ? offDir : onDir) + '/' + key;
+  const to: string = (on ? onDir : offDir) + '/' + key;
+  if (!exists(from)) {
+    return { ok: false, message: '找不到 ' + key };
+  }
+  if (exists(to)) {
+    removeTree(to);
+  }
   try {
-    fs.copyFileSync(srcPath, dir + '/' + fileName);
+    fs.renameSync(from, to);
   } catch (e) {
-    throw new Error('复制 Mod 失败: ' + fileName);
+    // Cross-directory fallback: copy then drop the source.
+    copyTreeInto(from, to);
+    removeTree(from);
   }
+  const inst: InstanceMeta | undefined = findInstance(instanceId);
+  if (inst !== undefined) {
+    const idx: number = inst.mods.indexOf(key);
+    if (on && idx < 0) {
+      inst.mods.push(key);
+    } else if (!on && idx >= 0) {
+      inst.mods.splice(idx, 1);
+    }
+    saveInstance(inst);
+  }
+  return { ok: true, message: (on ? '已启用 ' : '已禁用 ') + key };
 }
 
-export async function importModUri(_instanceId: string, uri: string): Promise<string> {
-  const dir: string = modsDir();
-  mkdirp(dir);
-  const fu = new fileUri.FileUri(uri);
-  const name: string = fu.name;
-  const dst: string = dir + '/' + name;
-  try {
-    await fs.copyFile(uri, dst);
-    return name;
-  } catch (e) {
-    const srcFile: fs.File = fs.openSync(uri, fs.OpenMode.READ_ONLY);
-    try {
-      await fs.copyFile(srcFile.fd, dst);
-      return name;
-    } finally {
-      fs.closeSync(srcFile.fd);
-    }
-  }
-}
-
-// Imports a Workshop-style mod folder (flat: <name>.pck + <name>.json) into
-// Download/HSL/mods/. Extra files (readme, dll) are copied too, so the manifest
-// and pack stay next to each other as the engine loader expects.
-export async function importModFolderUri(_instanceId: string, uri: string): Promise<string[]> {
-  const dir: string = modsDir();
-  mkdirp(dir);
-  const src: string = new fileUri.FileUri(uri).path;
-  const names: string[] = fs.listFileSync(src);
-  const copied: string[] = [];
-  for (let i = 0; i < names.length; i++) {
-    const n: string = names[i];
-    const lower: string = n.toLowerCase();
-    if (!lower.endsWith('.pck') && !lower.endsWith('.json') &&
-      !lower.endsWith('.dll') && !lower.endsWith('.txt')) {
-      continue;
-    }
-    try {
-      await fs.copyFile(src + '/' + n, dir + '/' + n);
-      copied.push(n);
-    } catch (e) {
-      console.warn(TAG + ' copy ' + n + ' failed: ' + JSON.stringify(e));
-    }
-  }
-  return copied;
-}
-
-export function deleteModFile(_instanceId: string, fileName: string): void {
-  const dir: string = modsDir();
-  try {
-    fs.unlinkSync(dir + '/' + fileName);
-  } catch (e) {
-  }
-  if (fileName.endsWith('.pck')) {
-    const sidecar: string = fileName.substring(0, fileName.length - 4) + '.json';
-    try {
-      if (exists(dir + '/' + sidecar)) {
-        fs.unlinkSync(dir + '/' + sidecar);
-      }
-    } catch (e) {
+export function deleteModEntry(instanceId: string, key: string): void {
+  removeTree(instanceModsDir(instanceId) + '/' + key);
+  removeTree(modsOffDirFor(instanceId) + '/' + key);
+  const inst: InstanceMeta | undefined = findInstance(instanceId);
+  if (inst !== undefined) {
+    const idx: number = inst.mods.indexOf(key);
+    if (idx >= 0) {
+      inst.mods.splice(idx, 1);
+      saveInstance(inst);
     }
   }
 }
@@ -1047,7 +1279,7 @@ export async function prepareLaunch(instance: InstanceMeta,
     if (onProgress !== undefined) {
       onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
     }
-    publishMods(instance.id, instance.mods);
+    ensureInstanceDirs(instance.id);
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);
     return { ok: true, message: '就绪（直读 Download/HSL）' };
@@ -1078,7 +1310,7 @@ export async function prepareLaunch(instance: InstanceMeta,
   if (onProgress !== undefined) {
     onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
   }
-  publishMods(instance.id, instance.mods);
+  ensureInstanceDirs(instance.id);
   writeMpHost(instance.mpHost.trim());
   applyConsole(instance.consoleUnlocked === true);
   if (onProgress !== undefined) {

@@ -1,7 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { storeInit, resolveLogFile, loadLauncherSettings } from '../common/Store';
+import {
+  storeInit, resolveLogFile, loadLauncherSettings, listInstances, instanceLogsDir
+} from '../common/Store';
 import {
   ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens, formatBytes
 } from '../common/Theme';
@@ -15,6 +17,10 @@ interface LogFile {
 
 const NAMES: string[] = ['crash.txt', 'stderr.log', 'stdout.log',
   'crash.txt.prev', 'stderr.log.prev', 'stdout.log.prev', 'mp_host.txt', 'seccomp.log'];
+// The runtime app writes its engine/CoreCLR logs into <instance>/logs, so those
+// must be listed next to the shell-side ones (otherwise "no logs" after a crash).
+const INSTANCE_NAMES: string[] = ['stderr.log', 'stdout.log', 'crash.txt',
+  'hostfxr.log', 'clr.log', 'mm.log'];
 
 @Entry
 @Component
@@ -52,6 +58,23 @@ struct Logs {
       } catch (e) {
       }
     }
+    const instances = listInstances();
+    for (let i = 0; i < instances.length; i++) {
+      const dir: string = instanceLogsDir(instances[i].id);
+      for (let j = 0; j < INSTANCE_NAMES.length; j++) {
+        const path: string = dir + '/' + INSTANCE_NAMES[j];
+        try {
+          const sz: number = fs.statSync(path).size;
+          out.push({
+            name: instances[i].name + ' / ' + INSTANCE_NAMES[j],
+            path: path,
+            size: sz,
+            isCrash: INSTANCE_NAMES[j].startsWith('crash.txt') && sz > 0
+          });
+        } catch (e) {
+        }
+      }
+    }
     this.files = out;
     if (this.current.length > 0) {
       this.open(this.current);
@@ -60,10 +83,19 @@ struct Logs {
     }
   }
 
+  private pathOf(name: string): string {
+    for (let i = 0; i < this.files.length; i++) {
+      if (this.files[i].name === name) {
+        return this.files[i].path;
+      }
+    }
+    return resolveLogFile(name);
+  }
+
   private open(name: string): void {
     this.current = name;
     try {
-      const p: string = resolveLogFile(name);
+      const p: string = this.pathOf(name);
       if (p.length === 0) {
         this.content = '';
         this.note = '文件不存在';

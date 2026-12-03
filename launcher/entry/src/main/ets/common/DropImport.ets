@@ -6,9 +6,9 @@ import { unifiedDataChannel } from '@kit.ArkData';
 import {
   importGameFolder, importPckFile, createInstance, loadLauncherSettings,
   saveLauncherSettings, sandboxRoot, mkdirp, removeTree, exists,
-  locateGameRoot, findGamePckInDir, findInstance, listInstances, saveInstance,
-  importModUri, importModFolderUri, modsDir
+  locateGameRoot, findGamePckInDir, findInstance, listInstances, saveInstance
 } from './Store';
+import { importModsInto, ModImportResult } from './ModImport';
 import { copyFileWithProgress } from './GameStorage';
 import { installRuntimeZip, setActiveRuntime } from './Runtime';
 import { ProgressCallback } from './Theme';
@@ -200,60 +200,18 @@ function newInstanceFor(versionId: string, name: string): void {
   saveLauncherSettings(settings);
 }
 
-function enableModsOnInstance(instanceId: string, fileNames: string[]): void {
-  const inst = findInstance(instanceId);
-  if (inst === undefined) {
-    return;
-  }
-  let changed: boolean = false;
-  for (let i = 0; i < fileNames.length; i++) {
-    const n: string = fileNames[i];
-    if ((n.endsWith('.pck') || n.endsWith('.dll')) && !inst.mods.includes(n)) {
-      inst.mods.push(n);
-      changed = true;
+function modSummary(res: ModImportResult): string {
+  let msg: string = res.message;
+  for (let i = 0; i < res.mods.length; i++) {
+    const repairs: string[] = res.mods[i].repairs;
+    if (repairs.length > 0) {
+      msg += '；' + res.mods[i].name + '：' + repairs.join('、');
     }
   }
-  if (changed) {
-    saveInstance(inst);
+  if (res.notes.length > 0) {
+    msg += '；' + res.notes.join('；');
   }
-}
-
-function importModsFromExtractedDir(dir: string, instanceId: string): number {
-  const dstDir: string = modsDir();
-  mkdirp(dstDir);
-  const copied: string[] = [];
-  const scanDir = (cur: string, depth: number): void => {
-    if (depth > 2) {
-      return;
-    }
-    let names: string[] = [];
-    try {
-      names = fs.listFileSync(cur);
-    } catch (e) {
-      return;
-    }
-    for (let i = 0; i < names.length; i++) {
-      const n: string = names[i];
-      const full: string = cur + '/' + n;
-      if (isDirectoryPath(full)) {
-        scanDir(full, depth + 1);
-        continue;
-      }
-      const lower: string = n.toLowerCase();
-      if (lower.endsWith('.pck') || lower.endsWith('.json') || lower.endsWith('.dll')) {
-        try {
-          fs.copyFileSync(full, dstDir + '/' + n);
-          copied.push(n);
-        } catch (e) {
-        }
-      }
-    }
-  };
-  scanDir(dir, 0);
-  if (copied.length > 0) {
-    enableModsOnInstance(instanceId, copied);
-  }
-  return copied.length;
+  return msg;
 }
 
 async function dropOne(
@@ -288,13 +246,14 @@ async function dropOne(
       return '已导入游戏本体 ' + res.version.name;
     }
     if (targetInstanceId !== undefined && targetInstanceId.length > 0) {
-      const modFiles: string[] = await importModFolderUri(targetInstanceId, rawUri);
-      if (modFiles.length > 0) {
-        enableModsOnInstance(targetInstanceId, modFiles);
-        return '已导入 Mod 目录 (' + modFiles.length.toString() + ' 个文件)';
+      onStep('扫描 Mod 目录…');
+      const res: ModImportResult = await importModsInto([rawUri], targetInstanceId, onStep);
+      if (res.ok) {
+        return modSummary(res);
       }
+      return res.notes.length > 0 ? res.notes.join('；') : '目录中未找到 Mod';
     }
-    return '目录中未找到游戏本体或 Mod 文件';
+    return '请先创建实例后再拖入 Mod';
   }
 
   // 2. Dropped .pck file (game body or Mod)
@@ -314,13 +273,8 @@ async function dropOne(
       return '已导入游戏本体 ' + res.version.name;
     }
     if (targetInstanceId !== undefined && targetInstanceId.length > 0) {
-      try {
-        const added: string = await importModUri(targetInstanceId, rawUri);
-        enableModsOnInstance(targetInstanceId, [added]);
-        return '已导入 Mod ' + added;
-      } catch (e) {
-        return '导入 Mod 失败: ' + fileName;
-      }
+      const res: ModImportResult = await importModsInto([rawUri], targetInstanceId, onStep);
+      return res.ok ? modSummary(res) : ('导入 Mod 失败: ' + fileName);
     }
     return '请先创建实例后再拖入 Mod';
   }
@@ -328,13 +282,8 @@ async function dropOne(
   // 3. Dropped Mod sidecar (.json / .dll)
   if (lower.endsWith('.json') || lower.endsWith('.dll')) {
     if (targetInstanceId !== undefined && targetInstanceId.length > 0) {
-      try {
-        const added: string = await importModUri(targetInstanceId, rawUri);
-        enableModsOnInstance(targetInstanceId, [added]);
-        return '已导入 Mod 文件 ' + added;
-      } catch (e) {
-        return '导入失败: ' + fileName;
-      }
+      const res: ModImportResult = await importModsInto([rawUri], targetInstanceId, onStep);
+      return res.ok ? modSummary(res) : ('导入失败: ' + fileName);
     }
     return '请先创建实例后再拖入 Mod 文件';
   }
@@ -390,12 +339,12 @@ async function dropOne(
         return '已导入游戏本体 ' + res.version.name;
       }
       if (targetInstanceId !== undefined && targetInstanceId.length > 0) {
-        const modCount: number = importModsFromExtractedDir(tmpDir, targetInstanceId);
-        if (modCount > 0) {
-          return '已从压缩包导入 ' + modCount.toString() + ' 个 Mod 文件';
+        const res: ModImportResult = await importModsInto([tmpDir], targetInstanceId, onStep);
+        if (res.ok) {
+          return modSummary(res);
         }
       }
-      return '压缩包内未找到游戏本体或运行时';
+      return '压缩包内未找到游戏本体、运行时或 Mod';
     } finally {
       removeTree(tmpDir);
     }

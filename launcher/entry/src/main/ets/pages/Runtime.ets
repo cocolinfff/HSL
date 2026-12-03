@@ -2,7 +2,8 @@ import { common } from '@kit.AbilityKit';
 import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
-  RuntimeChannel, RuntimeImportResult, detectAll, importRuntimePackage
+  RuntimeChannel, RuntimeImportResult, detectAll, importRuntimePackage,
+  channelLabel, channelSupportsDll
 } from '../common/Runtimes';
 import {
   storeInit, loadLauncherSettings, saveLauncherSettings, LauncherSettings, filesDir
@@ -46,7 +47,7 @@ struct RuntimePage {
       s.runtimeChannel = channel;
       saveLauncherSettings(s);
       this.refresh();
-      this.status = '已切换到 ' + channel + ' 运行时';
+      this.status = '已切换到 ' + channelLabel(channel);
     } catch (e) {
       this.status = '切换失败';
     }
@@ -114,6 +115,14 @@ struct RuntimePage {
               .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(this.radius.chip)
           }
         }
+        Row({ space: 6 }) {
+          Text(channelSupportsDll(c.channel) ? '支持 C# DLL Mod / Harmony' : '仅资源 Mod（.pck）')
+            .fontSize(10)
+            .fontColor(channelSupportsDll(c.channel) ? this.theme.ok : this.theme.dim)
+            .backgroundColor(channelSupportsDll(c.channel) ? this.theme.okSoft : this.theme.bgInput)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .borderRadius(this.radius.chip)
+        }
         Text(c.detail).fontSize(11).fontColor(this.theme.dim)
         if (c.hapPath.length > 0) {
           Text('安装包 ' + formatBytes(0)).fontSize(10).fontColor(this.theme.dim).visibility(Visibility.None)
@@ -162,7 +171,8 @@ struct RuntimePage {
                 .onClick(() => { this.pick(); })
             }.width('100%')
 
-            Text('运行时是独立的应用包（AOT / CoreCLR / 测试版各一个）。安装后可在下面切换，存档与 Mod 目录在各通道之间共享。')
+            Text('运行时是独立的应用包：稳定版（AOT，只支持资源 Mod）与测试版（CoreCLR，支持 C# DLL Mod）。' +
+              '安装后在下面切换即可；存档与 Mod 目录在各通道之间共享（Download/HSL/instances/<实例>）。')
               .fontSize(11).fontColor(this.theme.dim).width('100%')
 
             if (this.busy) {
