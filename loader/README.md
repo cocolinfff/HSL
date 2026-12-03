@@ -48,12 +48,12 @@ versionCode climbs above the installed one, so `install -r` upgrades in place:
 ```
 set HOKIT_P12_PWD=...            # HoKit keystore password (never committed)
 py -3 scripts/sign_hap_hokit.py --hap build/hsl/probe/hsl-probe-unsigned.hap \
-    --connect 192.168.31.138:40483
+    --connect <device-ip>:40483
 py -3 -I scripts/run_device.py install --hap build/device/hsl-probe-unsigned-hokit-signed.hap \
-    --connect 192.168.31.138:40483
-py -3 -I scripts/run_device.py logs  --connect 192.168.31.138:40483
-py -3 -I scripts/run_device.py launch --connect 192.168.31.138:40483
-py -3 -I scripts/run_device.py pull   --connect 192.168.31.138:40483
+    --connect <device-ip>:40483
+py -3 -I scripts/run_device.py logs  --connect <device-ip>:40483
+py -3 -I scripts/run_device.py launch --connect <device-ip>:40483
+py -3 -I scripts/run_device.py pull   --connect <device-ip>:40483
 ```
 
 ## Reading the result

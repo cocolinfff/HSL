@@ -26,5 +26,16 @@ LOCAL_NOTES.md
 # staged native libs (produced by build_launcher.py)
 launcher/runtime/libs/
 
-# Runtime-app build intermediates (staged engine + .NET payload)
+# Runtime-app build intermediates (staged engine + .NET payload, ~335 MB)
 runtime-host/entry/libs/
+# Old rawfile extraction target: the payload ships in entry/libs/ now, and
+# stage_dotnet_payload()/purge_stale_rawfile() delete this tree when it appears.
+runtime-host/entry/src/main/resources/rawfile/dotnet/
+
+# Audit / debugging leftovers: crash dumps, captures, ad-hoc archives
+*.log
+*.jpeg
+*.jpg
+*.tar
+release_info.json
+user_info.json

@@ -59,7 +59,7 @@ py -3 -I scripts/build_runtime_pack.py --id sts2-beta --version <ver> \
 ## Verification status
 
 - Linux-side build: done (798 objects, `libcoreclr.so` linked and stripped).
-- **Device verification pending**: `hlslprobe` must report
-  `coreclr_initialize rc=0x0` and `managed Run() returned 49` (Harmony detour).
-  That is the gate before the game itself can be switched to the managed runtime;
-  see `docs/13-coreclr-integration.md`.
+- **Device verification: passed.** These libraries are what the CoreCLR runtime HAP ships;
+  the game boots the managed `sts2.dll` on device and `0Harmony` patches apply
+  (BaseLib `287/287`). See `docs/building.md` for how the payload is staged and gated,
+  and `docs/modding.md` for the Harmony/ARM64 compatibility layer.
