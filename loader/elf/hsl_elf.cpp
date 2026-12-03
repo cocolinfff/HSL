@@ -476,6 +476,8 @@ void relocate_object(Object *o) {
                             const int bind = ELF64_ST_BIND(o->symtab[symidx].st_info);
                             if (bind != STB_WEAK) {
                                 report_unresolved(o, tag, name);
+                            } else {
+                                hsl_log("weak-null %s in %s", name, o->pub.path.c_str());
                             }
                         }
                     }

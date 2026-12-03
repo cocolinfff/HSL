@@ -30,15 +30,38 @@ static bool hsl_elf_enabled() {
 	static int cached = -1;
 	if (cached == -1) {
 		const char *v = getenv("HSL_ELF_LOADER");
-		cached = (v != nullptr && v[0] == '1') ? 1 : 0;
+		if ((v == nullptr || v[0] != '1') && getenv("HSL_PACK_LIBS") != nullptr) {
+			cached = 1;
+		} else {
+			cached = (v != nullptr && v[0] == '1') ? 1 : 0;
+		}
 	}
 	return cached == 1;
+}
+
+// libentry.so is loaded as a NAPI module, so its symbols are not in the global
+// scope; resolve the hooks through an explicit handle (soname, then HAP path).
+static void *hsl_elf_sym(const char *p_name) {
+	void *sym = dlsym(RTLD_DEFAULT, p_name);
+	if (sym != nullptr) {
+		return sym;
+	}
+	static void *hsl_entry = nullptr;
+	static bool hsl_tried = false;
+	if (!hsl_tried) {
+		hsl_tried = true;
+		hsl_entry = dlopen("libentry.so", RTLD_NOW | RTLD_GLOBAL);
+		if (hsl_entry == nullptr) {
+			hsl_entry = dlopen("/data/storage/el1/bundle/libs/arm64/libentry.so", RTLD_NOW | RTLD_GLOBAL);
+		}
+	}
+	return hsl_entry != nullptr ? dlsym(hsl_entry, p_name) : nullptr;
 }
 
 static void *hsl_elf_open(const char *p_path) {
 	static void *(*fn)(const char *, char *, size_t) = nullptr;
 	if (fn == nullptr) {
-		fn = (void *(*)(const char *, char *, size_t))dlsym(RTLD_DEFAULT, "hsl_elf_open_dynamic_library");
+		fn = (void *(*)(const char *, char *, size_t))hsl_elf_sym("hsl_elf_open_dynamic_library");
 	}
 	if (fn == nullptr) {
 		return nullptr;
@@ -54,7 +77,7 @@ static void *hsl_elf_open(const char *p_path) {
 static bool hsl_elf_owns(void *p_handle) {
 	static int (*fn)(void *) = nullptr;
 	if (fn == nullptr) {
-		fn = (int (*)(void *))dlsym(RTLD_DEFAULT, "hsl_elf_handle_ok");
+		fn = (int (*)(void *))hsl_elf_sym("hsl_elf_handle_ok");
 	}
 	return fn != nullptr && fn(p_handle) == 1;
 }
@@ -62,7 +85,7 @@ static bool hsl_elf_owns(void *p_handle) {
 static void *hsl_elf_symbol(void *p_handle, const char *p_name) {
 	static void *(*fn)(void *, const char *) = nullptr;
 	if (fn == nullptr) {
-		fn = (void *(*)(void *, const char *))dlsym(RTLD_DEFAULT, "hsl_elf_get_dynamic_library_symbol_handle");
+		fn = (void *(*)(void *, const char *))hsl_elf_sym("hsl_elf_get_dynamic_library_symbol_handle");
 	}
 	return fn != nullptr ? fn(p_handle, p_name) : nullptr;
 }

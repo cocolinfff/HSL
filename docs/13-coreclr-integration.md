@@ -80,3 +80,31 @@ hdc file recv /data/app/el2/100/base/com.sts2ohos.hslprobe/files/probe.log build
       产出 manifest 条目（下一步要做）
 - [ ] 引擎补丁增加 `HSL_MANAGED_DIR` / `HSL_FORCE_MANAGED` / `HSL_MODS_DIR` 三个钩子
       （可以在拿到设备验证前先写完并编译通过）
+
+---
+
+## 2026-12-03 设备测试记录（引擎从 pack 启动）
+
+逐步定位的结果，按发现顺序：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 首帧前闪退，`crash.txt` 显示 `libentry+0x203bc`，`stderr` 里 95 个 `OH_ResourceManager_*` 等未解析 | 平台库是 `libentry` 的 `DT_NEEDED`，只在它的局部作用域，`dlsym(RTLD_DEFAULT)` 看不到 | `engine_loader.cpp` 在映射引擎前把 `librawfile.z.so` 等 14 个平台库 `dlopen(..., RTLD_GLOBAL)` 提升到全局 |
+| `SIGTRAP` 于 `__cfi_slowpath_diag`（`OS_AudioWriteCB`） | OHOS 系统库对“引擎里的回调”做 CFI 校验，而 pack 里映射的代码不在 CFI shadow 中 | 临时 `HSL_AUDIO_DUMMY=1`（`engine/patches/audio_dummy.py`）；正解见下 |
+| `pc=0`（`OS_VSyncThread`） | 同上，系统回调进入未注册代码 | 待做回调中转（下） |
+| GDExtension 仍走原生 `dlopen`，`Xpm check failed`/`Permission denied` | 引擎补丁用 `dlsym(RTLD_DEFAULT)` 找 `hsl_elf_*`，但 `libentry.so` 是 NAPI 模块，符号不在全局作用域 | 补丁改为先 `dlopen("libentry.so")`，再退回绝对路径 `/data/storage/el1/bundle/libs/arm64/libentry.so`（`engine/patches/elf_loader.py` 已同步） |
+
+验证到的最新状态：扩展（FMOD/Spine）已通过 `hsl_elf` 加载（`[hsl] open_dynamic_library …`
+出现、`weak-null` 日志正常），日志里只剩 Sentry 的“无 openharmony 条目”旧噪声；
+崩溃点推进到 autoload 阶段，`SIGSEGV addr=0x746f646f67357e`（看着像把字符串当指针用）。
+
+### 下一步（按优先级）
+
+1. **定位 autoload 阶段的 `addr=0x746f…`**：给 `Main::start()` 的 autoload 实例化循环加标记，
+   确认是哪一个 autoload（FMOD 的 GDScript / Sentry 的 C# 脚本）。
+2. **系统回调中转**：在 `libentry` 里提供 trampoline（它是 HAP 内正常注册的 DSO），
+   引擎通过宿主登记回调，`OH_NativeVSync_RequestFrame` / 音频写回调都指向 trampoline，
+   由它转发到 pack 里的引擎。这样 CFI 墙一次性解决，也能恢复真实音频。
+3. **C# AOT 载荷**：日志里 `Can't open dynamic library: …/sts2.so` 已改成走 loader 的路径，
+   但仍需确认 `try_load_native_aot_library()` 取到的是 pack 里的 `sts2.so`（`HSL_PACK_LIBS`
+   候选已覆盖 `libs/`、`libs/../payload/` 与去 `lib` 前缀的别名）。

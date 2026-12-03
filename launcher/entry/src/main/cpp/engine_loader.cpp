@@ -120,11 +120,35 @@ bool hsl_engine_load_pack(char *err, size_t err_len)
 	}
 	snprintf(g_pack_libs, sizeof(g_pack_libs), "%s", libs.c_str());
 	snprintf(g_pack_id, sizeof(g_pack_id), "%s", id.c_str());
+	// The engine resolves platform APIs (rawfile, vsync, audio, pasteboard, ...)
+	// through dlsym(RTLD_DEFAULT). Those libraries are DT_NEEDED of libentry and
+	// therefore only in its local scope, so promote them to global before the
+	// engine is mapped, otherwise the symbols resolve to null and the first call
+	// jumps to address 0.
+	static const char *kPlatformLibs[] = {
+		"librawfile.z.so", "libnative_window.so", "libnative_vsync.so",
+		"libohaudio.so", "libpasteboard.so", "libace_napi.z.so",
+		"libace_ndk.z.so", "libudmf.so", "libnative_display_manager.so",
+		"libnative_window_manager.so", "libnative_drawing.so",
+		"libohinputmethod.so", "libhilog_ndk.z.so", "libability_runtime.so",
+	};
+	for (const char *lib : kPlatformLibs) {
+		if (dlopen(lib, RTLD_NOW | RTLD_GLOBAL) == nullptr) {
+			fprintf(stderr, "[hsl] platform lib %s not loadable: %s\n", lib, dlerror());
+		}
+	}
+
 	hsl_elf::add_search_dir(libs.c_str());
 	// The engine patch (engine/patches/elf_loader.py) keys off these: sandbox
 	// libraries must go through hsl_elf, and GDExtension basenames are looked up
 	// in the pack before the usual exe_dir probing.
 	setenv("HSL_ELF_LOADER", "1", 1);
+	// Temporary: the OHOS audio driver hands a callback into the engine, which is
+	// not in the CFI shadow (see docs/14-cfi-shadow.md). Dummy audio keeps the
+	// rest of the engine usable until callbacks are routed through the HAP shim.
+	setenv("HSL_AUDIO_DUMMY", "1", 1);
+	// Diagnose: which GDExtensions load, and which weak symbols end up as null.
+	setenv("HSL_ELF_VERBOSE", "1", 1);
 	setenv("HSL_PACK_LIBS", libs.c_str(), 1);
 
 	hsl_elf::begin_batch();
@@ -181,6 +205,8 @@ static int g_handle_count = 0;
 
 extern "C" void *hsl_elf_open_dynamic_library(const char *path, char *err, size_t err_len)
 {
+	fprintf(stderr, "[hsl] open_dynamic_library %s\n", path);
+	fflush(stderr);
 	std::string lerr;
 	hsl_elf::LoadedObject *o = hsl_elf::load(path, &lerr);
 	if (o == nullptr) {
