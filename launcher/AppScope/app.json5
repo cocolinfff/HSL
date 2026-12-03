@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.sts2ohos.hsl",
     "vendor": "hsl",
-    "versionCode": 7000045,
-    "versionName": "7.1.45-hsllauncher",
+    "versionCode": 7000064,
+    "versionName": "7.1.64-hsllauncher",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

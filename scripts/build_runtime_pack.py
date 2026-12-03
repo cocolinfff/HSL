@@ -35,6 +35,8 @@ PAYLOAD = env.PAYLOAD
 OUT = env.HSL_BUILD / "runtime-pack"
 
 ENGINE_LIBS = [
+    # libc++ is needed by the GDExtensions; the loader maps it first.
+    "libc++_shared.so",
     "libgodot.so",
     "libGodotFmod.android.template_release.arm64.so",
     "libfmod.so",

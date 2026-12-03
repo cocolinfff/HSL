@@ -30,6 +30,17 @@
 
 #include "bridge_openharmony.h"
 #include "crash_guard.h"
+#ifdef HSL_PACKED_ENGINE
+#include "hsl_engine_api.h"
+// The engine is not linked into the HAP in this build: every entry point comes
+// from the runtime pack through hsl_elf.
+#define godot_init g_hsl_engine_api.godot_init
+#define godot_touch g_hsl_engine_api.godot_touch
+#define godot_mouse g_hsl_engine_api.godot_mouse
+#define godot_key g_hsl_engine_api.godot_key
+#define godot_resize g_hsl_engine_api.godot_resize
+#define godot_window_event g_hsl_engine_api.godot_window_event
+#endif
 #include <hilog/log.h>
 #include <napi/native_api.h>
 #include <native_window/external_window.h>
@@ -153,6 +164,17 @@ static napi_value NAPI_Global_setup(napi_env env, napi_callback_info info) {
 		return nullptr;
 	}
 	hsts_host_boot();
+
+#ifdef HSL_PACKED_ENGINE
+	{
+		char pack_err[256] = { 0 };
+		if (!hsl_engine_load_pack(pack_err, sizeof(pack_err))) {
+			OH_LOG_ERROR(LOG_APP, "HSL runtime pack unusable: %{public}s", pack_err);
+			return nullptr;
+		}
+		OH_LOG_INFO(LOG_APP, "HSL engine from pack %{public}s", hsl_engine_pack_id());
+	}
+#endif
 
 	godot_init(resourceManager, nativeWindow, windowId, windowWidth, windowHeight, &allowed_permissions[0]);
 	initialized = true;

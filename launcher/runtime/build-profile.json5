@@ -4,7 +4,7 @@
     "nativeLib": { "collectAllLibs": true, "debugSymbol": { "strip": true } },
     "externalNativeOptions": {
       "path": "./src/main/cpp/CMakeLists.txt",
-      "arguments": "",
+      "arguments": "-DHSL_PACKED_ENGINE=ON",
       "cppFlags": "",
       "abiFilters": ["arm64-v8a"]
     }

@@ -100,8 +100,22 @@ def write_build_profile(with_devhost: bool) -> None:
         BUILD_PROFILE % (RUNTIME_MODULE if with_devhost else ""), encoding="utf-8")
 
 
-def prepare_project(with_devhost: bool) -> None:
+RUNTIME_PROFILE = (env.HSL / "launcher" / "runtime" / "build-profile.json5")
+
+
+def write_runtime_profile(packed_engine: bool) -> None:
+    """Toggles the runtime module between 'engine linked into the HAP' (default,
+    what ships today) and 'engine comes from the runtime pack' (hsl_elf)."""
+    args = "-DHSL_PACKED_ENGINE=ON" if packed_engine else ""
+    s = RUNTIME_PROFILE.read_text(encoding="utf-8")
+    import re as _re
+    s = _re.sub(r'"arguments": "[^"]*"', f'"arguments": "{args}"', s)
+    RUNTIME_PROFILE.write_text(s, encoding="utf-8")
+
+
+def prepare_project(with_devhost: bool, packed_engine: bool = False) -> None:
     write_build_profile(with_devhost)
+    write_runtime_profile(packed_engine)
     poc = env.ROOT / "host-template"
     for name in ("package.json", ".npmrc", "local.properties", "hvigorfile.ts"):
         copy_if_different(poc / name, PROJECT / name)
@@ -145,11 +159,21 @@ def prepare_project(with_devhost: bool) -> None:
     print(f"  bundle={env.BUNDLE_LAUNCHER} versionCode={ver['launcher']}")
 
 
-def stage_libs() -> None:
+def stage_libs(packed_engine: bool = False) -> None:
     libs = PROJECT / "runtime" / "libs" / "arm64-v8a"
     if libs.is_dir():
         shutil.rmtree(libs)
     libs.mkdir(parents=True)
+    if packed_engine:
+        # The engine and its GDExtensions come from the runtime pack; the HAP
+        # only carries libentry. hvigor packages whatever is in the module's
+        # intermediates, so drop any previously built/staged native outputs.
+        for stale in (PROJECT / "runtime" / "build", PROJECT / "runtime" / ".cxx",
+                      PROJECT / "runtime" / "libs"):
+            if stale.exists():
+                shutil.rmtree(stale)
+        print("  packed engine: no native libs staged into the HAP")
+        return
     total = 0
     for name in ENGINE_LIBS:
         src = PAYLOAD / name
@@ -194,9 +218,10 @@ def build_modules() -> None:
 
 def main() -> int:
     with_devhost = "--with-devhost" in sys.argv[1:]
-    prepare_project(with_devhost)
+    packed_engine = "--packed-engine" in sys.argv[1:]
+    prepare_project(with_devhost, packed_engine)
     if with_devhost:
-        stage_libs()
+        stage_libs(packed_engine)
         stage_rawfile()
         build_modules()
     else:
