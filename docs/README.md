@@ -6,6 +6,7 @@
 
 | 文档 | 内容 |
 |---|---|
+| `12-project-state.md` | **状态对齐**：单 HAP + 稳定/beta 两个 zip 运行时 + diet 游戏包、验证清单、开源计划 |
 | `10-release-1.0.md` | 1.0 发布清单、可复现的组装命令、安装与验收步骤 |
 | `11-runtime-pack-engine.md` | 方案 B 收尾：引擎从 runtime pack 启动（2.4 MB 运行时模块 + 74.8 MB pack）、三阶段装载、设备验证步骤 |
 | `06-release-channels.md` | 稳定/ beta 两条构建通道；为什么壳与运行时模块必须成对安装、怎么省流量 |
