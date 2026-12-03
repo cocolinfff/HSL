@@ -375,7 +375,34 @@ int probe_memory() {
                            MAP_SHARED, fd, 0);
             plog("[mem] memfd mmap=%s errno=%d", m == MAP_FAILED ? "FAILED" : "ok", errno);
             if (m != MAP_FAILED) {
+                // The W^X path maps the same memfd page RW and then flips it to
+                // RX; OHOS refuses that (EACCES), which is what kills CoreCLR's
+                // DoubleMapper here.
+                int rx = mprotect(m, size_t(8) << 20, PROT_READ | PROT_EXEC);
+                plog("[mem] memfd MAP_SHARED RW->RX mprotect=%d errno=%d", rx, rx == 0 ? 0 : errno);
                 munmap(m, size_t(8) << 20);
+
+                // Alternative if mprotect is refused: replace the mapping with
+                // a fresh PROT_EXEC view of the same fd at the same address.
+                void *rw2 = mmap(nullptr, size_t(4096), PROT_READ | PROT_WRITE,
+                                 MAP_SHARED, fd, 0);
+                if (rw2 != MAP_FAILED) {
+                    memset(rw2, 0x1f, 4096);
+                    errno = 0;
+                    void *r1 = mmap(rw2, 4096, PROT_READ | PROT_EXEC,
+                                    MAP_SHARED | MAP_FIXED, fd, 0);
+                    plog("[mem] memfd RX via MAP_FIXED remap=%s errno=%d",
+                         r1 == rw2 ? "ok" : "FAILED", r1 == rw2 ? 0 : errno);
+                    errno = 0;
+                    void *pv = mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE, fd, 0);
+                    int prx = pv == MAP_FAILED ? -1 : mprotect(pv, 4096, PROT_READ | PROT_EXEC);
+                    plog("[mem] memfd MAP_PRIVATE RW->RX mprotect=%d errno=%d",
+                         prx, prx == 0 ? 0 : errno);
+                    if (pv != MAP_FAILED) {
+                        munmap(pv, 4096);
+                    }
+                }
             }
         } else {
             plog("[mem] memfd ftruncate FAILED errno=%d", errno);
@@ -456,21 +483,27 @@ void crash_handler(int sig, siginfo_t *info, void *uctx) {
     if (sig == SIGSYS && uctx != nullptr) {
         auto *uc = (ucontext_t *)uctx;
         unsigned long nr = (unsigned long)uc->uc_mcontext.regs[8];
-        if (nr == 235 || nr == 236 || nr == 237 || nr == 239 || nr == 283) {
-            // Return -ENOSYS from the svc: libc's syscall() wrapper turns it
-            // into errno=ENOSYS and -1, which is what the GC's NUMA probe wants.
+        if (nr == 235 || nr == 236 || nr == 237 || nr == 239) {
+            // Restart after the trapping `svc`: si_addr is the address of the
+            // instruction that faulted (seccomp SECCOMP_RET_TRAP), which is
+            // authoritative; uc_mcontext.pc is already past it on arm64 and
+            // adding 4 there would skip the instruction after the svc.
+            // arm64 advances ELR past `svc #0` before running the syscall body,
+            // so the reported pc already points at the instruction following the
+            // svc: emulating means only setting x0. Bumping pc by 4 (as an x86
+            // seccomp sandbox would) skips the musl wrapper's errno conversion.
+            unsigned long fault_pc = (unsigned long)uc->uc_mcontext.pc;
             long ret = (nr == 236) ? -38 : 0;  // get_mempolicy -> -ENOSYS
             if (g_log != nullptr) {
-                char line[96];
-                int m = snprintf(line, sizeof(line), "[syssigs] emulate syscall %lu -> %ld\n", nr, ret);
+                char line[160];
+                int m = snprintf(line, sizeof(line),
+                                 "[syssigs] emulate syscall %lu -> %ld pc=%lx\n", nr, ret,
+                                 fault_pc);
                 fwrite(line, 1, (size_t)m, g_log);
                 fflush(g_log);
             }
-            if (nr == 236) {
-                errno = ENOSYS;
-            }
             uc->uc_mcontext.regs[0] = (unsigned long)ret;
-            uc->uc_mcontext.pc += 4;
+            (void)fault_pc;
             return;
         }
     }

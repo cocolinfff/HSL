@@ -50,18 +50,28 @@ static const char *interesting(long nr) {
         case 220: return "clone";
         case 221: return "execve";
         case 270: return "process_vm_readv";
+        case 56: return "openat";
+        case 57: return "close";
+        case 63: return "read";
+        case 78: return "readlinkat";
+        case 160: return "uname";
+        case 123: return "sched_getaffinity";
+        case 293: return "rseq";
+        case 98: return "futex";
+        case 90: return "chmod";
+        case 88: return "utimensat";
         default: return nullptr;
     }
 }
 
-static long read_x8(pid_t pid) {
+static long read_reg(pid_t pid, int index) {
 #if defined(__aarch64__)
     struct arm64_regs r;
     struct iovec io = {&r, sizeof(r)};
     if (ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRSTATUS, &io) != 0) {
         return -1;
     }
-    return (long)r.regs[8];
+    return (long)r.regs[index];
 #else
     return -1;
 #endif
@@ -74,10 +84,10 @@ static void read_args(pid_t pid, long out[7]) {
     if (ptrace(PTRACE_GETREGSET, pid, (void *)NT_PRSTATUS, &io) != 0) {
         return;
     }
-    for (int i = 0; i < 7; i++) {
-        out[i] = (long)r.regs[i];
+    for (int i = 0; i < 6; i++) {
+        out[i] = (long)r.regs[i];  // x0..x5 = syscall arguments
     }
-    out[0] = (long)r.regs[8];  // syscall number
+    out[6] = (long)r.regs[8];  // x8 = syscall number
 #else
     (void)pid;
     (void)out;
@@ -157,7 +167,7 @@ extern "C" int hsl_traced_run(const char *log, int (*body)(void *), void *arg) {
             continue;
         }
         if (!in_syscall) {
-            entry_nr = read_x8(pid);
+            entry_nr = read_reg(pid, 8);
             read_args(pid, args);
             in_syscall = 1;
             continue;
@@ -165,11 +175,11 @@ extern "C" int hsl_traced_run(const char *log, int (*body)(void *), void *arg) {
         in_syscall = 0;
         const char *name = interesting(entry_nr);
         if (name != nullptr && lines < 40000) {
-            long ret = read_x8(pid);  // x0 holds the return value at exit
-            fprintf(out, "%s nr=%ld args=%lx,%lx,%lx,%lx,%lx,%lx ret=%lx\n", name, entry_nr,
-                    (unsigned long)args[1], (unsigned long)args[2], (unsigned long)args[3],
-                    (unsigned long)args[4], (unsigned long)args[5], (unsigned long)args[6],
-                    (unsigned long)ret);
+            long ret = read_reg(pid, 0);  // x0 holds the return value at exit
+            fprintf(out, "%s a0=%lx a1=%lx a2=%lx a3=%lx a4=%lx a5=%lx ret=%lx%s\n", name,
+                    (unsigned long)args[0], (unsigned long)args[1], (unsigned long)args[2],
+                    (unsigned long)args[3], (unsigned long)args[4], (unsigned long)args[5],
+                    (unsigned long)ret, ((long)ret < 0 && (long)ret > -4096) ? " (errno)" : "");
             lines++;
             if ((lines & 31) == 0) {
                 fflush(out);

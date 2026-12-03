@@ -73,9 +73,12 @@ extern "C" long syscall(long n, ...) {
         case SYS_set_mempolicy:
         case SYS_mbind:
         case SYS_move_pages:
-        case SYS_membarrier:
-            shim_log("numa/membarrier no-op", n);
+            shim_log("numa no-op", n);
             return 0;
+        // membarrier must reach the kernel: pretending success would hide a
+        // missing global memory barrier from the multi-threaded GC. If seccomp
+        // traps it, return ENOSYS so PAL falls back to the mprotect flush.
+
         default:
             break;
     }
