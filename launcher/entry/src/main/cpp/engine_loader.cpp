@@ -284,3 +284,14 @@ extern "C" void *hsl_elf_get_dynamic_library_symbol_handle(void *handle, const c
 {
 	return hsl_elf::lookup((hsl_elf::LoadedObject *)handle, name);
 }
+
+// The ArkTS file APIs hide files >= 1 GiB in the public Download directory, so
+// the launcher asks this helper for the size of the game pack instead.
+extern "C" long long hsl_path_size(const char *path)
+{
+	struct stat st {};
+	if (path == nullptr || stat(path, &st) != 0) {
+		return -1;
+	}
+	return (long long)st.st_size;
+}

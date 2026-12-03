@@ -12,7 +12,8 @@ import {
   storeInit, listInstances, listVersions, findVersion, findInstance,
   saveInstance, createInstance, touchInstance, prepareLaunch,
   listInstanceMods, importModUri, importModFolderUri, deleteModFile,
-  isVersionReady, isInstanceCacheSynced, resolveVersionPck, filesDir, inboxDir,
+  isVersionReady, isInstanceCacheSynced, resolveVersionPck, filesDir,
+  publicVersionPck, instanceDir, inboxDir,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
 import { ensureGameCacheFor } from '../common/GameStorage';
@@ -683,11 +684,20 @@ struct Launcher {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
       this.setProgress({ phase: '启动游戏', detail: '正在拉起引擎进程…', percent: 100 });
+      // Standalone runtime app: the engine lives in its own bundle, so the
+      // launcher only hands it paths. The pack is read in place from
+      // Download/HSL (no sandbox copy).
+      const runtimeBundle: string = 'com.sts2ohos.hsl.runtime.aot';
+      const instanceRoot: string = instanceDir(inst.id);
       await ctx.startAbility({
-        bundleName: ctx.abilityInfo.bundleName,
+        bundleName: runtimeBundle,
         abilityName: 'GameAbility',
         parameters: {
           instanceId: inst.id,
+          pckPath: publicVersionPck(inst.versionId),
+          modsDir: instanceRoot + '/mods',
+          saveDir: instanceRoot + '/save',
+          logDir: instanceRoot + '/logs',
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
           resHeight: inst.resHeight,

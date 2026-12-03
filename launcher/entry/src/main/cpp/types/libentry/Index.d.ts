@@ -74,3 +74,4 @@ export const inputTouch: (events: SimplifiedTouchEvent[]) => any;
 export const inputKey: (events: SimplifiedKeyEvent) => any;
 
 export const inputMouse: (events: SimplifiedMouseEvent) => any;
+export const hslPathSize: (path: string) => number;

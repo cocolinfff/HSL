@@ -482,6 +482,24 @@ static napi_value NAPI_Global_inputMouse(napi_env env, napi_callback_info info) 
 	return nullptr;
 }
 
+extern "C" long long hsl_path_size(const char *path);
+
+static napi_value NAPI_Global_hslPathSize(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value args[1] = { nullptr };
+	napi_value out = nullptr;
+	double size = -1.0;
+	if (napi_ok == napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) && argc >= 1) {
+		char path[4096] = { 0 };
+		size_t len = 0;
+		if (napi_ok == napi_get_value_string_utf8(env, args[0], path, sizeof(path), &len)) {
+			size = (double)hsl_path_size(path);
+		}
+	}
+	napi_create_double(env, size, &out);
+	return out;
+}
+
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
 	napi_property_descriptor desc[] = {
@@ -492,6 +510,7 @@ static napi_value Init(napi_env env, napi_value exports) {
 		{ "destroySurface", nullptr, NAPI_Global_destroySurface, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "setup", nullptr, NAPI_Global_setup, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "inputTouch", nullptr, NAPI_Global_inputTouch, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "hslPathSize", nullptr, NAPI_Global_hslPathSize, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "setWindowId", nullptr, NAPI_Global_setWindowId, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "sendWindowEvent", nullptr, NAPI_Global_sendWindowEvent, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "inputKey", nullptr, NAPI_Global_inputKey, nullptr, nullptr, nullptr, napi_default, nullptr },

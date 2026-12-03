@@ -4,6 +4,7 @@ import {
   copyFileWithProgress, GAME_CACHE
 } from './GameStorage';
 import { applyConsole } from './Console';
+import entry from 'libentry.so';
 import { ProgressCallback, formatBytes } from './Theme';
 
 // One JSON file per version / instance. No database: the state is tiny, the
@@ -201,6 +202,29 @@ export function activeDir(): string {
 
 export function activePck(): string {
   return activeDir() + '/game.pck';
+}
+
+// Public (Download/HSL) copy of a version's pack; the standalone runtime app
+// reads it directly, so no sandbox copy is involved.
+export function publicVersionPck(id: string): string {
+  return versionDir(id) + '/game.pck';
+}
+
+// ArkTS fs hides >= 1 GiB files in the public directory; go through native stat.
+export function fileSizeNative(path: string): number {
+  try {
+    return entry.hslPathSize(path);
+  } catch (e) {
+    return -1;
+  }
+}
+
+export function publicPckSize(id: string): number {
+  const path: string = publicVersionPck(id);
+  if (path.length === 0) {
+    return -1;
+  }
+  return fileSizeNative(path);
 }
 
 export function versionDir(id: string): string {
@@ -445,6 +469,11 @@ export function resolveVersionPck(versionId: string): string {
 }
 
 export function isVersionReady(versionId: string): boolean {
+  // The standalone runtime reads the pack straight out of Download/HSL, so a
+  // public copy is enough (ArkTS cannot stat >= 1 GiB files, hence native).
+  if (publicPckSize(versionId) > 0) {
+    return true;
+  }
   return resolveVersionPck(versionId).length > 0;
 }
 
@@ -1005,6 +1034,22 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
 
 export async function prepareLaunch(instance: InstanceMeta,
   onStep?: (msg: string) => void, onProgress?: ProgressCallback): Promise<LaunchResult> {
+  // Zero-copy path: the runtime app opens the public pack directly, so there is
+  // no sandbox cache to sync.
+  const publicSize: number = publicPckSize(instance.versionId);
+  if (publicSize > 0) {
+    if (onStep !== undefined) {
+      onStep('应用 Mod 与启动配置…');
+    }
+    if (onProgress !== undefined) {
+      onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
+    }
+    publishMods(instance.id, instance.mods);
+    writeMpHost(instance.mpHost.trim());
+    applyConsole(instance.consoleUnlocked === true);
+    return { ok: true, message: '就绪（直读 Download/HSL）' };
+  }
+
   const pck: string = resolveVersionPck(instance.versionId);
   if (pck.length === 0) {
     if (instance.versionId === 'dev') {
