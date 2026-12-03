@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _hsl_env as env  # noqa: E402
 
-PAYLOAD = env.BUILD / "hap-payload"
+PAYLOAD = env.PAYLOAD
 OUT = env.HSL_BUILD / "runtime-pack"
 
 ENGINE_LIBS = [

@@ -1,3 +1,6 @@
+> 独立仓库：`scripts/` 指本仓库根目录，`build/` 为 git-ignore 的产物目录。
+> 上游移植树只作为 AOT 载荷与游戏安装的来源。
+
 # 阶段 0 真机结论（2026-12-02）
 
 设备：MOR-M1 / 192.168.31.138:40483，bundle `com.sts2ohos.hslprobe`
