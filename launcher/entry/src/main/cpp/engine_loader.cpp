@@ -147,6 +147,12 @@ bool hsl_engine_load_pack(char *err, size_t err_len)
 	// not in the CFI shadow (see docs/14-cfi-shadow.md). Dummy audio keeps the
 	// rest of the engine usable until callbacks are routed through the HAP shim.
 	setenv("HSL_AUDIO_DUMMY", "1", 1);
+	// The project lists only "C#" in application/config/features, so the mono
+	// module skips initialization. Forcing it currently crashes inside
+	// GDMono::initialize (see docs/13), so it stays opt-in via this env var.
+	if (getenv("HSL_FORCE_DOTNET") == nullptr) {
+		setenv("HSL_FORCE_DOTNET", "0", 1);
+	}
 	// Diagnose: which GDExtensions load, and which weak symbols end up as null.
 	setenv("HSL_ELF_VERBOSE", "1", 1);
 	setenv("HSL_PACK_LIBS", libs.c_str(), 1);

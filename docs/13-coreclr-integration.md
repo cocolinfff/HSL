@@ -108,3 +108,42 @@ hdc file recv /data/app/el2/100/base/com.sts2ohos.hslprobe/files/probe.log build
 3. **C# AOT 载荷**：日志里 `Can't open dynamic library: …/sts2.so` 已改成走 loader 的路径，
    但仍需确认 `try_load_native_aot_library()` 取到的是 pack 里的 `sts2.so`（`HSL_PACK_LIBS`
    候选已覆盖 `libs/`、`libs/../payload/` 与去 `lib` 前缀的别名）。
+
+---
+
+## 2026-12-03 追加：C# 模块没有被初始化
+
+在扩展加载、mod 挂载都正常之后，崩溃点定位到 `Main::start()` 的 autoload 常量遍历：
+
+```
+[hsldbg] Main::start begin
+[hsldbg] M1 arg-parse done
+[hsldbg] M2 before add_custom_loaders
+[hsldbg] M3 after add_custom_loaders
+[hsldbg] M5 mods mounted
+[hsldbg] M4 before autoloads
+*** FATAL SIGNAL 11 ... thread=OS_VSyncThread addr=0x746f646f67357e
+```
+
+关键事实：
+
+1. 游戏 PCK 的 `application/config/features` 只有 **`4.5` / `C#` / `Mobile`**，没有 `dotnet`
+   （从 `project.binary` 里直接解析出来的）。
+2. `GDMono::should_initialize()` 判定的是 `OS::has_feature("dotnet")`，于是 .NET 模块**跳过初始化**；
+   但 `CSharpLanguage` 仍然被注册，`ScriptServer::init_languages()` 之后 C# 语言处于未初始化状态。
+3. autoload 第一趟“注册全局常量”就会调用 `CSharpLanguage::add_global_constant()` →
+   进入未初始化的 GDMono → 空指针/野指针（`addr=0x746f646f67357e` 看起来是把字符串当指针）。
+4. 我加过 `HSL_FORCE_DOTNET=1`（引擎侧 env 门控）强制进入 `GDMono::initialize()`，
+   结果崩溃提前到 `Main::setup2()` 内部（`GDMono::initialize()` 打印之前），说明
+   **hostfxr / coreclr / AOT 三条路都没走通**，需要先把 `.NET` 载荷真正装起来：
+
+   - `libhostfxr.so` / `libhostpolicy.so` 目前只在 **beta** pack 里（稳定 pack 没有）；
+   - AOT 载荷 `sts2.so` 已经在 pack 的 `payload/` 下，且 `HSL_PACK_LIBS` 候选覆盖了它，
+     但 `try_load_native_aot_library()` 是否被调用、`GodotSharpDirs::get_api_assemblies_dir()`
+     指向哪里，还没有打印确认（下一步就是在 `GDMono::initialize()` 里把这三条分支的
+     结果和路径全部打出来）。
+
+因此下一步是把 **beta pack（含 coreclr/hostfxr + 完整托管程序集）** 作为引擎来源：
+`active.json` 指向 `sts2-beta`，用 `HSL_PACK_LIBS` 让它加载 `libhostfxr.so`，
+再打开 `HSL_FORCE_DOTNET=1`，观察 `GDMono::initialize()` 的三段日志。
+这也是 `docs/12` 里把 beta pack 定位为“DLL mod 试验载体”的原因。
