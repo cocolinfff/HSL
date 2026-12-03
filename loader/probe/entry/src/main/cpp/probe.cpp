@@ -34,6 +34,7 @@
 #include "hsl_elf.h"
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <ucontext.h>
 
 #include <string>
@@ -323,6 +324,101 @@ int probe_execmem() {
     return r == 42 ? 1 : 2;
 }
 
+// PAL/GC need more than a 4 KiB RWX page: they reserve large PROT_NONE spans,
+// sometimes at a fixed hint, and the W^X path wants a memfd double mapping.
+// Log each pattern so an init failure can be attributed to a specific syscall.
+int probe_memory() {
+    const size_t sizes[] = {size_t(512) << 20, size_t(4) << 30};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        errno = 0;
+        void *p = mmap(nullptr, sizes[i], PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) {
+            plog("[mem] reserve %zu MiB FAILED errno=%d", sizes[i] >> 20, errno);
+        } else {
+            plog("[mem] reserve %zu MiB ok at %p", sizes[i] >> 20, p);
+            munmap(p, sizes[i]);
+        }
+    }
+
+    // Fixed-address hint (PAL passes the requested base and then verifies that
+    // mmap honoured it, otherwise ERROR_INVALID_ADDRESS).
+    void *hint = (void *)0x2000000000ULL;
+    errno = 0;
+    void *p = mmap(hint, size_t(256) << 20, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) {
+        plog("[mem] hinted reserve FAILED errno=%d", errno);
+    } else {
+        plog("[mem] hinted reserve -> %p (honoured=%d)", p, p == hint);
+        munmap(p, size_t(256) << 20);
+    }
+
+    // W^X style: anonymous writable mapping flipped to executable.
+    errno = 0;
+    void *rw = mmap(nullptr, size_t(64) << 20, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (rw != MAP_FAILED) {
+        int mpr = mprotect(rw, size_t(64) << 20, PROT_READ | PROT_EXEC);
+        plog("[mem] 64 MiB RW->RX mprotect=%d errno=%d", mpr, mpr == 0 ? 0 : errno);
+        munmap(rw, size_t(64) << 20);
+    } else {
+        plog("[mem] 64 MiB RW mmap FAILED errno=%d", errno);
+    }
+
+#ifdef __NR_memfd_create
+    errno = 0;
+    int fd = (int)syscall(__NR_memfd_create, "hslprobe", 0u);
+    if (fd >= 0) {
+        if (ftruncate(fd, size_t(8) << 20) == 0) {
+            void *m = mmap(nullptr, size_t(8) << 20, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, fd, 0);
+            plog("[mem] memfd mmap=%s errno=%d", m == MAP_FAILED ? "FAILED" : "ok", errno);
+            if (m != MAP_FAILED) {
+                munmap(m, size_t(8) << 20);
+            }
+        } else {
+            plog("[mem] memfd ftruncate FAILED errno=%d", errno);
+        }
+        close(fd);
+    } else {
+        plog("[mem] memfd_create FAILED errno=%d", errno);
+    }
+#endif
+    return 0;
+}
+
+// `<files>/probe.cfg`: KEY=VALUE lines applied on top of the built-in env, so
+// runtime knobs (GC sizing, CoreCLR logging) can be tuned without rebuilding
+// the HAP.
+void apply_probe_cfg(const std::string &files) {
+    const std::string path = files + "/probe.cfg";
+    FILE *f = fopen(path.c_str(), "r");
+    if (f == nullptr) {
+        plog("cfg: %s absent, using defaults", path.c_str());
+        return;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+            s.pop_back();
+        }
+        if (s.empty() || s[0] == '#') {
+            continue;
+        }
+        size_t eq = s.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string k = s.substr(0, eq);
+        const std::string v = s.substr(eq + 1);
+        setenv(k.c_str(), v.c_str(), 1);
+        plog("cfg: %s=%s", k.c_str(), v.c_str());
+    }
+    fclose(f);
+}
+
 void crash_handler(int sig, siginfo_t *info, void *uctx) {
     char msg[256];
     unsigned long sysnr = 0;
@@ -460,6 +556,12 @@ int run_probe(NativeResourceManager *rm) {
     setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1);
     setenv("DOTNET_gcServer", "0", 1);
     setenv("DOTNET_gcConcurrent", "0", 1);
+    // CoreCLR's own trace channel: the failing PAL call is printed before the
+    // HRESULT is returned. Silenced by default; probe.cfg can turn it on.
+    setenv("DOTNET_LogEnable", "1", 1);
+    setenv("DOTNET_LogFacility", "0x0000000c", 1);
+    setenv("DOTNET_LogLevel", "0x0000000a", 1);
+    apply_probe_cfg(files);
 
     // CoreCLR reports init failures on stderr; in an app that channel is gone.
     // Redirect both streams into the sandbox before touching coreclr.
@@ -487,6 +589,7 @@ int run_probe(NativeResourceManager *rm) {
     }
 
     install_crash_handlers();
+    probe_memory();
     probe_dlopen_from_files();
     probe_custom_loader();
     probe_execmem();

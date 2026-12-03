@@ -177,8 +177,13 @@ def stage_libs() -> None:
 
 def prepare_project() -> None:
     poc = env.ROOT / "host-template"
+    alt = os.environ.get("HSL_HOST_TEMPLATE")
+    if alt and not (poc / "build-profile.json5").is_file():
+        poc = Path(alt)
+        print(f"  host template: {poc}")
     for name in ("package.json", ".npmrc", "local.properties", "hvigorfile.ts", "build-profile.json5"):
-        copy_if_different(poc / name, PROJECT / name)
+        if (poc / name).is_file():
+            copy_if_different(poc / name, PROJECT / name)
     copy_if_different(poc / "hvigor" / "hvigor-config.json5", PROJECT / "hvigor" / "hvigor-config.json5")
 
     nm_src, nm_dst = poc / "node_modules", PROJECT / "node_modules"

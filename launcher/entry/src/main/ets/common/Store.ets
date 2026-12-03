@@ -24,6 +24,10 @@ export interface InstanceMeta {
   versionId: string;
   mods: string[];
   renderScale: number;
+  windowMode: string; // 'fullscreen' | 'windowed' | 'borderless'
+  resWidth: number;   // 0 = auto (follow window)
+  resHeight: number;  // 0 = auto (follow window)
+  keepScreenOn: boolean;
   mpHost: string;
   consoleUnlocked: boolean;
   createdAt: number;
@@ -542,6 +546,18 @@ export function listInstances(): InstanceMeta[] {
       if (typeof parsed.renderScale !== 'number') {
         parsed.renderScale = 1.0;
       }
+      if (typeof parsed.windowMode !== 'string' || parsed.windowMode.length === 0) {
+        parsed.windowMode = 'fullscreen';
+      }
+      if (typeof parsed.resWidth !== 'number') {
+        parsed.resWidth = 0;
+      }
+      if (typeof parsed.resHeight !== 'number') {
+        parsed.resHeight = 0;
+      }
+      if (typeof parsed.keepScreenOn !== 'boolean') {
+        parsed.keepScreenOn = true;
+      }
       if (typeof parsed.mpHost !== 'string') {
         parsed.mpHost = '';
       }
@@ -581,10 +597,14 @@ export function createInstance(name: string, versionId: string, renderScale: num
   const now: number = Date.now();
   const instance: InstanceMeta = {
     id: newId('i'),
-    name: name.length > 0 ? name : '新实例',
+    name: name.length > 0 ? name : '默认配置',
     versionId: versionId,
     mods: [],
     renderScale: renderScale,
+    windowMode: 'fullscreen',
+    resWidth: 0,
+    resHeight: 0,
+    keepScreenOn: true,
     mpHost: '',
     consoleUnlocked: false,
     createdAt: now,
@@ -610,6 +630,10 @@ export function duplicateInstance(sourceId: string): InstanceMeta | undefined {
     versionId: src.versionId,
     mods: copyMods,
     renderScale: src.renderScale,
+    windowMode: src.windowMode,
+    resWidth: src.resWidth,
+    resHeight: src.resHeight,
+    keepScreenOn: src.keepScreenOn,
     mpHost: src.mpHost,
     consoleUnlocked: src.consoleUnlocked,
     createdAt: now,

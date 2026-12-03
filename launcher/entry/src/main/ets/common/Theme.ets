@@ -1,39 +1,50 @@
-// Shared visual tokens and formatting helpers for the HSL HarmonyOS PC launcher.
+// Material Design 3 (M3) dark tonal surface & blue/slate color tokens for HSL.
 
-export const BG_ROOT: string = '#090B10';
-export const BG_TOP_GLOW: string = '#131826';
-export const BG_RAIL: string = '#0E121B';
-export const BG_DOCK: string = '#0F131D';
-export const BG_CARD: string = '#131824';
-export const BG_CARD_ALT: string = '#1A2133';
-export const BG_INPUT: string = '#0B0E16';
-export const BG_OVERLAY: string = '#CC07090E';
+// M3 Surface Hierarchy (tonal elevation, no harsh black)
+export const BG_ROOT: string = '#111318';        // surface
+export const BG_TOP_GLOW: string = '#151820';    // subtle header tint
+export const BG_RAIL: string = '#171A21';        // surfaceContainerLow
+export const BG_DOCK: string = '#191C22';        // surfaceContainerLow (bars)
+export const BG_CARD: string = '#1D2026';        // surfaceContainer
+export const BG_CARD_ALT: string = '#272A31';    // surfaceContainerHigh
+export const BG_INPUT: string = '#15181E';       // recessed surface
+export const BG_TRACK: string = '#32353D';       // surfaceContainerHighest
+export const BG_OVERLAY: string = '#B80B0D12';   // scrim
 
-export const BORDER: string = '#1F2636';
-export const BORDER_SOFT: string = '#2B3449';
-export const BORDER_HI: string = '#B88D2E';
+// M3 Outlines
+export const BORDER: string = '#2E323B';         // outlineVariant (subtle)
+export const BORDER_SOFT: string = '#3D424D';    // outlineVariant strong
+export const BORDER_HI: string = '#7EA8F8';      // primary outline focus
 
-export const FG: string = '#F2F4F8';
-export const FG_SUB: string = '#A8B1C6';
-export const DIM: string = '#6D768D';
+// M3 On-Surface Text
+export const FG: string = '#E3E2E6';             // onSurface
+export const FG_SUB: string = '#C4C6D0';         // onSurfaceVariant
+export const DIM: string = '#8E9099';            // outline / muted label
 
-export const ACCENT: string = '#E2B646';
-export const ACCENT_DARK: string = '#C49224';
-export const ACCENT_SOFT: string = '#282112';
-export const ACCENT_BORDER: string = '#54421B';
-export const ACCENT_TEXT: string = '#140F04';
+// M3 Primary (Sky / Periwinkle Blue)
+export const ACCENT: string = '#A8C7FA';         // primary
+export const ACCENT_DARK: string = '#8AB4F8';    // primary pressed/gradient
+export const ACCENT_SOFT: string = '#1F3760';    // primaryContainer
+export const ACCENT_BORDER: string = '#38588F';  // primaryContainer border
+export const ACCENT_TEXT: string = '#062E6F';    // onPrimary
+export const ON_ACCENT_SOFT: string = '#D3E3FD'; // onPrimaryContainer
 
-export const BTN_SEC: string = '#1C2232';
-export const BTN_SEC_HI: string = '#252D42';
+// M3 Secondary & Tertiary Tonal Containers
+export const BTN_SEC: string = '#272B35';        // secondaryContainer
+export const BTN_SEC_HI: string = '#323846';
+export const TERTIARY: string = '#7FCFB8';       // tertiary (mint teal)
+export const TERTIARY_SOFT: string = '#183830';  // tertiaryContainer
+export const ON_TERTIARY_SOFT: string = '#B6F2DF';
 
-export const OK: string = '#4ADE80';
-export const OK_SOFT: string = '#10291B';
-export const WARN: string = '#FBBF24';
-export const WARN_SOFT: string = '#2A200D';
-export const ERR: string = '#F87171';
-export const ERR_SOFT: string = '#30161B';
-export const INFO: string = '#60A5FA';
-export const INFO_SOFT: string = '#132238';
+// M3 Semantic Status
+export const OK: string = '#81C995';
+export const OK_SOFT: string = '#173322';
+export const WARN: string = '#F6C86E';
+export const WARN_SOFT: string = '#332914';
+export const ERR: string = '#F2B8B5';
+export const ERR_SOFT: string = '#4A1B1A';
+export const INFO: string = '#A8C7FA';
+export const INFO_SOFT: string = '#1F3760';
 
 export interface ProgressInfo {
   phase: string;
