@@ -242,11 +242,20 @@ struct Index {
     const names: Array<string> = []
     allowed.forEach((perm: Permissions) => names.push(perm as string))
     hilog.info(DOMAIN, TAG, 'plugin.setup allowed=%{public}s', names.join(','))
-    plugin.setup(names.join(','))
+    // `onLoad` fires before the XComponent surface is created/attached: calling
+    // into the engine synchronously gives Vulkan a 0x0 window and it aborts with
+    // "Your device seems not to support the required Vulkan version" -> null
+    // deref in libgodot. Defer one macrotask so the surface exists, and keep the
+    // path identical to the permission-prompt flow (which was always async).
+    setTimeout(() => {
+      plugin.setup(names.join(','))
+    }, 0)
   }
 
   build() {
-    Row() {
+    // Stack, not Row: the 100% XComponent would push the permission overlay
+    // off-screen to the right in a horizontal Row.
+    Stack() {
       XComponent({
         id: "window",
         type: XComponentType.SURFACE,
