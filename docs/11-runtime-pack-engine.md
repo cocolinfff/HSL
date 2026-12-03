@@ -1,15 +1,15 @@
 # 引擎从 runtime pack 启动（方案 B 收尾）
 
-目标：安装单元里不再有引擎，**壳和 runtime 模块都只有 1–2 MB**，引擎与游戏载荷
-通过 UI 导入的 runtime pack 提供。这样“必须一起装”就不再是负担，换引擎 = 换一个
-zip，不经过安装、不碰 `versionCode`。
+目标：安装单元里不再有引擎。合并成**单个模块**后，一个 **3.3 MB** 的 HAP 同时包含
+启动器 UI、`:game` 进程的 `GameAbility`（`"process": ":game"`，仍是独立进程）和
+`hsl_elf` loader；引擎与游戏载荷在 74.8 MB 的 runtime pack 里。换引擎 = 换一个 zip，
+不经过安装、不碰 `versionCode`，也不再有“两个 HAP 必须同版本成对安装”的坑。
 
 ## 结构
 
 | 组件 | 大小 | 内容 |
 |---|---|---|
-| `hsl-shell.hap`（entry） | 1.7 MB | ArkTS 启动器 |
-| `hsl-runtime.hap`（runtime） | 2.4 MB | `libentry.so`（NAPI + 平台绑定 + hsl_elf loader）+ `libc++_shared.so` |
+| `hsl-shell.hap`（唯一模块） | 3.3 MB | ArkTS 启动器 + `GameAbility`（`:game` 进程）+ `libentry.so`（NAPI + 平台绑定 + hsl_elf loader）+ `libc++_shared.so` |
 | runtime pack（zip） | 74.8 MB | `libs/{libGodotFmod,libc++_shared,libfmod,libfmodstudio,libgodot,libspine_godot}…` + `payload/sts2.so` |
 
 打包命令：
@@ -26,7 +26,7 @@ cp bin/libgodot.openharmony.template_release.arm64.so build/payload-beta/libgodo
 HSL_PAYLOAD=build/payload-beta py -3 -I scripts/build_runtime_pack.py \
   --id sts2-lan --version 1.1.0-pack --out build/release/runtime/runtime-sts2-lan-1.1.0-pack.zip
 
-# 3. 精简 HAP（不链接 libgodot，CMake 打开 HSL_PACKED_ENGINE）
+# 3. 单模块 HAP（entry 内含 GameAbility；CMake 打开 HSL_PACKED_ENGINE，不链接 libgodot）
 HSL_PAYLOAD=build/payload-beta HSL_HOST_TEMPLATE=… \
   py -3 -I scripts/build_launcher.py --with-devhost --packed-engine
 
@@ -66,10 +66,9 @@ TLS：所有对象共用一个 `__thread` 块 + `TLSDESC` 解析器 + GCC `emutl
 ## 设备侧验证（待设备上线）
 
 ```bash
-# 1. 装两个小 HAP（成对！）
-hdc file send hap/hsl-shell-*.hap   /data/local/tmp/hslp/
-hdc file send hap/hsl-runtime-*.hap /data/local/tmp/hslp/
-hdc shell "bm install -r -g -p /data/local/tmp/hslp/hsl-shell-*.hap /data/local/tmp/hslp/hsl-runtime-*.hap"
+# 1. 装唯一的 HAP
+hdc file send hap/hsl-shell-*.hap /data/local/tmp/hslp/
+hdc shell "bm install -r -g -p /data/local/tmp/hslp/hsl-shell-unsigned-hokit-signed.hap"
 
 # 2. 放 pack（也可以走 UI「运行时环境 → 导入 zip」）
 unzip runtime-sts2-lan-1.1.0-pack.zip -d /storage/.../Download/HSL/runtimes/sts2-lan

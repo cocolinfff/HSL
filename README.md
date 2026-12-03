@@ -70,5 +70,6 @@ py -3 -I scripts/pck_mod_check.py --base <pck> --mod <mod.pck>
 - **不可用**：`.dll` mod 与依赖游戏 `ModManager` 注册的新增内容 —— 运行时是
   NativeAOT，无法加载程序集。分析见 `docs/05-runtime-hybrid.md`、
   `docs/08-coreclr-blocker.md`；交叉编译方案与交接见 `docs/09-coreclr-build-handoff.md`。
-- **未完成**：零安装 loader（引擎从 runtime pack 启动），受限于 TLS/TLSDESC 重定位；
-  目前引擎仍在 runtime HAP 里，因此壳与 runtime 两个 HAP 必须同版本成对安装。
+- **已完成（待整机验证）**：引擎从 runtime pack 启动。安装单元只有一个 **3.3 MB** 的
+  HAP（启动器 + `:game` 进程 + `hsl_elf` loader），引擎与游戏载荷在 74.8 MB 的 pack
+  里，换引擎不经过安装。细节见 `docs/11-runtime-pack-engine.md`。

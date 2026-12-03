@@ -4,6 +4,7 @@
     "pages/Import",
     "pages/Runtime",
     "pages/Logs",
-    "pages/Settings"
+    "pages/Settings",
+    "pages/Game"
   ]
 }

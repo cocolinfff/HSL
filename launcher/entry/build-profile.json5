@@ -1,5 +1,13 @@
 {
   "apiType": "stageMode",
-  "buildOption": {},
+  "buildOption": {
+    "nativeLib": { "collectAllLibs": true, "debugSymbol": { "strip": true } },
+    "externalNativeOptions": {
+      "path": "./src/main/cpp/CMakeLists.txt",
+      "arguments": "-DHSL_PACKED_ENGINE=ON",
+      "cppFlags": "",
+      "abiFilters": ["arm64-v8a"]
+    }
+  },
   "targets": [ { "name": "default" } ]
 }

@@ -1,5 +1,8 @@
 # Release channels: stable vs beta
 
+> 2026-12-03 起：两个模块已合并为单模块 `entry`（引擎来自 runtime pack），本文下面
+> 关于“壳与 runtime 必须成对安装”的说明只适用于历史构建。
+
 Two independent, side-by-side build trees. Nothing experimental may land in the
 stable tree.
 

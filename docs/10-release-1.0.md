@@ -4,8 +4,8 @@
 
 | 文件 | 大小 | 说明 |
 |---|---|---|
-| `hap/hsl-shell-7000045.hap` | 1.7 MB | 启动器壳（bundle `com.sts2ohos.hsl` 的 `entry` 模块） |
-| `hap/hsl-runtime-7000045.hap` | 220.8 MB | 运行时模块（Godot 引擎 + NativeAOT 载荷 + FMOD/Spine） |
+| `hap/hsl-shell-<versionCode>.hap` | ~3 MB | 唯一模块：启动器 UI + `GameAbility`（`:game`）+ `hsl_elf` loader |
+| `runtime/runtime-sts2-lan-*.zip` | ~75 MB | 运行时 pack：引擎 + NativeAOT 载荷 + FMOD/Spine + libc++ |
 | `runtime/runtime-sts2-lan-1.0.0.zip` | 74.4 MB | 可导入运行时包 `sts2-lan`（引擎 + 载荷，含局域网联机补丁） |
 | `game/SlayTheSpire2.diet.pck` | 1039.2 MiB | 瘦身游戏数据（ASTC，资源路径与原版一致） |
 | `game/SlayTheSpire2.diet.zip` | 677.6 MB | 同一 PCK 的压缩包，便于导入/拖拽 |

@@ -93,11 +93,10 @@ RUNTIME_MODULE = ''',
 
 
 def write_build_profile(with_devhost: bool) -> None:
-    # B: the shipped product is the shell only. The Godot feature HAP is a
-    # development host kept behind --with-devhost until the in-HAP loader can
-    # start the engine from a runtime pack.
-    (PROJECT / "build-profile.json5").write_text(
-        BUILD_PROFILE % (RUNTIME_MODULE if with_devhost else ""), encoding="utf-8")
+    # One module: the launcher UI and the game ability (own process) live in
+    # `entry`; the engine comes from a runtime pack, so there is no second HAP to
+    # keep in sync any more.
+    (PROJECT / "build-profile.json5").write_text(BUILD_PROFILE % "", encoding="utf-8")
 
 
 RUNTIME_PROFILE = (env.HSL / "launcher" / "runtime" / "build-profile.json5")
@@ -115,7 +114,6 @@ def write_runtime_profile(packed_engine: bool) -> None:
 
 def prepare_project(with_devhost: bool, packed_engine: bool = False) -> None:
     write_build_profile(with_devhost)
-    write_runtime_profile(packed_engine)
     poc = env.ROOT / "host-template"
     for name in ("package.json", ".npmrc", "local.properties", "hvigorfile.ts"):
         copy_if_different(poc / name, PROJECT / name)
@@ -137,12 +135,12 @@ def prepare_project(with_devhost: bool, packed_engine: bool = False) -> None:
     # keep it in sync so host-side features (LAN host export, crash guard) are
     # not lost to a stale copy.
     host_cpp = env.BUILD / "host" / "entry" / "src" / "main" / "cpp"
-    rt_cpp = PROJECT / "runtime" / "src" / "main" / "cpp"
+    rt_cpp = PROJECT / "entry" / "src" / "main" / "cpp"
     for name in ("crash_guard.cpp", "crash_guard.h", "napi_init.cpp"):
         if (host_cpp / name).is_file():
             copy_if_different(host_cpp / name, rt_cpp / name)
 
-    types = PROJECT / "runtime" / "src" / "main" / "cpp" / "types" / "libentry"
+    types = PROJECT / "entry" / "src" / "main" / "cpp" / "types" / "libentry"
     dst = PROJECT / "runtime" / "oh_modules" / "libentry.so"
     if dst.exists():
         shutil.rmtree(dst)
@@ -160,6 +158,9 @@ def prepare_project(with_devhost: bool, packed_engine: bool = False) -> None:
 
 
 def stage_libs(packed_engine: bool = False) -> None:
+    if not (PROJECT / "runtime").is_dir():
+        print("  single-module build: engine comes from the runtime pack")
+        return
     libs = PROJECT / "runtime" / "libs" / "arm64-v8a"
     if libs.is_dir():
         shutil.rmtree(libs)
@@ -185,7 +186,7 @@ def stage_libs(packed_engine: bool = False) -> None:
 
 
 def stage_rawfile() -> None:
-    raw = PROJECT / "runtime" / "src" / "main" / "resources" / "rawfile"
+    raw = PROJECT / "entry" / "src" / "main" / "resources" / "rawfile"
     raw.mkdir(parents=True, exist_ok=True)
     cl = raw / "_cl_"
     cl.write_text(
@@ -207,7 +208,7 @@ def build_modules() -> None:
             "OHOS_BASE_SDK_HOME": str(env.OHOS_SDK.parent),
             "PATH": str(env.HOST_JDK) + ";" + os.environ.get("PATH", ""),
         })
-    for hap, name in ((SHELL_HAP, "hsl-shell-unsigned.hap"), (RUNTIME_HAP, "hsl-runtime-unsigned.hap")):
+    for hap, name in ((SHELL_HAP, "hsl-shell-unsigned.hap"),):
         if not hap.is_file():
             sys.exit(f"!! {hap} not produced")
         OUT.mkdir(parents=True, exist_ok=True)
