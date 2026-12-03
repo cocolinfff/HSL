@@ -32,7 +32,7 @@ struct Import {
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    storeInit(ctx.filesDir);
+    storeInit(ctx.filesDir, ctx.resourceManager);
     const s = loadLauncherSettings();
     this.theme = getThemePalette(s.uiTheme);
     this.radius = getRadiusTokens(s.uiRadius);

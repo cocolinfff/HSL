@@ -26,7 +26,7 @@ struct RuntimePage {
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    storeInit(ctx.filesDir);
+    storeInit(ctx.filesDir, ctx.resourceManager);
     this.refresh();
   }
 

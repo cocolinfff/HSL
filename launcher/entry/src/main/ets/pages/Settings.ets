@@ -33,7 +33,7 @@ struct SettingsPage {
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    storeInit(ctx.filesDir);
+    storeInit(ctx.filesDir, ctx.resourceManager);
     checkDownloadPermission(ctx);
     this.refresh();
   }
@@ -70,7 +70,7 @@ struct SettingsPage {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const ok: boolean = await requestDownloadPermission(ctx);
     initStorage(ctx);
-    storeInit(ctx.filesDir);
+    storeInit(ctx.filesDir, ctx.resourceManager);
     AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
     this.refresh();
     this.tip = ok ? '已授权 Download 目录' : '未获得目录权限，使用沙盒路径';

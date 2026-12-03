@@ -18,7 +18,7 @@ export default class EntryAbility extends UIAbility {
     // Public Download/HSL is the single data root (AMCL GameStorage pattern).
     // Ask for the directory permission, then (re)initialise and start the inbox.
     initStorage(this.context);
-    storeInit(this.context.filesDir);
+    storeInit(this.context.filesDir, this.context.resourceManager);
     const savedTheme = getThemePalette(loadLauncherSettings().uiTheme);
     this.context.getApplicationContext().setColorMode(
       savedTheme.isDark
@@ -30,7 +30,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('hslThemeTick', 0);
     requestDownloadPermission(this.context).then((ok: boolean) => {
       initStorage(this.context);
-      storeInit(this.context.filesDir);
+      storeInit(this.context.filesDir, this.context.resourceManager);
       hilog.info(DOMAIN, TAG, 'storage public=%{public}s', ok ? 'yes' : 'no');
       AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
       ensureGameCache().then(() => {

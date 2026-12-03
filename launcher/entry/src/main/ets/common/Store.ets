@@ -1,4 +1,6 @@
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
+import { resourceManager } from '@kit.LocalizationKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   storageRoot, isCacheSyncedFor, copyFileWithProgress, GAME_CACHE
 } from './GameStorage';
@@ -83,17 +85,25 @@ export interface LauncherSettings {
 }
 
 const TAG: string = 'HSLStore';
+const DOMAIN: number = 0x3307;
 
 let FILES: string = '';
 let SANDBOX: string = '/data/storage/el2/base/files';
+// Provided by EntryAbility: only the ability can read packaged rawfiles, and the
+// super-warm Maleoon 935 PSO cache ships as one.
+let RES_MGR: resourceManager.ResourceManager | undefined = undefined;
 
 export function sharedRoot(): string {
   return storageRoot();
 }
 
-export function storeInit(sandboxFilesDir: string): void {
+export function storeInit(sandboxFilesDir: string,
+  resMgr?: resourceManager.ResourceManager): void {
   if (sandboxFilesDir.length > 0) {
     SANDBOX = sandboxFilesDir;
+  }
+  if (resMgr !== undefined) {
+    RES_MGR = resMgr;
   }
   const root: string = storageRoot();
   FILES = root.length > 0 ? root : SANDBOX + '/HSL';
@@ -629,6 +639,105 @@ export function resolveVersionPck(versionId: string): string {
     }
   }
   return '';
+}
+
+// --- Plan A: Vulkan PSO cache -------------------------------------------
+//
+// Maleoon 935 only flushes `pipelines.mobile.maleoon_935.cache` when the pack
+// directory carries an override.cfg that shrinks the save chunk size; without it
+// the cache is only written on a clean shutdown (lost on force-stop). 0.25 MB
+// chunks make Godot flush asynchronously mid-session and are GPU-agnostic.
+
+const PSO_OVERRIDE_SECTION: string = '[rendering]';
+const PSO_OVERRIDE_KEY: string = 'rendering_device/pipeline_cache/save_chunk_size_mb';
+const PSO_OVERRIDE_LINE: string = PSO_OVERRIDE_KEY + '=0.25';
+const PSO_OVERRIDE_BODY: string = PSO_OVERRIDE_SECTION + '\n' + PSO_OVERRIDE_LINE + '\n';
+// Godot names the cache after the GPU, so seeding this file is a no-op on any
+// other device (it is silently ignored, never an error).
+const PSO_SEED_NAME: string = 'pipelines.mobile.maleoon_935.cache';
+
+/** Writes/patches `<pck_dir>/override.cfg` next to the game pack. */
+export function ensurePckOverrideCfg(pckPath: string): boolean {
+  if (pckPath.length === 0) {
+    return false;
+  }
+  const slash: number = pckPath.lastIndexOf('/');
+  if (slash <= 0) {
+    return false;
+  }
+  const target: string = pckPath.substring(0, slash) + '/override.cfg';
+  try {
+    if (!exists(target)) {
+      writeText(target, PSO_OVERRIDE_BODY);
+      hilog.info(DOMAIN, TAG, 'override.cfg created: %{public}s', target);
+      return true;
+    }
+    const raw: string = readText(target);
+    if (raw.indexOf(PSO_OVERRIDE_KEY) >= 0) {
+      // The player (or an older run) already configured it: never rewrite.
+      return false;
+    }
+    const idx: number = raw.indexOf(PSO_OVERRIDE_SECTION);
+    let out: string = '';
+    if (idx >= 0) {
+      // Insert as the first key of the existing [rendering] section.
+      const after: number = idx + PSO_OVERRIDE_SECTION.length;
+      out = raw.substring(0, after) + '\n' + PSO_OVERRIDE_LINE + raw.substring(after);
+    } else {
+      out = raw + (raw.length > 0 && !raw.endsWith('\n') ? '\n' : '') +
+        PSO_OVERRIDE_SECTION + '\n' + PSO_OVERRIDE_LINE + '\n';
+    }
+    writeText(target, out);
+    hilog.info(DOMAIN, TAG, 'override.cfg patched: %{public}s', target);
+    return true;
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'override.cfg failed for %{public}s: %{public}s',
+      target, JSON.stringify(e));
+    return false;
+  }
+}
+
+/**
+ * Drops the pre-warmed Maleoon 935 PSO cache into `<instance>/save/vulkan/`.
+ * An existing non-empty cache is never touched: after a few sessions the player's
+ * own cache is warmer than the shipped seed.
+ */
+export function seedVulkanPsoCache(saveDir: string): boolean {
+  if (saveDir.length === 0 || RES_MGR === undefined) {
+    return false;
+  }
+  const vulkanDir: string = saveDir + '/vulkan';
+  const target: string = vulkanDir + '/' + PSO_SEED_NAME;
+  try {
+    if (exists(target)) {
+      const st = fs.statSync(target);
+      if (st.size > 0) {
+        return false;
+      }
+    }
+    mkdirp(vulkanDir);
+    const content: Uint8Array = RES_MGR.getRawFileContentSync(PSO_SEED_NAME);
+    if (content === undefined || content.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'PSO seed rawfile missing');
+      return false;
+    }
+    const buf: ArrayBuffer = new ArrayBuffer(content.length);
+    new Uint8Array(buf).set(content);
+    const f: fs.File = fs.openSync(target,
+      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, buf);
+    } finally {
+      fs.closeSync(f.fd);
+    }
+    hilog.info(DOMAIN, TAG, 'seeded Maleoon 935 PSO cache (%{public}d B) -> %{public}s',
+      content.length, target);
+    return true;
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'PSO seed failed for %{public}s: %{public}s',
+      target, JSON.stringify(e));
+    return false;
+  }
 }
 
 // --- Plan D: texture format of a game pack ------------------------------
@@ -1334,6 +1443,8 @@ export async function importGameFolder(srcRoot: string, displayName: string,
     }
   }
 
+  // Plan A: let Godot flush the Vulkan PSO cache mid-session (pack directory).
+  ensurePckOverrideCfg(pckDst);
   // Plan D: classify the pack we just wrote (native probe, milliseconds).
   const textureFormat: string = inspectPckTextureFormat(pckDst);
   const meta: VersionMeta = {
@@ -1402,6 +1513,8 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
     removeTree(sandboxVersionDir(id));
     return { ok: false, message: '写入公共目录失败，请确认已授予下载目录读写权限' };
   }
+  // Plan A: same PSO-flush override for bare .pck imports.
+  ensurePckOverrideCfg(pckDst);
   const textureFormat: string = inspectPckTextureFormat(pckDst);
   const meta: VersionMeta = {
     id: id,
@@ -1424,9 +1537,15 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
 
 export async function prepareLaunch(instance: InstanceMeta,
   onStep?: (msg: string) => void, onProgress?: ProgressCallback): Promise<LaunchResult> {
-  const applyLaunchConfig = (): void => {
+  // Plan A runs for every launch, on both channels and for existing instances:
+  // the pack directory gets the mid-session PSO flush override and the instance
+  // save dir gets the pre-warmed Maleoon 935 cache (never overwriting a warmer
+  // cache the player already produced).
+  const applyLaunchConfig = (pckPath: string): void => {
     ensureInstanceDirs(instance.id);
     syncReleaseInfo(instance.versionId, instance.id);
+    ensurePckOverrideCfg(pckPath);
+    seedVulkanPsoCache(instanceSaveDir(instance.id));
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);
   };
@@ -1442,7 +1561,7 @@ export async function prepareLaunch(instance: InstanceMeta,
     if (onProgress !== undefined) {
       onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
     }
-    applyLaunchConfig();
+    applyLaunchConfig(pubPck);
     return { ok: true, message: '就绪（直读 Download/HSL）', pckPath: pubPck };
   }
 
@@ -1464,7 +1583,7 @@ export async function prepareLaunch(instance: InstanceMeta,
     // Already outside the sandbox (e.g. a legacy versions/<id> tree); still
     // re-check that it is really a non-empty pack before handing it over.
     if (fileSizeNative(srcPck) > 0) {
-      applyLaunchConfig();
+      applyLaunchConfig(srcPck);
       return { ok: true, message: '就绪（直读 Download/HSL）', pckPath: srcPck };
     }
     return { ok: false, message: '游戏本体文件为空，请重新导入', pckPath: '' };
@@ -1505,7 +1624,7 @@ export async function prepareLaunch(instance: InstanceMeta,
   if (onProgress !== undefined) {
     onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
   }
-  applyLaunchConfig();
+  applyLaunchConfig(dstPublic);
   return { ok: true, message: '就绪（已迁移至 Download/HSL）', pckPath: dstPublic };
 }
 
