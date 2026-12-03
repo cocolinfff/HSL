@@ -14,7 +14,7 @@
     },
     {
       "name": "user_permissions",
-      "value": ""
+      "value": "ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY"
     },
     {
       "name": "perm_download_reason",
