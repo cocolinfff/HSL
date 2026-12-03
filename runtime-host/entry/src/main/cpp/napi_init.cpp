@@ -46,6 +46,11 @@
 #include <native_window/external_window.h>
 #include <rawfile/raw_file_manager.h>
 #include <dlfcn.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
@@ -207,6 +212,56 @@ static bool hsl_dir_writable(const char *dir) {
 
 // Reads <files>/launch.json written by GameAbility and prepares the engine launch:
 // command line (HSL_CL_ARGS_FILE) plus the HSL_* environment hooks.
+// --- remote Steam / relay helpers -------------------------------------------
+// `HstsRelay.exe` speaks plain TCP, so a 300 ms non-blocking connect is enough
+// to tell "relay is up" from "nobody is listening" without ever blocking boot.
+static void hsl_parse_host_port(const std::string &p_value, std::string &r_host, int &r_port) {
+	r_host = p_value;
+	r_port = 33772;
+	const size_t colon = p_value.rfind(':');
+	if (colon != std::string::npos && colon + 1 < p_value.size()) {
+		const std::string port = p_value.substr(colon + 1);
+		if (!port.empty() && port.find_first_not_of("0123456789") == std::string::npos) {
+			const int parsed = atoi(port.c_str());
+			if (parsed > 0 && parsed < 65536) {
+				r_host = p_value.substr(0, colon);
+				r_port = parsed;
+			}
+		}
+	}
+}
+
+static bool hsl_tcp_probe(const std::string &p_host, int p_port, int p_timeout_ms) {
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)p_port);
+	if (inet_pton(AF_INET, p_host.c_str(), &addr.sin_addr) != 1) {
+		return false; // IPv6 literals and hostnames are not probed
+	}
+	const int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return false;
+	}
+	const int flags = fcntl(fd, F_GETFL, 0);
+	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	bool ok = false;
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+		ok = true;
+	} else if (errno == EINPROGRESS) {
+		struct pollfd pfd = { fd, POLLOUT, 0 };
+		if (poll(&pfd, 1, p_timeout_ms) == 1) {
+			int err = 0;
+			socklen_t len = sizeof(err);
+			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+				ok = true;
+			}
+		}
+	}
+	close(fd);
+	return ok;
+}
+
 static void hsl_prepare_launch() {
 	// context.filesDir is per-module (…/haps/entry/files) even for a single-module
 	// app, so probe both locations.
@@ -262,16 +317,23 @@ static void hsl_prepare_launch() {
 	if (!logs.empty()) {
 		setenv("HSL_LOG_DIR", logs.c_str(), 1);
 	}
-	// LAN / HstsRelay multiplayer target. HslLanMultiplayer (built-in mod) reads
-	// HSL_MP_* and the AOT-era patches read HSTS_MP_*, so export both spellings.
-	// Empty values are left alone: an instance with no multiplayer settings keeps
-	// the game's own default (127.0.0.1:33771) and nothing about vanilla changes.
+	std::string args_dir = launch_path.substr(0, launch_path.rfind('/'));
+	const std::string args_path = args_dir + "/cl_args.txt";
+	// LAN / HstsRelay multiplayer target. HslLanMultiplayer (built-in mod) and the
+	// pure-C# Steam Relay shim read `HSTS_MP_HOST` as one `host[:port]` string, so
+	// fold the separate port field into it here (IPv6 literals already carry a
+	// colon and are left alone).
 	const std::string mp_host = json_field(json, "mpHost");
 	const std::string mp_port = json_field(json, "mpPort");
 	const std::string mp_client_id = json_field(json, "mpClientId");
-	if (!mp_host.empty()) {
-		setenv("HSL_MP_HOST", mp_host.c_str(), 1);
-		setenv("HSTS_MP_HOST", mp_host.c_str(), 1);
+	std::string effective_mp_host = mp_host;
+	if (!effective_mp_host.empty() && !mp_port.empty() &&
+			effective_mp_host.find(':') == std::string::npos) {
+		effective_mp_host += ":" + mp_port;
+	}
+	if (!effective_mp_host.empty()) {
+		setenv("HSL_MP_HOST", effective_mp_host.c_str(), 1);
+		setenv("HSTS_MP_HOST", effective_mp_host.c_str(), 1);
 	}
 	if (!mp_port.empty()) {
 		setenv("HSL_MP_PORT", mp_port.c_str(), 1);
@@ -280,13 +342,13 @@ static void hsl_prepare_launch() {
 	if (!mp_client_id.empty()) {
 		setenv("HSL_MP_CLIENT_ID", mp_client_id.c_str(), 1);
 	}
-	if (!mp_host.empty() || !mp_port.empty() || !mp_client_id.empty()) {
+	// The Steam Relay shim logs to $HSTS_FILES_DIR/steam_shim.log.
+	setenv("HSTS_FILES_DIR", args_dir.c_str(), 1);
+	if (!effective_mp_host.empty() || !mp_port.empty() || !mp_client_id.empty()) {
 		fprintf(stderr, "[hsl] mp host=%s port=%s clientId=%s\n",
-				mp_host.c_str(), mp_port.c_str(), mp_client_id.c_str());
+				effective_mp_host.c_str(), mp_port.c_str(), mp_client_id.c_str());
 		fflush(stderr);
 	}
-	std::string args_dir = launch_path.substr(0, launch_path.rfind('/'));
-	const std::string args_path = args_dir + "/cl_args.txt";
 	// Both channels keep their natives in the HAP libs directory: AOT loads
 	// `sts2.so` from it via GDMono::try_load_native_aot_library() (which resolves
 	// GodotSharpDirs::get_api_assemblies_dir()), CoreCLR loads the managed
@@ -407,9 +469,33 @@ static void hsl_prepare_launch() {
 			fprintf(out, "--main-pack\n%s\n", pck.c_str());
 		}
 		fprintf(out, "--print-fps\n");
-		// The game's own sanctioned offline switch: without Steam, NGame's
-		// InitializePlatform() would abort on the missing steam_api64 native.
-		if (extra.find("force-steam") == std::string::npos) {
+		// Steam bring-up. AOT ships PlatformPatches.SteamInitialize() inside
+		// sts2.so, CoreCLR loads the pure-C# Steam Relay shim (Steamworks.NET.dll) —
+		// both drive `HstsRelay.exe` over TCP. With no relay configured the missing
+		// `steam_api64` native would abort startup, so the offline switch is the
+		// safe default; with a relay configured we let the game try for real.
+		bool force_steam_off = true;
+		if (extra.find("force-steam") != std::string::npos) {
+			force_steam_off = false; // the caller (launch.json extraArgs) decided
+		} else if (!effective_mp_host.empty()) {
+			if (channel == "coreclr" || channel == "beta") {
+				// Probe first: a dead relay must not turn into a Steam error modal.
+				std::string relay_host;
+				int relay_port = 33772;
+				hsl_parse_host_port(effective_mp_host, relay_host, relay_port);
+				const bool relay_up = hsl_tcp_probe(relay_host, relay_port, 300);
+				fprintf(stderr, "[hsl] steam relay %s:%d %s; %s\n", relay_host.c_str(), relay_port,
+						relay_up ? "reachable" : "unreachable",
+						relay_up ? "Steam enabled" : "falling back to --force-steam=off");
+				fflush(stderr);
+				force_steam_off = !relay_up;
+			} else {
+				// AOT: sts2.so's SteamInitialize() falls back to offline by itself
+				// (~1.5 s) when the relay is not answering, so never force it off.
+				force_steam_off = false;
+			}
+		}
+		if (force_steam_off) {
 			fprintf(out, "--force-steam=off\n");
 		}
 		if (!extra.empty()) {

@@ -72,6 +72,16 @@ DOTNET_LIBS = [
 # loads it (DOTNET_EnableDiagnostics=0).
 DOTNET_SKIP = {"libcoreclrtraceptprovider.so"}
 
+# Per-channel branding. The hvigor project is shared by every channel, so
+# prepare() rewrites the display strings and icons in place before each build
+# (exactly like app.json5 below). Icon sources live in runtime-host/channel-assets/
+# and are produced by channel-assets/generate.py.
+CHANNEL_BRANDING = {
+    "aot": ("HSL 运行时 AOT", "HSL 稳定版游戏运行时（NativeAOT）"),
+    "coreclr": ("HSL 运行时 CoreCLR", "HSL 测试版游戏运行时（CoreCLR / DLL Mod）"),
+    "beta": ("HSL 运行时 Beta", "HSL 预发布游戏运行时（Beta）"),
+}
+
 CHANNELS = {
     # channel: (bundle suffix, ships the managed .NET payload)
     "aot": ("aot", False),
@@ -104,6 +114,49 @@ def copy_if_different(src: Path, dst: Path) -> None:
         if sha256_file(dst) == sha256_file(src):
             return
     shutil.copyfile(src, dst)
+
+
+def update_strings(path: Path, values: dict[str, str]) -> None:
+    """Set `values` on the matching entries of an OHOS string.json (in place)."""
+    if not path.is_file():
+        sys.exit(f"!! {path} missing")
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    entries = doc.get("string", [])
+    for entry in entries:
+        name = entry.get("name")
+        if name in values:
+            entry["value"] = values[name]
+    # newline="" keeps LF (`.gitattributes`: *.json text eol=lf) on Windows too.
+    text: str = json.dumps(doc, ensure_ascii=False, indent=2) + chr(10)
+    path.write_text(text, encoding="utf-8", newline="")
+
+
+def apply_channel_branding(channel: str) -> None:
+    """Give the channel its own app name, description and icons.
+
+    Without this both runtime HAPs install as "HSL" with the Launcher icon, which
+    is indistinguishable on the desktop, in the taskbar, in HoKit and in the app
+    manager. Icons are the pre-generated per-channel PNGs so the packaged bytes
+    are stable and inspectable.
+    """
+    name, desc = CHANNEL_BRANDING[channel]
+    src = PROJECT / "channel-assets" / channel
+    targets = (
+        (PROJECT / "AppScope" / "resources" / "base" / "media", ("app_icon.png",)),
+        (PROJECT / "entry" / "src" / "main" / "resources" / "base" / "media",
+         ("app_icon.png", "startIcon.png")),
+    )
+    for dst_dir, files in targets:
+        for fname in files:
+            icon = src / fname
+            if not icon.is_file():
+                sys.exit(f"!! {icon} missing -- run runtime-host/channel-assets/generate.py")
+            copy_if_different(icon, dst_dir / fname)
+    update_strings(PROJECT / "AppScope" / "resources" / "base" / "element" / "string.json",
+                   {"app_name": name})
+    update_strings(PROJECT / "entry" / "src" / "main" / "resources" / "base" / "element" / "string.json",
+                   {"app_name": name, "module_desc": desc})
+    print(f"  branding    {name}  ({desc})")
 
 
 def sha256_file(path: Path) -> str:
@@ -167,6 +220,10 @@ def prepare(channel: str, version_code: int) -> None:
     s = re.sub(r'"versionName": "[^"]*"', f'"versionName": "1.0.{version_code - 1_000_000}"', s)
     app.write_text(s, encoding="utf-8")
     print(f"  bundle={bundle} versionCode={version_code}")
+
+    # Distinct label + icon per channel: the desktop/taskbar/app-manager entry
+    # must not look like the Launcher, and AOT/CoreCLR must differ from each other.
+    apply_channel_branding(channel)
 
     # Engine libs live in the module's libs directory. Only ENGINE_LIBS here:
     # the .NET natives come from build/hsl/dotnet in stage_dotnet_payload(), so

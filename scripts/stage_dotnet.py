@@ -36,6 +36,7 @@ allows `dlopen()` from there.
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -197,6 +198,32 @@ def validate_managed(out: Path) -> tuple[dict[str, int], list[str]]:
     return counts, problems
 
 
+def stage_steam_shim(out: Path) -> str:
+    """Replace the game's Windows-only Steamworks.NET with the Steam Relay shim.
+
+    Steam's own `Steamworks.NET.dll` is a 387 KB win-x64 wrapper that P/Invokes
+    `steam_api64.dll`; that native does not exist on OHOS, so `NGame` aborts on
+    Steam bring-up. The shim is a 93 KB pure-C# drop-in with the same identity
+    (`Steamworks.NET, Version=1.0.0.0`) that speaks the HstsRelay wire protocol
+    over TCP (`HSTS_MP_HOST`, default port 33772), so the same game code works on
+    device against `HstsRelay.exe` on the LAN.
+    """
+    dst = out / "Steamworks.NET.dll"
+    candidates = []
+    env_shim = os.environ.get("HSTS_STEAM_SHIM")
+    if env_shim:
+        candidates.append(Path(env_shim))
+    candidates.append(env.HSL / "loader" / "coreclr" / "shims" / "Steamworks.NET.dll")
+    candidates.append(Path("D:/py/Hsts1/build/shim/Steamworks.NET.dll"))
+    for src in candidates:
+        if src.is_file():
+            if dst.is_file() and src.read_bytes() == dst.read_bytes():
+                return f"already shimmed ({src})"
+            shutil.copyfile(src, dst)
+            return f"{src} -> Steamworks.NET.dll ({src.stat().st_size / 1024:.0f} KB)"
+    return "missing (kept the game's copy)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, default=env.HSL_BUILD / "dotnet")
@@ -251,6 +278,10 @@ def main() -> int:
         f"  PE machine  {retagged} x64 IL assemblies retagged to arm64"
         + (f" ({', '.join(retagged_names)})" if retagged_names else "")
     )
+
+    # 3b. Steam Relay shim (must win over the game's Windows-only copy).
+    shim = stage_steam_shim(out)
+    print(f"  steam shim  {shim}")
 
     # 4c. 0Harmony: OHOS reports "Unix"/"HarmonyOS", so MonoMod classifies the
     # platform as OSKind.Posix and every Harmony patch fails. Two bytes inside

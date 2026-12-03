@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "app_name",
-      "value": "HSL"
+      "value": "HSL 运行时 CoreCLR"
     }
   ]
 }

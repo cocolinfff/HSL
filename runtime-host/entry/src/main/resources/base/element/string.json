@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "HSL game runtime"
+      "value": "HSL 测试版游戏运行时（CoreCLR / DLL Mod）"
     },
     {
       "name": "game_desc",
@@ -10,7 +10,7 @@
     },
     {
       "name": "app_name",
-      "value": "HSL"
+      "value": "HSL 运行时 CoreCLR"
     },
     {
       "name": "user_permissions",
