@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
+import { channelBundle } from '../common/Runtimes';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import {
@@ -687,7 +688,7 @@ struct Launcher {
       // Standalone runtime app: the engine lives in its own bundle, so the
       // launcher only hands it paths. The pack is read in place from
       // Download/HSL (no sandbox copy).
-      const runtimeBundle: string = 'com.sts2ohos.hsl.runtime.aot';
+      const runtimeBundle: string = channelBundle(loadLauncherSettings().runtimeChannel);
       const instanceRoot: string = instanceDir(inst.id);
       await ctx.startAbility({
         bundleName: runtimeBundle,
@@ -698,6 +699,7 @@ struct Launcher {
           modsDir: instanceRoot + '/mods',
           saveDir: instanceRoot + '/save',
           logDir: instanceRoot + '/logs',
+          channel: loadLauncherSettings().runtimeChannel,
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
           resHeight: inst.resHeight,

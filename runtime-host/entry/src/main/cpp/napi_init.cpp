@@ -45,6 +45,9 @@
 #include <napi/native_api.h>
 #include <native_window/external_window.h>
 #include <rawfile/raw_file_manager.h>
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -176,6 +179,63 @@ static std::string json_field(const std::string &json, const char *key) {
 	return out;
 }
 
+
+// Extracts resources/rawfile/dotnet/* into <dir>/dotnet once per payload build,
+// so the CoreCLR channel installs as a single HAP.
+static bool hsl_extract_dotnet(const std::string &files_dir) {
+	const std::string marker_path = files_dir + "/dotnet.version";
+	const std::string target = files_dir + "/dotnet";
+	RawDir *raw = OH_ResourceManager_OpenRawDir(resourceManager, "rawfile/dotnet");
+	if (raw == nullptr) {
+		return false;
+	}
+	int count = OH_ResourceManager_GetRawFileCount(raw);
+	std::string want = std::to_string(count);
+	std::string have;
+	FILE *mf = fopen(marker_path.c_str(), "rb");
+	if (mf != nullptr) {
+		char mb[32] = { 0 };
+		size_t mn = fread(mb, 1, sizeof(mb) - 1, mf);
+		fclose(mf);
+		have.assign(mb, mn);
+	}
+	if (have == want) {
+		OH_ResourceManager_CloseRawDir(raw);
+		return true;
+	}
+	mkdir(target.c_str(), 0777);
+	for (int i = 0; i < count; i++) {
+		const char *name = OH_ResourceManager_GetRawFileName(raw, i);
+		if (name == nullptr) {
+			continue;
+		}
+		RawFile *rf = OH_ResourceManager_OpenRawFile(resourceManager, (std::string("rawfile/dotnet/") + name).c_str());
+		if (rf == nullptr) {
+			continue;
+		}
+		const std::string out_path = target + "/" + name;
+		FILE *out = fopen(out_path.c_str(), "wb");
+		if (out != nullptr) {
+			char buf[65536];
+			int rd = 0;
+			while ((rd = OH_ResourceManager_ReadRawFile(rf, buf, sizeof(buf))) > 0) {
+				fwrite(buf, 1, (size_t)rd, out);
+			}
+			fclose(out);
+		}
+		OH_ResourceManager_CloseRawFile(rf);
+	}
+	OH_ResourceManager_CloseRawDir(raw);
+	FILE *mw = fopen(marker_path.c_str(), "wb");
+	if (mw != nullptr) {
+		fwrite(want.data(), 1, want.size(), mw);
+		fclose(mw);
+	}
+	fprintf(stderr, "[hsl] dotnet payload extracted: %d files -> %s\n", count, target.c_str());
+	fflush(stderr);
+	return true;
+}
+
 // Reads <files>/launch.json written by GameAbility and prepares the engine launch:
 // command line (HSL_CL_ARGS_FILE) plus the HSL_* environment hooks.
 static void hsl_prepare_launch() {
@@ -215,6 +275,18 @@ static void hsl_prepare_launch() {
 	const std::string extra = json_field(json, "extraArgs");
 	if (!mods.empty()) {
 		setenv("HSL_MODS_DIR", mods.c_str(), 1);
+		// The game resolves its mods folder relative to the working directory /
+		// executable path, so run from the instance directory.
+		const std::string instance_root = mods.substr(0, mods.rfind('/'));
+		if (!instance_root.empty()) {
+			// The C# game derives its mods directory from the executable path.
+			const std::string fake_exe = instance_root + "/SlayTheSpire2.ohos";
+			setenv("HSL_EXEC_PATH", fake_exe.c_str(), 1);
+		}
+		if (!instance_root.empty() && chdir(instance_root.c_str()) == 0) {
+			fprintf(stderr, "[hsl] cwd=%s\n", instance_root.c_str());
+			fflush(stderr);
+		}
 	}
 	if (!save.empty()) {
 		setenv("HSL_USER_DATA_DIR", save.c_str(), 1);
@@ -224,6 +296,48 @@ static void hsl_prepare_launch() {
 	}
 	std::string args_dir = launch_path.substr(0, launch_path.rfind('/'));
 	const std::string args_path = args_dir + "/cl_args.txt";
+	// directory the engine can hand to hostfxr.
+	// CoreCLR channel: the managed payload and the .NET natives ship together in
+	// the HAP libs directory (OHOS only allows dlopen from there).
+	const std::string channel = json_field(json, "channel");
+	if (channel == "coreclr" || channel == "beta") {
+		static const char *kDotnetLibs = "/data/storage/el1/bundle/libs/arm64";
+		setenv("HSL_MANAGED_DIR", kDotnetLibs, 1);
+		setenv("HSL_DOTNET_LIBS", kDotnetLibs, 1);
+		setenv("HSL_FORCE_DOTNET", "1", 1);
+		// hostpolicy resolves libcoreclr.so by soname, and OHOS' loader does not
+		// search the HAP libs dir for bare names. Promote the .NET natives here so
+		// the name lookup hits an already-mapped library.
+		static const char *kPreload[] = {
+			"libstdc++.so.6", "libgcc_s.so.1", "libhostfxr.so", "libhostpolicy.so",
+			"libclrjit.so", "libclrgc.so", "libclrgcexp.so", "libcoreclr.so",
+			"libSystem.Native.so", "libSystem.Globalization.Native.so",
+			"libSystem.IO.Compression.Native.so", "libSystem.Net.Security.Native.so",
+			"libSystem.Security.Cryptography.Native.OpenSsl.so",
+		};
+		for (const char *lib : kPreload) {
+			const std::string path = std::string(kDotnetLibs) + "/" + lib;
+			if (dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL) == nullptr) {
+				fprintf(stderr, "[hsl] preload %s: %s\n", lib, dlerror());
+			}
+		}
+		{
+			const std::string probe = std::string(kDotnetLibs) + "/sts2.dll";
+			fprintf(stderr, "[hsl] managed probe %s -> %d\n", probe.c_str(),
+					access(probe.c_str(), R_OK) == 0 ? 1 : 0);
+		}
+		// hostfxr/hostpolicy own diagnostics (COREHOST_TRACE) are the only way to
+		// see why runtime resolution fails.
+		{
+			const std::string trace = args_dir + "/hostfxr.log";
+			setenv("COREHOST_TRACE", "1", 1);
+			setenv("COREHOST_TRACE_VERBOSITY", "4", 1);
+			setenv("COREHOST_TRACEFILE", trace.c_str(), 1);
+		}
+		fflush(stderr);
+		fprintf(stderr, "[hsl] dotnet dir=%s\n", kDotnetLibs);
+		fflush(stderr);
+	}
 	FILE *out = fopen(args_path.c_str(), "wb");
 	if (out != nullptr) {
 		if (!pck.empty()) {

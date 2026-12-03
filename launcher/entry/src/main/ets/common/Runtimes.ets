@@ -1,0 +1,350 @@
+/**
+ * Runtime channels.
+ *
+ * Under plan 2 every runtime is a separate app bundle (the engine lives in that
+ * app and is loaded by the system linker). The launcher therefore does not load
+ * an engine itself: it only reports which runtime apps are present, lets the
+ * user pick one, and accepts an install package (.hap, or a .zip containing one).
+ *
+ * Note on installing: a normal (non-system) app is not allowed to install
+ * bundles on OpenHarmony, so `importRuntimePackage()` does everything it can
+ * locally -- validate the HAP, unpack it, drop it in a shared folder -- and the
+ * caller shows the remaining step to the user.
+ */
+import { bundleManager, common } from '@kit.AbilityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { zlib } from '@kit.BasicServicesKit';
+import { sharedRoot } from './Store';
+
+export interface RuntimeChannel {
+  channel: string;   // 'aot' | 'coreclr' | 'beta'
+  bundle: string;
+  label: string;
+  detail: string;
+  installed: boolean;
+  versionName: string;
+  versionCode: number;
+  hapPath: string;   // last imported package, if any
+}
+
+export interface RuntimeImportResult {
+  ok: boolean;
+  channel: string;
+  bundle: string;
+  versionName: string;
+  hapPath: string;
+  installed: boolean;
+  message: string;
+}
+
+const LAUNCHER_BUNDLE: string = 'com.sts2ohos.hsl';
+
+const DESCRIPTORS: string[][] = [
+  ['aot', 'aot', 'AOT 稳定版', '引擎 + .NET AOT，原版游戏包即可运行'],
+  ['coreclr', 'coreclr', 'CoreCLR 测试版', '完整 .NET 运行时，可加载 DLL Mod'],
+  ['beta', 'beta', '测试版', '预发布引擎，功能最新但可能不稳定']
+];
+
+export function runtimesRoot(): string {
+  return sharedRoot() + '/runtimes';
+}
+
+export function packagesDir(): string {
+  return runtimesRoot() + '/packages';
+}
+
+export function channelBundle(channel: string): string {
+  return LAUNCHER_BUNDLE + '.runtime.' + channel;
+}
+
+export function runtimeChannels(): RuntimeChannel[] {
+  const out: RuntimeChannel[] = [];
+  for (const d of DESCRIPTORS) {
+    out.push({
+      channel: d[0],
+      bundle: channelBundle(d[0]),
+      label: d[2],
+      detail: d[3],
+      installed: false,
+      versionName: '',
+      versionCode: 0,
+      hapPath: ''
+    });
+  }
+  return out;
+}
+
+export function findChannel(channel: string): RuntimeChannel | undefined {
+  for (const c of runtimeChannels()) {
+    if (c.channel === channel) {
+      return c;
+    }
+  }
+  return undefined;
+}
+
+/** Fills in install state for one channel. Never throws. */
+export function detectChannel(ch: RuntimeChannel): void {
+  try {
+    const info = bundleManager.getBundleInfoSync(ch.bundle,
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+    ch.installed = true;
+    ch.versionName = info.versionName;
+    ch.versionCode = info.versionCode;
+    return;
+  } catch (e) {
+    ch.installed = false;
+  }
+  // Detection can be refused on non-system apps; fall back to our own record.
+  try {
+    const meta = fs.readTextSync(runtimesRoot() + '/' + ch.channel + '/installed.json');
+    const parsed = JSON.parse(meta) as RuntimeRecord;
+    if (parsed.versionName !== undefined && parsed.versionName.length > 0) {
+      ch.installed = true;
+      ch.versionName = parsed.versionName;
+      ch.versionCode = parsed.versionCode;
+    }
+  } catch (e) {
+    // nothing recorded
+  }
+}
+
+export function detectAll(): RuntimeChannel[] {
+  const list: RuntimeChannel[] = runtimeChannels();
+  for (const ch of list) {
+    ch.hapPath = findPackage(ch.channel);
+    detectChannel(ch);
+  }
+  return list;
+}
+
+function findPackage(channel: string): string {
+  const dir: string = packagesDir() + '/' + channel;
+  try {
+    const names = fs.listFileSync(dir);
+    for (const n of names) {
+      if (n.endsWith('.hap')) {
+        return dir + '/' + n;
+      }
+    }
+  } catch (e) {
+    // no package yet
+  }
+  return '';
+}
+
+function ensureDir(path: string): void {
+  try {
+    fs.mkdirSync(path, true);
+  } catch (e) {
+    // already exists
+  }
+}
+
+function copyFile(src: string, dst: string): void {
+  ensureDir(dst.substring(0, dst.lastIndexOf('/')));
+  const input = fs.openSync(src, fs.OpenMode.READ_ONLY);
+  try {
+    const output = fs.openSync(dst, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    try {
+      fs.copyFileSync(input.fd, output.fd);
+    } finally {
+      fs.closeSync(output);
+    }
+  } finally {
+    fs.closeSync(input);
+  }
+}
+
+function unzip(zipPath: string, outDir: string): void {
+  ensureDir(outDir);
+  zlib.decompressFile(zipPath, outDir);
+}
+
+function readText(path: string): string {
+  try {
+    const stat = fs.statSync(path);
+    const buf = new ArrayBuffer(stat.size);
+    const rd = fs.openSync(path, fs.OpenMode.READ_ONLY);
+    try {
+      fs.readSync(rd.fd, buf);
+    } finally {
+      fs.closeSync(rd);
+    }
+    return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+  } catch (e) {
+    return '';
+  }
+}
+
+interface RuntimeRecord {
+  bundle: string;
+  versionName: string;
+  versionCode: number;
+  hapPath: string;
+}
+
+interface HapMeta {
+  bundle: string;
+  versionName: string;
+  versionCode: number;
+}
+
+/** Reads app.bundleName/versionCode/versionName out of a HAP's module.json. */
+function readHapMeta(hapPath: string, workDir: string): HapMeta {
+  const meta: HapMeta = { bundle: '', versionName: '', versionCode: 0 };
+  const unpacked: string = workDir + '/unpacked';
+  try {
+    unzip(hapPath, unpacked);
+  } catch (e) {
+    return meta;
+  }
+  const raw: string = readText(unpacked + '/module.json');
+  if (raw.length === 0) {
+    return meta;
+  }
+  try {
+    const doc = JSON.parse(raw) as Record<string, Object>;
+    const app = doc['app'] as Record<string, Object> | undefined;
+    if (app !== undefined) {
+      const b = app['bundleName'];
+      if (typeof b === 'string') {
+        meta.bundle = b;
+      }
+      const vc = app['versionCode'];
+      if (typeof vc === 'number') {
+        meta.versionCode = vc;
+      }
+      const vn = app['versionName'];
+      if (typeof vn === 'string') {
+        meta.versionName = vn;
+      }
+    }
+  } catch (e) {
+    // unparsable metadata
+  }
+  return meta;
+}
+
+/**
+ * Accepts a runtime install package: a `.hap`, or a `.zip` that contains one.
+ * The package is validated, unpacked and stored under
+ * `<shared>/HSL/runtimes/packages/<channel>/`.
+ */
+export async function importRuntimePackage(uri: string, fileName: string,
+  onStep?: (msg: string) => void): Promise<RuntimeImportResult> {
+  const fail = (msg: string): RuntimeImportResult => {
+    return {
+      ok: false, channel: '', bundle: '', versionName: '', hapPath: '',
+      installed: false, message: msg
+    };
+  };
+  const work: string = runtimesRoot() + '/import-tmp';
+  ensureDir(work);
+  const lower: string = fileName.toLowerCase();
+  if (!lower.endsWith('.hap') && !lower.endsWith('.zip')) {
+    return fail('只支持 .hap 或含 .hap 的 .zip');
+  }
+  if (onStep !== undefined) {
+    onStep('读取安装包…');
+  }
+  const staged: string = work + '/' + fileName;
+  try {
+    copyFile(uri, staged);
+  } catch (e) {
+    return fail('复制安装包失败');
+  }
+
+  let hapPath: string = staged;
+  if (lower.endsWith('.zip')) {
+    if (onStep !== undefined) {
+      onStep('解压 zip…');
+    }
+    const out: string = work + '/zip';
+    try {
+      unzip(staged, out);
+    } catch (e) {
+      return fail('解压 zip 失败');
+    }
+    hapPath = '';
+    try {
+      const names = fs.listFileSync(out);
+      for (const n of names) {
+        if (n.toLowerCase().endsWith('.hap')) {
+          hapPath = out + '/' + n;
+          break;
+        }
+      }
+    } catch (e) {
+      return fail('zip 内没有 .hap');
+    }
+    if (hapPath.length === 0) {
+      return fail('zip 内没有 .hap');
+    }
+  }
+
+  if (onStep !== undefined) {
+    onStep('校验安装包…');
+  }
+  const meta: HapMeta = readHapMeta(hapPath, work);
+  if (meta.bundle.length === 0) {
+    return fail('安装包缺少 module.json（不是有效的 HAP）');
+  }
+  if (!meta.bundle.startsWith(LAUNCHER_BUNDLE + '.runtime.')) {
+    return fail('这不是 HSL 运行时安装包（' + meta.bundle + '）');
+  }
+  const channel: string = meta.bundle.substring((LAUNCHER_BUNDLE + '.runtime.').length);
+  const targetDir: string = packagesDir() + '/' + channel;
+  ensureDir(targetDir);
+  const target: string = targetDir + '/' + fileName.replace(/\.zip$/i, '.hap');
+  try {
+    copyFile(hapPath, target);
+  } catch (e) {
+    return fail('保存安装包失败');
+  }
+
+  const ch = findChannel(channel);
+  let installed: boolean = false;
+  if (ch !== undefined) {
+    detectChannel(ch);
+    installed = ch.installed;
+    const record: RuntimeRecord = {
+      bundle: meta.bundle,
+      versionName: meta.versionName,
+      versionCode: meta.versionCode,
+      hapPath: target
+    };
+    try {
+      ensureDir(runtimesRoot() + '/' + channel);
+      const w = fs.openSync(runtimesRoot() + '/' + channel + '/installed.json',
+        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(w.fd, JSON.stringify(record));
+      } finally {
+        fs.closeSync(w);
+      }
+    } catch (e) {
+      // best effort
+    }
+  }
+
+  try {
+    fs.rmdirSync(work);
+  } catch (e) {
+    // ignore
+  }
+
+  if (installed) {
+    return {
+      ok: true, channel, bundle: meta.bundle, versionName: meta.versionName,
+      hapPath: target, installed: true,
+      message: '已安装 ' + meta.versionName + '（' + channel + '）'
+    };
+  }
+  return {
+    ok: true, channel, bundle: meta.bundle, versionName: meta.versionName,
+    hapPath: target, installed: false,
+    message: '安装包已就绪：' + target
+  };
+}

@@ -11,6 +11,7 @@ interface LaunchInfo {
   saveDir: string;
   logDir: string;
   extraArgs: string;
+  channel: string;
 }
 
 const DOMAIN: number = 0x3301;
@@ -47,13 +48,17 @@ export default class GameAbility extends UIAbility {
     const saveDir: string = (want.parameters?.saveDir as string) ?? '';
     const logDir: string = (want.parameters?.logDir as string) ?? '';
     const extraArgs: string = (want.parameters?.extraArgs as string) ?? '';
+    // Which runtime channel this app is: coreclr/beta bring their own .NET
+    // payload as rawfile and need the managed directory exported.
+    const channel: string = (want.parameters?.channel as string) ?? '';
     const launch: LaunchInfo = {
       instanceId: instanceId,
       pckPath: pckPath,
       modsDir: modsDir,
       saveDir: saveDir,
       logDir: logDir,
-      extraArgs: extraArgs
+      extraArgs: extraArgs,
+      channel: channel
     };
     try {
       const path: string = this.context.filesDir + '/launch.json';

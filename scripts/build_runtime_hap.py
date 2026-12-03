@@ -41,8 +41,18 @@ ENGINE_LIBS = [
 CHANNELS = {
     # channel: (bundle suffix, extra native libs)
     "aot": ("aot", []),
-    "coreclr": ("coreclr", ["libhostfxr.so", "libhostpolicy.so", "libcoreclr.so",
-                            "libclrjit.so", "libclrgc.so", "libclrgcexp.so"]),
+    # Every .NET native goes into the HAP libs directory: OHOS only lets an app
+    # dlopen from its own libs dir (or system dirs), never from its data dir.
+    "coreclr": ("coreclr", [
+        "libhostfxr.so", "libhostpolicy.so", "libcoreclr.so", "libclrjit.so",
+        "libclrgc.so", "libclrgcexp.so", "libmscordaccore.so", "libmscordbi.so",
+        "libcoreclrtraceptprovider.so",
+        "libSystem.Native.so", "libSystem.IO.Compression.Native.so",
+        "libSystem.Net.Security.Native.so",
+        "libSystem.Security.Cryptography.Native.OpenSsl.so",
+        "libSystem.Globalization.Native.so",
+        "libstdc++.so.6", "libgcc_s.so.1",
+    ]),
     "beta": ("beta", []),
 }
 
@@ -125,6 +135,41 @@ def prepare(channel: str, version_code: int) -> None:
     print(f"  libs: {len(list(libs.iterdir()))} files, {total / 1e6:.1f} MB")
 
 
+def stage_dotnet_payload(channel: str, libs: Path) -> None:
+    """Ship the whole self-contained .NET layout in the HAP libs directory.
+
+    OHOS only lets an app dlopen from its own libs dir, and hostfxr expects the
+    runtime next to the app assembly, so managed dlls and native libs must share
+    that directory.
+    """
+    raw = PROJECT / "entry" / "src" / "main" / "resources" / "rawfile" / "dotnet"
+    if raw.is_dir():
+        shutil.rmtree(raw)
+    if channel not in ("coreclr", "beta"):
+        return
+    src = env.HSL_BUILD / "dotnet"
+    if not src.is_dir():
+        sys.exit("!! build/hsl/dotnet missing; run scripts/stage_dotnet.py first")
+    native = env.HSL_BUILD / "runtime" / "native"
+    total = 0
+    count = 0
+    for f in sorted(src.iterdir()):
+        if not f.is_file():
+            continue
+        shutil.copyfile(f, libs / f.name)
+        total += f.stat().st_size
+        count += 1
+    # Native .NET runtime goes to the same directory for the same reason.
+    for f in sorted(native.glob("*.so*")):
+        dst = libs / f.name
+        if dst.is_file():
+            continue
+        shutil.copyfile(f, dst)
+        total += f.stat().st_size
+        count += 1
+    print(f"  dotnet payload: {count} files, {total / 1e6:.1f} MB -> libs/arm64")
+
+
 def build(store_dir: Path | None) -> Path:
     hvigor = PROJECT / "node_modules" / "@ohos" / "hvigor" / "bin" / "hvigor.js"
     if not hvigor.is_file():
@@ -151,6 +196,7 @@ def main() -> int:
 
     code = bump(args.channel)
     prepare(args.channel, code)
+    stage_dotnet_payload(args.channel, PROJECT / "entry" / "libs" / "arm64-v8a")
     hap = build(args.store_dir)
     target_dir = OUT / args.channel
     target_dir.mkdir(parents=True, exist_ok=True)
