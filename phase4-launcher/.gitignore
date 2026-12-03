@@ -1,0 +1,9 @@
+entry/build/
+entry/libs/
+entry/.cxx/
+entry/oh_modules/
+.cxx/
+.hvigor/
+node_modules/
+oh_modules/
+build/

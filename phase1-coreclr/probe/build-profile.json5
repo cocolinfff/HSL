@@ -1,0 +1,37 @@
+{
+  "app": {
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        // The public 6.1.1 LTS bundle ships component 6.1.0.47, which self-reports
+        // apiVersion 23. There is no API 24 component to compile against.
+        // That bundle is the OpenHarmony SDK (oh-uni-package.json components), which
+        // takes integer SDK versions. A HarmonyOS release build needs the SDK that
+        // ships inside DevEco Studio, and with it "6.1.0(23)" / runtimeOS HarmonyOS.
+        "compileSdkVersion": 23,
+        "compatibleSdkVersion": 23,
+        "runtimeOS": "OpenHarmony",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ],
+    "buildModeSet": [
+      { "name": "debug" },
+      { "name": "release" }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        { "name": "default", "applyToProducts": ["default"] }
+      ]
+    }
+  ]
+}

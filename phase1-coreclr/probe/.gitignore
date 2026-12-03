@@ -1,0 +1,13 @@
+managed/bin/
+managed/obj/
+managed/libs/
+entry/build/
+entry/libs/
+entry/.cxx/
+entry/oh_modules/
+entry/src/main/resources/rawfile/dotnet/
+.cxx/
+.hvigor/
+node_modules/
+oh_modules/
+build/

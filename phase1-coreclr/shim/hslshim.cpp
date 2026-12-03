@@ -1,0 +1,133 @@
+// Runtime interposition shim for the Phase-0 probe.
+//
+// Loaded RTLD_GLOBAL *before* libcoreclr.so so its symbols win the lookup.
+// Three things the official linux-musl-arm64 CoreCLR needs that OHOS lacks:
+//
+//   1. syscall(): CoreCLR's GC probes get_mempolicy(2) / mbind(2) /
+//      membarrier(2) with raw syscalls, and the OHOS seccomp policy turns the
+//      probes into SIGSYS. Answer them the same way the NativeAOT pipeline's
+//      scripts/native/syscall_shim.cpp does: get_mempolicy -> ENOSYS (no NUMA),
+//      the rest -> success no-ops. Everything else goes to a raw svc so the
+//      wrapper never recurses through libc.
+//   2. secure_getenv(): used by libstdc++ (locale); OHOS only has getenv.
+//   3. pthread_getaffinity_np(): used by CoreCLR's GC to size heaps; OHOS has
+//      sched_getaffinity.
+//
+// Plus an abort() trace because a fail-fast inside CoreCLR otherwise leaves
+// nothing in stderr.log (musl's trampoline is not unwindable).
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static int g_logged = 0;
+
+static void shim_log(const char *msg, long detail) {
+    if (g_logged >= 64) {
+        return;
+    }
+    g_logged++;
+    dprintf(2, "[hslshim] %s %ld\n", msg, detail);
+}
+
+// Raw svc: no libc, no recursion, no errno handling by libc.
+static long raw_syscall6(long n, long a, long b, long c, long d, long e, long f) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory", "cc");
+    return x0;
+}
+
+extern "C" long syscall(long n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    long a = va_arg(ap, long);
+    long b = va_arg(ap, long);
+    long c = va_arg(ap, long);
+    long d = va_arg(ap, long);
+    long e = va_arg(ap, long);
+    long f = va_arg(ap, long);
+    va_end(ap);
+
+    switch (n) {
+        case SYS_get_mempolicy:
+            shim_log("get_mempolicy->ENOSYS", n);
+            errno = ENOSYS;
+            return -1;
+        case SYS_set_mempolicy:
+        case SYS_mbind:
+        case SYS_move_pages:
+        case SYS_membarrier:
+            shim_log("numa/membarrier no-op", n);
+            return 0;
+        default:
+            break;
+    }
+
+    long ret = raw_syscall6(n, a, b, c, d, e, f);
+    if (ret < 0 && ret > -4096) {
+        errno = (int)-ret;
+        return -1;
+    }
+    return ret;
+}
+
+extern "C" char *secure_getenv(const char *name) {
+    return getenv(name);
+}
+
+extern "C" int pthread_getaffinity_np(pthread_t thread, size_t cpusetsize, cpu_set_t *cpuset) {
+    (void)thread;  // only the calling thread is queried by the GC
+    if (cpuset == NULL || cpusetsize == 0) {
+        return EINVAL;
+    }
+    memset(cpuset, 0, cpusetsize);
+    long tid = (long)gettid();
+    long rc = syscall(SYS_sched_getaffinity, tid, cpusetsize, cpuset);
+    return rc == 0 ? 0 : errno;
+}
+
+extern "C" void abort(void) {
+    dprintf(2, "[hslshim] abort() called\n");
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    for (int i = 0; i < 32; i++) {
+        if (fp < 0x1000 || (fp & 7) != 0) {
+            break;
+        }
+        const uintptr_t *rec = (const uintptr_t *)fp;
+        uintptr_t next = rec[0];
+        uintptr_t lr = rec[1];
+        if (lr == 0) {
+            break;
+        }
+        Dl_info info{};
+        if (dladdr((void *)lr, &info) && info.dli_fname != NULL) {
+            const char *base = strrchr(info.dli_fname, '/');
+            dprintf(2, "  #%02d %s+0x%lx\n", i, base ? base + 1 : info.dli_fname,
+                    (unsigned long)(lr - (uintptr_t)info.dli_fbase));
+        } else {
+            dprintf(2, "  #%02d 0x%lx\n", i, (unsigned long)lr);
+        }
+        if (next <= fp) {
+            break;
+        }
+        fp = next;
+    }
+    _exit(134);
+}

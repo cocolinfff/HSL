@@ -1,0 +1,7 @@
+{
+  "id": "hsts_tuning",
+  "name": "HSL 画面调节",
+  "version": "1.0",
+  "autoload": "HstsTuning",
+  "script": "res://mods/hsts_tuning/main.gd"
+}

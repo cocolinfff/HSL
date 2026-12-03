@@ -1,0 +1,19 @@
+# Build outputs / toolchains
+build/
+downloads/*
+!downloads/.gitkeep
+**/node_modules/
+**/oh_modules/
+**/.hvigor/
+**/build/
+__pycache__/
+*.pyc
+
+# Local machine state (paths, device address, signing secrets)
+hsl.env
+hsts.env
+LOCAL_NOTES.md
+*.p12
+*.p7b
+*.pem
+*.cer

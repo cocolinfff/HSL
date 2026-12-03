@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Push a runtime pack to the debug inbox (TCP 48700) of a running shell.
+
+No UI on the device by design; this is the dev loop:
+    1. install/start the shell HAP
+    2. py -3 -I HSL/scripts/push_runtime.py --host 192.168.31.138 --file build/hsl/runtime-pack/runtime-sts2-dev.zip
+    3. the shell verifies and publishes it under files/runtime/<id>/ (watch HSLRuntime / HSLLanInbox in hilog)
+
+Wire format: b"HSL1 <name> <size>\\n" + raw bytes.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default=os.environ.get("HSTS_DEVICE_HOST", "192.168.31.138"))
+    ap.add_argument("--port", type=int, default=48700)
+    ap.add_argument("--file", type=Path, required=True)
+    ap.add_argument("--timeout", type=float, default=600.0)
+    args = ap.parse_args()
+
+    f = args.file
+    if not f.is_file():
+        sys.exit(f"!! {f} missing")
+    size = f.stat().st_size
+    print(f"  -> {args.host}:{args.port}  {f.name} ({size/1e6:.1f} MB)")
+
+    s = socket.create_connection((args.host, args.port), timeout=30)
+    s.settimeout(args.timeout)
+    header = f"HSL1 {f.name} {size}\n".encode()
+    s.sendall(header)
+    sent = 0
+    t0 = time.time()
+    with f.open("rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            s.sendall(chunk)
+            ack = s.recv(1)
+            if ack != b"K":
+                sys.exit(f"!! device did not ack at {sent/1e6:.1f} MB: {ack!r}")
+            sent += len(chunk)
+            if sent % (32 << 20) < (1 << 20):
+                dt = max(time.time() - t0, 1e-6)
+                print(f"  {sent/1e6:7.1f} / {size/1e6:.1f} MB  ({sent/1e6/dt:.1f} MB/s)", flush=True)
+    # Wait for the device's completion byte. Acks for the last chunk can be
+    # delivered before the final write lands, so keep reading until 'D'.
+    got = b""
+    while True:
+        b = s.recv(1)
+        if not b:
+            break
+        if b == b"D":
+            break
+        got += b
+    s.close()
+    print(f"  sent {sent/1e6:.1f} MB in {time.time()-t0:.1f}s")
+    print("  now watch: hdc hilog | grep -E 'HSLLanInbox|HSLRuntime'")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

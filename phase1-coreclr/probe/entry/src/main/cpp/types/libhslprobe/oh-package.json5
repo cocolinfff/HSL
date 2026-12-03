@@ -1,0 +1,6 @@
+{
+  "name": "libhslprobe.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "HSL Phase-0 CoreCLR probe"
+}

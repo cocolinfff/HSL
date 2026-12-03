@@ -1,0 +1,8 @@
+{
+  "modelVersion": "6.0.1",
+  "name": "hsl-probe",
+  "version": "1.0.0",
+  "description": "HSL Phase-0 CoreCLR probe",
+  "dependencies": {},
+  "devDependencies": {}
+}

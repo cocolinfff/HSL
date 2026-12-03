@@ -1,0 +1,9 @@
+{
+  "src": [
+    "pages/Launcher",
+    "pages/Import",
+    "pages/InstanceEdit",
+    "pages/Runtime",
+    "pages/Logs"
+  ]
+}

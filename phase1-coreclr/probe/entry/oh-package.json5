@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "HSL Phase-0 CoreCLR probe",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "libhslprobe.so": "file:./src/main/cpp/types/libhslprobe"
+  }
+}

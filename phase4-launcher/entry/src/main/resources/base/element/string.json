@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "HSL launcher shell"
+    },
+    {
+      "name": "launcher_desc",
+      "value": "Instance / version / mod launcher"
+    },
+    {
+      "name": "game_desc",
+      "value": "Godot game process"
+    },
+    {
+      "name": "user_permissions",
+      "value": ""
+    },
+    {
+      "name": "perm_download_reason",
+      "value": "读取/写入 Download/HSL 中的游戏数据与运行时"
+    }
+  ]
+}

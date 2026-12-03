@@ -1,0 +1,12 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "HSL CoreCLR probe"
+    },
+    {
+      "name": "ability_desc",
+      "value": "Verifies libcoreclr + Harmony on OHOS"
+    }
+  ]
+}
