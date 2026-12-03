@@ -4,7 +4,7 @@ import { zlib } from '@kit.BasicServicesKit';
 import { router } from '@kit.ArkUI';
 import {
   importGameFolder, importPckFile, ImportResult, storeInit, sandboxRoot,
-  mkdirp, removeTree, locateGameRoot, findGamePckInDir,
+  mkdirp, removeTree, locateGameRoot, findGamePckInDir, fileSizeNative,
   findInstance, listInstances, createInstance, saveInstance,
   loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
@@ -153,7 +153,16 @@ struct Import {
         const pck: string = findGamePckInDir(root);
         this.pickedPath = root;
         this.found = pck.length > 0;
-        this.pckSize = this.found ? fs.statSync(pck).size : 0;
+        this.pckSize = 0;
+        if (this.found) {
+          try {
+            this.pckSize = fs.statSync(pck).size;
+          } catch (e) {
+            // ArkTS stat cannot see >= 1 GiB files in the public Download mount.
+            const nSize: number = fileSizeNative(pck);
+            this.pckSize = nSize > 0 ? nSize : 0;
+          }
+        }
         if (pck.toLowerCase().indexOf('diet') >= 0) {
           this.displayName = 'Slay the Spire 2 (Diet)';
         }

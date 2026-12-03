@@ -184,11 +184,17 @@ export function isCacheSyncedFor(srcPck: string, versionId: string): boolean {
 // Streams a file in 4 MiB async chunks so large PCK copies report smooth
 // progress and speed instead of blocking without feedback. Accepts either a
 // filesystem path or a file:// URI (e.g. from drag-and-drop / DocumentPicker).
+//
+// `knownSize` lets the caller supply the size when ArkTS cannot see it - a
+// >= 1 GiB pack inside the public Download mount makes fs.statSync() fail, but
+// the copy itself streams fine; without it the progress bar just stays
+// indeterminate.
 export async function copyFileWithProgress(
   srcPathOrUri: string,
   dstPath: string,
   phase: string,
-  onProgress?: ProgressCallback
+  onProgress?: ProgressCallback,
+  knownSize?: number
 ): Promise<number> {
   const srcFile: fs.File = fs.openSync(srcPathOrUri, fs.OpenMode.READ_ONLY);
   let totalSize: number = 0;
@@ -201,8 +207,25 @@ export async function copyFileWithProgress(
       totalSize = 0;
     }
   }
-  const dstFile: fs.File = fs.openSync(dstPath,
-    fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+  if (totalSize <= 0 && knownSize !== undefined && knownSize > 0) {
+    totalSize = knownSize;
+  }
+  // Destination parents (Download/HSL/games/<id>) must exist before openSync.
+  const slash: number = dstPath.lastIndexOf('/');
+  if (slash > 0) {
+    try {
+      fs.mkdirSync(dstPath.substring(0, slash), true);
+    } catch (e) {
+    }
+  }
+  let dstFile: fs.File;
+  try {
+    dstFile = fs.openSync(dstPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+  } catch (e) {
+    try { fs.closeSync(srcFile.fd); } catch (ce) { }
+    hilog.error(DOMAIN, TAG, 'cannot create %{public}s: %{public}s', dstPath, JSON.stringify(e));
+    throw new Error('cannot write destination: ' + dstPath);
+  }
   const chunkSize: number = 4 * 1024 * 1024;
   const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
   let copied: number = 0;

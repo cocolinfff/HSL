@@ -1,23 +1,34 @@
 import { zlib } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
-  downloadFileStream, installRuntimeZip, setActiveRuntime,
-  DownloadCancelToken, DownloadResult, InstallResult
+  downloadFileStream, DownloadCancelToken, DownloadResult
 } from './Runtime';
+import {
+  importRuntimePackage, RuntimeImportResult
+} from './Runtimes';
 import {
   sandboxRoot, mkdirp, removeTree, locateGameRoot,
   importGameFolder, importPckFile, ImportResult
 } from './Store';
 import { ProgressInfo, ProgressCallback } from './Theme';
 
-// One-click installer for latest runtime pack + Diet PCK from GitHub / CDN.
-// Update DEFAULT_GITHUB_REPO / DEFAULT_CDN_BASE once release assets are uploaded.
+// One-click installer for the latest runtime HAP + Diet PCK from GitHub Releases.
+//
+// Scheme 2: a runtime is an installable HAP (its own bundle), not a zip pack, so
+// step A downloads `hsl-runtime-<channel>-unsigned.hap`, validates it through
+// importRuntimePackage() and - when this build cannot install bundles itself -
+// leaves it in Download/HSL/runtimes/packages/<channel>/ for the user to install.
+// Run `gh release upload` / the release workflow with exactly these asset names.
 
 const DOMAIN: number = 0x3306;
 const TAG: string = 'HSLOneClick';
 
-export const DEFAULT_GITHUB_REPO: string = 'sts2ohos/HSL';
-export const DEFAULT_RUNTIME_ASSET: string = 'runtime-sts2-dev.zip';
+export const DEFAULT_GITHUB_REPO: string = 'cocolinfff/HSL';
+
+// Release asset names. They must match the uploaded assets byte for byte.
+export const DEFAULT_RUNTIME_AOT_ASSET: string = 'hsl-runtime-aot-unsigned.hap';
+export const DEFAULT_RUNTIME_CORECLR_ASSET: string = 'hsl-runtime-coreclr-unsigned.hap';
+export const DEFAULT_RUNTIME_ASSET: string = DEFAULT_RUNTIME_AOT_ASSET;
 export const DEFAULT_DIET_ASSET: string = 'SlayTheSpire2.diet.zip';
 
 export const DEFAULT_GITHUB_BASE: string =
@@ -25,12 +36,18 @@ export const DEFAULT_GITHUB_BASE: string =
 export const DEFAULT_CDN_BASE: string =
   'https://ghfast.top/https://github.com/' + DEFAULT_GITHUB_REPO + '/releases/latest/download';
 
+/** Release asset for a runtime channel ('coreclr' -> CoreCLR, everything else AOT). */
+export function defaultRuntimeAsset(channel: string): string {
+  return channel === 'coreclr' ? DEFAULT_RUNTIME_CORECLR_ASSET : DEFAULT_RUNTIME_AOT_ASSET;
+}
+
 export type StepStatus = 'idle' | 'running' | 'done' | 'skipped' | 'error';
 
 export interface OneClickOptions {
   installRuntime: boolean;
   installDiet: boolean;
   sourceMode: string; // 'auto' | 'cdn' | 'github' | 'custom'
+  runtimeChannel: string; // 'aot' | 'coreclr'
   customRuntimeUrl: string;
   customDietUrl: string;
 }
@@ -46,8 +63,13 @@ export interface OneClickProgress {
 export interface OneClickResult {
   ok: boolean;
   message: string;
-  runtimeId: string;
   versionId: string;
+  // Runtime step outcome, so the page can refresh the channel card and tell the
+  // user where the .hap landed when the OS install is still pending.
+  runtimeChannel: string;      // '' when the runtime step was skipped
+  runtimeHapPath: string;      // file path when downloaded but not installed
+  runtimeInstalled: boolean;   // already installed on device?
+  runtimeVersionName: string;
 }
 
 export function buildCandidateUrls(
@@ -138,92 +160,125 @@ export async function runOneClickInstall(
 
   const totalSteps: number = (opts.installRuntime ? 1 : 0) + (opts.installDiet ? 1 : 0);
   if (totalSteps === 0) {
-    return { ok: false, message: '请至少选择一项安装内容', runtimeId: '', versionId: '' };
+    return {
+      ok: false, message: '请至少选择一项安装内容', versionId: '',
+      runtimeChannel: '', runtimeHapPath: '', runtimeInstalled: false, runtimeVersionName: ''
+    };
   }
 
   let stepCursor: number = 0;
-  let installedRuntimeId: string = '';
   let installedVersionId: string = '';
+  let runtimeChannel: string = '';
+  let runtimeHapPath: string = '';
+  let runtimeInstalled: boolean = false;
+  let runtimeVersionName: string = '';
   const tmpBase: string = sandboxRoot() + '/import-tmp';
   mkdirp(tmpBase);
 
-  // Step A: Runtime Pack
+  // Step A: Runtime HAP (scheme 2 bundle, installed by the OS - not a zip pack)
   if (opts.installRuntime) {
     stepCursor++;
     const stepNo: number = stepCursor;
+    const channel: string = opts.runtimeChannel === 'coreclr' ? 'coreclr' : 'aot';
+    const assetName: string = defaultRuntimeAsset(channel);
+    runtimeChannel = channel;
+
     state.runtimeStatus = 'running';
-    state.runtimeNote = '下载中…';
+    state.runtimeNote = '准备下载 ' + assetName;
     emit();
 
     const runtimeUrls: string[] = buildCandidateUrls(
-      DEFAULT_RUNTIME_ASSET,
+      assetName,
       opts.sourceMode,
       opts.customRuntimeUrl
     );
-    const rtTmp: string = tmpBase + '/oneclick-rt-' + Date.now().toString(36) + '.zip';
-    const dl: DownloadResult = await downloadWithFallback(
-      runtimeUrls,
-      rtTmp,
-      '下载运行时',
-      (p: ProgressInfo) => {
-        state.runtimeNote = p.detail;
-        state.progress = {
-          phase: p.phase,
-          detail: p.detail,
-          percent: p.percent,
-          stepIndex: stepNo,
-          stepTotal: totalSteps
-        };
-        emit();
-      },
-      cancelToken
-    );
+    const firstUrl: string = runtimeUrls.length > 0 ? runtimeUrls[0].toLowerCase() : '';
+    const isZip: boolean = firstUrl.endsWith('.zip');
+    const rtTmp: string = tmpBase + '/oneclick-rt-' + Date.now().toString(36) + (isZip ? '.zip' : '.hap');
+    // importRuntimePackage() decides by the file name: a custom URL may point at
+    // a .zip that wraps the .hap, so the staged name has to carry that suffix.
+    const importName: string = isZip ? (assetName.replace(/\.[a-z0-9]+$/i, '') + '.zip') : assetName;
 
-    if (!dl.ok) {
-      removeTree(rtTmp);
-      state.runtimeStatus = 'error';
-      state.runtimeNote = dl.message;
-      emit();
-      return { ok: false, message: '运行时下载失败：' + dl.message, runtimeId: '', versionId: '' };
-    }
+    try {
+      const dl: DownloadResult = await downloadWithFallback(
+        runtimeUrls,
+        rtTmp,
+        '下载运行时 HAP',
+        (p: ProgressInfo) => {
+          state.runtimeNote = p.detail;
+          state.progress = {
+            phase: p.phase,
+            detail: p.detail,
+            percent: p.percent,
+            stepIndex: stepNo,
+            stepTotal: totalSteps
+          };
+          emit();
+        },
+        cancelToken
+      );
 
-    state.runtimeNote = '解压与校验…';
-    emit();
-    const instRes: InstallResult = await installRuntimeZip(
-      rtTmp,
-      'oneclick:' + opts.sourceMode,
-      (msg: string) => { state.runtimeNote = msg; },
-      (p: ProgressInfo) => {
-        state.runtimeNote = p.phase + ' · ' + p.detail;
-        state.progress = {
-          phase: p.phase,
-          detail: p.detail,
-          percent: p.percent,
-          stepIndex: stepNo,
-          stepTotal: totalSteps
-        };
+      if (!dl.ok) {
+        state.runtimeStatus = 'error';
+        state.runtimeNote = dl.message;
         emit();
+        return {
+          ok: false, message: '运行时下载失败：' + dl.message, versionId: '',
+          runtimeChannel: channel, runtimeHapPath: '', runtimeInstalled: false, runtimeVersionName: ''
+        };
       }
-    );
-    removeTree(rtTmp);
 
-    if (!instRes.ok || instRes.pack === undefined) {
-      state.runtimeStatus = 'error';
-      state.runtimeNote = instRes.message;
+      state.runtimeNote = '校验安装包…';
+      state.progress = {
+        phase: '校验运行时 HAP',
+        detail: assetName,
+        percent: -1,
+        stepIndex: stepNo,
+        stepTotal: totalSteps
+      };
       emit();
-      return { ok: false, message: instRes.message, runtimeId: '', versionId: '' };
+
+      const imported: RuntimeImportResult = await importRuntimePackage(
+        rtTmp,
+        importName,
+        (msg: string) => {
+          state.runtimeNote = msg;
+          emit();
+        }
+      );
+
+      if (!imported.ok) {
+        state.runtimeStatus = 'error';
+        state.runtimeNote = imported.message;
+        emit();
+        return {
+          ok: false, message: imported.message, versionId: '',
+          runtimeChannel: channel, runtimeHapPath: '', runtimeInstalled: false, runtimeVersionName: ''
+        };
+      }
+
+      runtimeChannel = imported.channel.length > 0 ? imported.channel : channel;
+      runtimeInstalled = imported.installed;
+      runtimeVersionName = imported.versionName;
+      runtimeHapPath = imported.installed ? '' : imported.hapPath;
+      state.runtimeStatus = 'done';
+      state.runtimeNote = imported.installed
+        ? ('已安装 ' + imported.versionName + '（' + imported.channel + '）')
+        : ('已下载到 ' + imported.hapPath + '（请签名并通过系统/hdc 安装后刷新）');
+      emit();
+    } finally {
+      removeTree(rtTmp);
     }
-    setActiveRuntime(instRes.pack.id);
-    installedRuntimeId = instRes.pack.id;
-    state.runtimeStatus = 'done';
-    state.runtimeNote = instRes.pack.id + ' v' + instRes.pack.version;
-    emit();
   }
 
-  // Step B: Diet Game Package
+  // Step B: Diet Game Package (.pck or .zip wrapping one)
   if (opts.installDiet) {
     if (cancelToken.cancelled) {
-      return { ok: false, message: '已取消安装', runtimeId: installedRuntimeId, versionId: '' };
+      return {
+        ok: false, message: '已取消安装', versionId: '',
+        runtimeChannel: runtimeChannel, runtimeHapPath: runtimeHapPath,
+        runtimeInstalled: runtimeInstalled, runtimeVersionName: runtimeVersionName
+      };
     }
     stepCursor++;
     const stepNo: number = stepCursor;
@@ -263,10 +318,9 @@ export async function runOneClickInstall(
       state.dietNote = dl.message;
       emit();
       return {
-        ok: false,
-        message: 'Diet 游戏包下载失败：' + dl.message,
-        runtimeId: installedRuntimeId,
-        versionId: ''
+        ok: false, message: 'Diet 游戏包下载失败：' + dl.message, versionId: '',
+        runtimeChannel: runtimeChannel, runtimeHapPath: runtimeHapPath,
+        runtimeInstalled: runtimeInstalled, runtimeVersionName: runtimeVersionName
       };
     }
 
@@ -337,10 +391,9 @@ export async function runOneClickInstall(
       state.dietNote = importRes.message;
       emit();
       return {
-        ok: false,
-        message: importRes.message,
-        runtimeId: installedRuntimeId,
-        versionId: ''
+        ok: false, message: importRes.message, versionId: '',
+        runtimeChannel: runtimeChannel, runtimeHapPath: runtimeHapPath,
+        runtimeInstalled: runtimeInstalled, runtimeVersionName: runtimeVersionName
       };
     }
 
@@ -352,10 +405,17 @@ export async function runOneClickInstall(
 
   state.progress = { phase: '安装完成', detail: '已就绪，可以启动游戏', percent: 100 };
   emit();
+  let message: string = '一键安装完成';
+  if (runtimeChannel.length > 0 && !runtimeInstalled) {
+    message = '运行时安装包已就绪，签名安装后即可启动';
+  }
   return {
     ok: true,
-    message: '一键安装完成',
-    runtimeId: installedRuntimeId,
-    versionId: installedVersionId
+    message: message,
+    versionId: installedVersionId,
+    runtimeChannel: runtimeChannel,
+    runtimeHapPath: runtimeHapPath,
+    runtimeInstalled: runtimeInstalled,
+    runtimeVersionName: runtimeVersionName
   };
 }

@@ -1,7 +1,6 @@
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import {
-  storageRoot, ensureGameCacheFor, isCacheSyncedFor,
-  copyFileWithProgress, GAME_CACHE
+  storageRoot, isCacheSyncedFor, copyFileWithProgress, GAME_CACHE
 } from './GameStorage';
 import { applyConsole } from './Console';
 import entry from 'libentry.so';
@@ -352,8 +351,27 @@ export function fileSizeNative(path: string): number {
   }
 }
 
+// Canonical public pack, plus a legacy `Download/HSL/versions/<id>/game.pck`
+// fallback for trees produced by older builds. Always probed through the native
+// stat: ArkTS fs.statSync() hides >= 1 GiB files in the public Download mount,
+// which is exactly what a game PCK is.
+export function resolvePublicVersionPck(versionId: string): string {
+  if (versionId.length === 0) {
+    return '';
+  }
+  const canonical: string = publicVersionPck(versionId);
+  if (fileSizeNative(canonical) > 0) {
+    return canonical;
+  }
+  const legacy: string = FILES + '/versions/' + versionId + '/game.pck';
+  if (fileSizeNative(legacy) > 0) {
+    return legacy;
+  }
+  return '';
+}
+
 export function publicPckSize(id: string): number {
-  const path: string = publicVersionPck(id);
+  const path: string = resolvePublicVersionPck(id);
   if (path.length === 0) {
     return -1;
   }
@@ -613,6 +631,11 @@ export function isVersionReady(versionId: string): boolean {
 }
 
 export function isInstanceCacheSynced(instance: InstanceMeta): boolean {
+  // A pack in the shared Download/HSL tree is read in place by the runtime app:
+  // there is no sandbox cache to sync (and no room for a second 2 GB copy).
+  if (resolvePublicVersionPck(instance.versionId).length > 0) {
+    return true;
+  }
   const pck: string = resolveVersionPck(instance.versionId);
   if (pck.length === 0) {
     return false;
@@ -1104,10 +1127,12 @@ export interface ImportResult {
 }
 
 export function findGamePckInDir(dir: string): string {
-  const exact: string[] = ['SlayTheSpire2.pck', 'SlayTheSpire2.diet.pck'];
+  // OHOS hides >= 1 GiB files in public Download from ArkTS statSync/listFileSync,
+  // so probe the usual names with the native stat first.
+  const exact: string[] = ['SlayTheSpire2.pck', 'SlayTheSpire2.diet.pck', 'game.pck'];
   for (let i = 0; i < exact.length; i++) {
     const p: string = dir + '/' + exact[i];
-    if (exists(p)) {
+    if (exists(p) || fileSizeNative(p) > 0) {
       return p;
     }
   }
@@ -1161,25 +1186,41 @@ export async function importGameFolder(srcRoot: string, displayName: string,
   const id: string = makeReadableVersionId(displayName);
   const dir: string = versionDir(id);
   mkdirp(dir);
-  const pckDst: string = sandboxPck(id);
-  mkdirp(sandboxVersionDir(id));
+  // The pack must live in the SHARED Download/HSL tree: the runtime apps are
+  // separate bundles and cannot read this app's sandbox.
+  const pckDst: string = publicVersionPck(id);
 
   let pckBytes: number = 0;
   try {
     pckBytes = fs.statSync(pckSrc).size;
   } catch (e) {
+    // ArkTS stat is blind to >= 1 GiB files in the public mount.
+    pckBytes = fileSizeNative(pckSrc);
+    if (pckBytes < 0) {
+      pckBytes = 0;
+    }
   }
   onStep('复制游戏本体 ' + formatBytes(pckBytes) + '…');
   try {
-    const copied: number = await copyFileWithProgress(pckSrc, pckDst, '导入游戏本体', onProgress);
-    if (copied <= 0 || (pckBytes > 0 && copied !== pckBytes)) {
+    const copied: number = await copyFileWithProgress(
+      pckSrc,
+      pckDst,
+      '导入游戏本体',
+      onProgress,
+      pckBytes > 0 ? pckBytes : undefined
+    );
+    const written: number = fileSizeNative(pckDst);
+    if (copied <= 0 || written <= 0) {
+      throw new Error('write failed');
+    }
+    if (pckBytes > 0 && copied !== pckBytes) {
       throw new Error('size mismatch');
     }
-    pckBytes = copied;
+    pckBytes = written > 0 ? written : copied;
   } catch (e) {
     removeTree(dir);
     removeTree(sandboxVersionDir(id));
-    return { ok: false, message: '复制 PCK 失败: ' + JSON.stringify(e) };
+    return { ok: false, message: '写入公共目录失败，请确认已授予下载目录读写权限' };
   }
 
   // Managed assemblies are only needed by the CoreCLR milestone (P2), but
@@ -1209,6 +1250,17 @@ export async function importGameFolder(srcRoot: string, displayName: string,
     }
   }
 
+  // The game (and mods such as RitsuLib / RandomForeseer) read release_info.json
+  // from the instance root; keep a copy next to the pack so launches can seed it.
+  const releaseSrc: string = root + '/release_info.json';
+  if (exists(releaseSrc)) {
+    try {
+      fs.copyFileSync(releaseSrc, dir + '/release_info.json');
+    } catch (e) {
+      console.error(TAG, 'copy release_info.json failed');
+    }
+  }
+
   const meta: VersionMeta = {
     id: id,
     name: displayName.length > 0 ? displayName : 'Slay the Spire 2',
@@ -1229,6 +1281,9 @@ export async function importGameFolder(srcRoot: string, displayName: string,
 export interface LaunchResult {
   ok: boolean;
   message: string;
+  // Exact pack path the runtime must open. Empty when the launch must not
+  // happen (the caller must never hand the runtime a guessed path).
+  pckPath: string;
 }
 
 // Import a bare PCK file (drag-drop or download). Accepts filesystem path or
@@ -1238,19 +1293,35 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
   const id: string = makeReadableVersionId(displayName);
   const dir: string = versionDir(id);
   mkdirp(dir);
-  const pckDst: string = sandboxPck(id);
-  mkdirp(sandboxVersionDir(id));
+  const pckDst: string = publicVersionPck(id);
   onStep('导入游戏本体…');
   let size: number = 0;
+  let knownSize: number = 0;
   try {
-    size = await copyFileWithProgress(pckPathOrUri, pckDst, '导入游戏本体', onProgress);
-    if (size <= 0) {
-      throw new Error('empty pck');
+    knownSize = fs.statSync(pckPathOrUri).size;
+  } catch (e) {
+    knownSize = fileSizeNative(pckPathOrUri);
+    if (knownSize < 0) {
+      knownSize = 0;
     }
+  }
+  try {
+    size = await copyFileWithProgress(
+      pckPathOrUri,
+      pckDst,
+      '导入游戏本体',
+      onProgress,
+      knownSize > 0 ? knownSize : undefined
+    );
+    const written: number = fileSizeNative(pckDst);
+    if (size <= 0 || written <= 0) {
+      throw new Error('write failed');
+    }
+    size = written;
   } catch (e) {
     removeTree(dir);
     removeTree(sandboxVersionDir(id));
-    return { ok: false, message: '读取或复制 PCK 失败' };
+    return { ok: false, message: '写入公共目录失败，请确认已授予下载目录读写权限' };
   }
   const meta: VersionMeta = {
     id: id,
@@ -1269,54 +1340,109 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
 
 export async function prepareLaunch(instance: InstanceMeta,
   onStep?: (msg: string) => void, onProgress?: ProgressCallback): Promise<LaunchResult> {
-  // Zero-copy path: the runtime app opens the public pack directly, so there is
-  // no sandbox cache to sync.
-  const publicSize: number = publicPckSize(instance.versionId);
-  if (publicSize > 0) {
+  const applyLaunchConfig = (): void => {
+    ensureInstanceDirs(instance.id);
+    syncReleaseInfo(instance.versionId, instance.id);
+    writeMpHost(instance.mpHost.trim());
+    applyConsole(instance.consoleUnlocked === true);
+  };
+
+  // Step 1: the shared Download/HSL copy - the only path the runtime bundle can
+  // open (it cannot read this app's sandbox). Always verified with the native
+  // stat, because ArkTS fs.statSync() is blind to >= 1 GiB public files.
+  const pubPck: string = resolvePublicVersionPck(instance.versionId);
+  if (pubPck.length > 0 && fileSizeNative(pubPck) > 0) {
     if (onStep !== undefined) {
       onStep('应用 Mod 与启动配置…');
     }
     if (onProgress !== undefined) {
       onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
     }
-    ensureInstanceDirs(instance.id);
-    writeMpHost(instance.mpHost.trim());
-    applyConsole(instance.consoleUnlocked === true);
-    return { ok: true, message: '就绪（直读 Download/HSL）' };
+    applyLaunchConfig();
+    return { ok: true, message: '就绪（直读 Download/HSL）', pckPath: pubPck };
   }
 
-  const pck: string = resolveVersionPck(instance.versionId);
-  if (pck.length === 0) {
+  // Step 2: older builds imported the pack into the launcher sandbox. Move it
+  // once, transparently, so existing users do not have to re-import 2 GB.
+  const srcPck: string = resolveVersionPck(instance.versionId);
+  if (srcPck.length === 0) {
     if (instance.versionId === 'dev') {
-      return { ok: false, message: '还没有导入游戏本体' };
+      return { ok: false, message: '还没有导入游戏本体', pckPath: '' };
     }
     const version: VersionMeta | undefined = findVersion(instance.versionId);
     if (version === undefined) {
-      return { ok: false, message: '所选游戏本体不存在' };
+      return { ok: false, message: '所选游戏本体不存在', pckPath: '' };
     }
-    return { ok: false, message: '游戏本体文件缺失' };
+    return { ok: false, message: '游戏本体文件缺失，请重新导入', pckPath: '' };
   }
 
-  if (pck !== GAME_CACHE) {
-    const cached: boolean = await ensureGameCacheFor(pck, instance.versionId, onStep, onProgress);
-    if (!cached) {
-      return { ok: false, message: '同步运行缓存失败' };
+  if (srcPck.startsWith(FILES + '/')) {
+    // Already outside the sandbox (e.g. a legacy versions/<id> tree); still
+    // re-check that it is really a non-empty pack before handing it over.
+    if (fileSizeNative(srcPck) > 0) {
+      applyLaunchConfig();
+      return { ok: true, message: '就绪（直读 Download/HSL）', pckPath: srcPck };
     }
+    return { ok: false, message: '游戏本体文件为空，请重新导入', pckPath: '' };
   }
 
+  const dstPublic: string = publicVersionPck(instance.versionId);
+  const knownSize: number = fileSizeNative(srcPck);
   if (onStep !== undefined) {
-    onStep('应用 Mod 与启动配置…');
+    onStep('迁移游戏本体到共享目录…');
+  }
+  if (onProgress !== undefined) {
+    onProgress({
+      phase: '迁移游戏本体到共享目录',
+      detail: knownSize > 0 ? formatBytes(knownSize) : srcPck,
+      percent: -1
+    });
+  }
+  mkdirp(versionDir(instance.versionId));
+  try {
+    const copied: number = await copyFileWithProgress(
+      srcPck,
+      dstPublic,
+      '迁移游戏本体到共享目录',
+      onProgress,
+      knownSize > 0 ? knownSize : undefined
+    );
+    if (copied <= 0) {
+      throw new Error('copy failed');
+    }
+  } catch (e) {
+    console.error(TAG, 'pck migration failed: ' + JSON.stringify(e));
+    return { ok: false, message: '游戏本体迁移到公共目录失败，请检查存储空间或重新导入', pckPath: '' };
+  }
+  const verifiedSize: number = fileSizeNative(dstPublic);
+  if (verifiedSize <= 0) {
+    return { ok: false, message: '游戏本体迁移到公共目录失败，请检查存储空间或重新导入', pckPath: '' };
   }
   if (onProgress !== undefined) {
     onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
   }
-  ensureInstanceDirs(instance.id);
-  writeMpHost(instance.mpHost.trim());
-  applyConsole(instance.consoleUnlocked === true);
-  if (onProgress !== undefined) {
-    onProgress({ phase: '准备启动', detail: '正在启动游戏…', percent: 100 });
+  applyLaunchConfig();
+  return { ok: true, message: '就绪（已迁移至 Download/HSL）', pckPath: dstPublic };
+}
+
+// The game shows its version badge from <instanceRoot>/release_info.json, and
+// mods (RitsuLib, RandomForeseer) bail out without it. Seeded from the version
+// directory on import, then copied here once per instance - never overwritten,
+// so a user-provided file always wins.
+function syncReleaseInfo(versionId: string, instanceId: string): void {
+  if (versionId.length === 0 || instanceId.length === 0) {
+    return;
   }
-  return { ok: true, message: 'ok' };
+  const src: string = versionDir(versionId) + '/release_info.json';
+  const dst: string = instanceDir(instanceId) + '/release_info.json';
+  if (!exists(src) || exists(dst)) {
+    return;
+  }
+  try {
+    fs.copyFileSync(src, dst);
+  } catch (e) {
+    console.error(TAG, 'sync release_info.json failed');
+  }
 }
 
 // The native host (crash_guard.cpp) reads <files>/mp_host.txt and exports

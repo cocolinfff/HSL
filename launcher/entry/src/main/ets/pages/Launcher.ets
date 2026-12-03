@@ -16,16 +16,17 @@ import {
   storeInit, listInstances, listVersions, findVersion, findInstance,
   saveInstance, createInstance, touchInstance, prepareLaunch,
   listInstanceMods, setModEnabled, deleteModEntry, ensureInstanceDirs,
-  isVersionReady, isInstanceCacheSynced, resolveVersionPck, filesDir,
-  publicVersionPck, instanceDir, inboxDir,
+  isVersionReady, isInstanceCacheSynced, filesDir,
+  instanceDir, inboxDir,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
-import { ensureGameCacheFor } from '../common/GameStorage';
 import { settingsFiles } from '../common/Console';
 import { LanInbox } from '../common/LanInbox';
 import { extractDropUris, importDropped } from '../common/DropImport';
 import {
-  StepStatus, OneClickProgress, OneClickResult, runOneClickInstall
+  StepStatus, OneClickProgress, OneClickResult, runOneClickInstall,
+  defaultRuntimeAsset, DEFAULT_RUNTIME_AOT_ASSET, DEFAULT_DIET_ASSET,
+  DEFAULT_GITHUB_REPO
 } from '../common/OneClickInstall';
 import {
   ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens,
@@ -79,6 +80,12 @@ const SOURCE_OPTIONS: SegmentedOption[] = [
   { id: 'custom', label: '自定义' }
 ];
 
+// Runtime channels offered by the one-click installer (scheme-2 HAPs).
+const RUNTIME_CHANNEL_OPTIONS: SegmentedOption[] = [
+  { id: 'aot', label: '稳定版 AOT' },
+  { id: 'coreclr', label: '测试版 CoreCLR' }
+];
+
 @Entry
 @Component
 struct Launcher {
@@ -109,6 +116,8 @@ struct Launcher {
   @State editMpHost: string = '';
   @State editConsole: boolean = false;
   @State modEntries: ModEntry[] = [];
+  @State modEnabledCount: number = 0;
+  @State modTotalCount: number = 0;
 
   @State busy: boolean = false;
   @State progressPhase: string = '';
@@ -129,12 +138,13 @@ struct Launcher {
   @State ocInstallRuntime: boolean = true;
   @State ocInstallDiet: boolean = true;
   @State ocSourceMode: string = 'auto';
+  @State ocRuntimeChannel: string = 'aot';
   @State ocCustomRuntimeUrl: string = '';
   @State ocCustomDietUrl: string = '';
   @State ocRunning: boolean = false;
   @State ocRuntimeStatus: StepStatus = 'idle';
   @State ocDietStatus: StepStatus = 'idle';
-  @State ocRuntimeNote: string = 'runtime-sts2-dev.zip';
+  @State ocRuntimeNote: string = DEFAULT_RUNTIME_AOT_ASSET;
   @State ocDietNote: string = 'SlayTheSpire2.diet.zip';
   @State ocMessage: string = '';
 
@@ -226,7 +236,7 @@ struct Launcher {
     this.editKeepScreenOn = inst.keepScreenOn;
     this.editMpHost = inst.mpHost;
     this.editConsole = inst.consoleUnlocked === true;
-    this.modEntries = listInstanceMods(inst);
+    this.applyModEntries(inst);
     this.cacheSynced = isInstanceCacheSynced(inst);
   }
 
@@ -412,7 +422,7 @@ struct Launcher {
       return;
     }
     const res = setModEnabled(inst.id, fileName, on);
-    this.modEntries = listInstanceMods(inst);
+    this.applyModEntries(inst);
     this.statusTip = res.message;
   }
 
@@ -422,7 +432,7 @@ struct Launcher {
       return;
     }
     deleteModEntry(inst.id, fileName);
-    this.modEntries = listInstanceMods(inst);
+    this.applyModEntries(inst);
     this.statusTip = '已移除 ' + fileName;
   }
 
@@ -436,16 +446,6 @@ struct Launcher {
       }
     }
     return false;
-  }
-
-  private dllModCount(): number {
-    let n: number = 0;
-    for (let i = 0; i < this.modEntries.length; i++) {
-      if (this.modEntries[i].hasDll) {
-        n++;
-      }
-    }
-    return n;
   }
 
   private switchToCoreclr(): void {
@@ -515,7 +515,7 @@ struct Launcher {
     }
     this.endBusy();
     ensureInstanceDirs(inst.id);
-    this.modEntries = listInstanceMods(inst);
+    this.applyModEntries(inst);
     let msg: string = res.message;
     const repaired: string[] = [];
     for (let i = 0; i < res.mods.length; i++) {
@@ -625,33 +625,41 @@ struct Launcher {
     if (inst === undefined) {
       return;
     }
-    const pck: string = resolveVersionPck(inst.versionId);
-    if (pck.length === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: '未找到可用的游戏包' });
-      return;
-    }
-    this.startBusy('同步运行缓存', '准备复制…');
-    const ok: boolean = await ensureGameCacheFor(
-      pck,
-      inst.versionId,
+    // No sandbox cache any more: this runs the same one-time migration that a
+    // launch performs (private profiles/<id> pack -> Download/HSL/games/<id>),
+    // then reports the exact path the runtime will open.
+    this.startBusy('准备游戏本体', '检查共享目录…');
+    const res = await prepareLaunch(
+      inst,
       (msg: string) => { this.progressDetail = msg; },
       (info: ProgressInfo) => { this.setProgress(info); }
     );
     this.endBusy();
     this.cacheSynced = isInstanceCacheSynced(inst);
-    this.statusTip = ok ? '缓存已就绪' : '缓存同步失败';
-    this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    this.statusTip = res.ok ? ('游戏本体就绪：' + res.pckPath) : res.message;
+    this.getUIContext().getPromptAction().showToast({ message: res.ok ? '游戏本体已就绪' : res.message });
   }
 
   private openOneClickModal(): void {
     this.ocMessage = '';
     this.ocRuntimeStatus = 'idle';
     this.ocDietStatus = 'idle';
-    this.ocRuntimeNote = this.runtimePacks.length > 0 ? '已安装，可覆盖更新' : 'runtime-sts2-dev.zip';
-    this.ocDietNote = this.versions.length > 0 ? '已有本体，可补充 Diet 包' : 'SlayTheSpire2.diet.zip';
+    // Pre-select the channel the user already runs; 'beta' is a legacy AOT tree.
+    this.ocRuntimeChannel = this.settings.runtimeChannel === 'coreclr' ? 'coreclr' : 'aot';
+    this.ocRuntimeNote = defaultRuntimeAsset(this.ocRuntimeChannel);
+    this.ocDietNote = this.versions.length > 0 ? '已有本体，可补充 Diet 包' : DEFAULT_DIET_ASSET;
     this.ocInstallRuntime = true;
     this.ocInstallDiet = true;
     this.showOneClick = true;
+  }
+
+  private setOneClickChannel(channel: string): void {
+    if (this.ocRunning || channel === this.ocRuntimeChannel) {
+      return;
+    }
+    this.ocRuntimeChannel = channel;
+    this.ocRuntimeNote = defaultRuntimeAsset(channel);
+    this.ocRuntimeStatus = 'idle';
   }
 
   private saveOneClickPrefs(): void {
@@ -677,6 +685,7 @@ struct Launcher {
         installRuntime: this.ocInstallRuntime,
         installDiet: this.ocInstallDiet,
         sourceMode: this.ocSourceMode,
+        runtimeChannel: this.ocRuntimeChannel,
         customRuntimeUrl: this.ocCustomRuntimeUrl,
         customDietUrl: this.ocCustomDietUrl
       },
@@ -703,7 +712,21 @@ struct Launcher {
         saveInstance(inst);
       }
     }
+    // Refresh instances/versions *and* the channel list: a just-installed
+    // runtime HAP must show up on the Runtime card without leaving the page.
+    this.channels = detectAll();
     this.refresh();
+
+    // Downloading a .hap is not the same as installing it: this build cannot
+    // install bundles itself, so point at the staged file.
+    if (res.runtimeChannel.length > 0 && !res.runtimeInstalled) {
+      const hint: string = '运行时 HAP 已保存到 ' + res.runtimeHapPath +
+        '（签名后通过系统或 hdc 安装，然后回到「运行时」页刷新）';
+      this.ocMessage = hint;
+      this.statusTip = hint;
+      this.getUIContext().getPromptAction().showToast({ message: hint });
+      return;
+    }
     this.getUIContext().getPromptAction().showToast({ message: res.message });
   }
 
@@ -728,10 +751,13 @@ struct Launcher {
       (msg: string) => { this.progressDetail = msg; },
       (info: ProgressInfo) => { this.setProgress(info); }
     );
-    if (!res.ok) {
+    if (!res.ok || res.pckPath.length === 0) {
+      // Never hand the runtime an empty/guessed pack path: it would show a
+      // black screen with only a hilog line about the missing resource pack.
       this.endBusy();
-      this.statusTip = res.message;
-      this.getUIContext().getPromptAction().showToast({ message: res.message });
+      const msg: string = res.message.length > 0 ? res.message : '游戏本体不可用，请重新导入';
+      this.statusTip = msg;
+      this.getUIContext().getPromptAction().showToast({ message: msg });
       return;
     }
     touchInstance(inst.id);
@@ -749,7 +775,8 @@ struct Launcher {
         abilityName: 'GameAbility',
         parameters: {
           instanceId: inst.id,
-          pckPath: publicVersionPck(inst.versionId),
+          // Exactly the path prepareLaunch() validated (public Download/HSL copy).
+          pckPath: res.pckPath,
           modsDir: instanceRoot + '/mods',
           saveDir: instanceRoot + '/save',
           logDir: instanceRoot + '/logs',
@@ -772,14 +799,30 @@ struct Launcher {
     }
   }
 
-  private enabledModCount(): number {
-    let n: number = 0;
-    for (let i = 0; i < this.modEntries.length; i++) {
-      if (this.modEntries[i].enabled) {
-        n++;
+  // "v0.2.0" and "0.2.0" both have to render as "v0.2.0".
+  private versionLabel(version: string): string {
+    const raw: string = version.trim();
+    if (raw.length === 0) {
+      return '';
+    }
+    const head: string = raw.charAt(0);
+    const body: string = (head === 'v' || head === 'V') ? raw.substring(1) : raw;
+    return body.length > 0 ? ('v' + body) : '';
+  }
+
+  // Assigning the array and the two counters in one place keeps the "Mod n / m"
+  // chip, the dock summary and the per-row toggles on the same snapshot.
+  private applyModEntries(inst: InstanceMeta): void {
+    const entries: ModEntry[] = listInstanceMods(inst);
+    let enabled: number = 0;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].enabled) {
+        enabled++;
       }
     }
-    return n;
+    this.modTotalCount = entries.length;
+    this.modEnabledCount = enabled;
+    this.modEntries = entries;
   }
 
   private scaleHint(scale: number): string {
@@ -1429,9 +1472,9 @@ struct Launcher {
             .fontColor(this.theme.fg)
             .fontWeight(FontWeight.Medium)
           this.m3Chip(
-            this.enabledModCount().toString() + ' / ' + this.modEntries.length.toString(),
-            this.enabledModCount() > 0 ? this.theme.onAccentSoft : this.theme.dim,
-            this.enabledModCount() > 0 ? this.theme.accentSoft : this.theme.bgCardAlt
+            this.modEnabledCount.toString() + ' / ' + this.modTotalCount.toString(),
+            this.modEnabledCount > 0 ? this.theme.onAccentSoft : this.theme.dim,
+            this.modEnabledCount > 0 ? this.theme.accentSoft : this.theme.bgCardAlt
           )
         }
         .alignItems(VerticalAlign.Center)
@@ -1507,6 +1550,9 @@ struct Launcher {
           Column({ space: 8 }) {
             ForEach(this.modEntries, (m: ModEntry) => {
               Row({ space: 10 }) {
+                // Bounded info column: every row width('100%') + the flexible
+                // text gets layoutWeight(1), so long names/chips ellipsize
+                // instead of pushing into the delete button.
                 Column({ space: 4 }) {
                   Row({ space: 6 }) {
                     Text(m.displayName)
@@ -1515,10 +1561,10 @@ struct Launcher {
                       .fontWeight(FontWeight.Medium)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .constraintSize({ maxWidth: 200 })
+                      .layoutWeight(1)
 
-                    if (m.version.length > 0) {
-                      this.m3Chip('v' + m.version, this.theme.fgSub, this.theme.bgCard)
+                    if (this.versionLabel(m.version).length > 0) {
+                      this.m3Chip(this.versionLabel(m.version), this.theme.fgSub, this.theme.bgCard)
                     }
                     if (m.hasDll) {
                       this.m3Chip(
@@ -1527,6 +1573,11 @@ struct Launcher {
                         channelSupportsDll(this.settings.runtimeChannel) ? this.theme.okSoft : this.theme.errSoft
                       )
                     }
+                  }
+                  .width('100%')
+                  .alignItems(VerticalAlign.Center)
+
+                  Row({ space: 6 }) {
                     if (m.kind === 'autoload') {
                       this.m3Chip('脚本', this.theme.info, this.theme.infoSoft)
                     }
@@ -1539,19 +1590,21 @@ struct Launcher {
                         m.hasManifest ? this.theme.infoSoft : this.theme.warnSoft
                       )
                     }
+                    Text(m.fileName + ' · ' + (m.isDirEntry
+                      ? (m.files.toString() + ' 个文件 · ' + formatBytes(m.bytes))
+                      : formatBytes(m.bytes)))
+                      .fontSize(11)
+                      .fontColor(this.theme.dim)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
                   }
+                  .width('100%')
                   .alignItems(VerticalAlign.Center)
-
-                  Text(m.fileName + ' · ' + (m.isDirEntry
-                    ? (m.files.toString() + ' 个文件 · ' + formatBytes(m.bytes))
-                    : formatBytes(m.bytes)))
-                    .fontSize(11)
-                    .fontColor(this.theme.dim)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
+                .constraintSize({ minWidth: 0 })
 
                 Row({ space: 8 }) {
                   Button('×', { type: ButtonType.Normal })
@@ -1568,6 +1621,7 @@ struct Launcher {
                     .onChange((on: boolean) => { this.toggleMod(m.fileName, on); })
                 }
                 .alignItems(VerticalAlign.Center)
+                .flexShrink(0)
               }
               .width('100%')
               .padding({ left: 12, right: 12, top: 10, bottom: 10 })
@@ -1665,7 +1719,7 @@ struct Launcher {
               ' · ' + this.windowModeLabel(this.editWindowMode) +
               (this.editResWidth > 0 ? (' ' + this.currentResolutionSummary()) : '') +
               ' · ' + this.editScale.toFixed(2) + 'x' +
-              (this.enabledModCount() > 0 ? (' · ' + this.enabledModCount().toString() + ' Mod') : ''))
+              (this.modEnabledCount > 0 ? (' · ' + this.modEnabledCount.toString() + ' Mod') : ''))
               .fontSize(11)
               .fontColor(this.theme.dim)
               .maxLines(1)
@@ -1815,7 +1869,7 @@ struct Launcher {
               .fontSize(18)
               .fontColor(this.theme.fg)
               .fontWeight(FontWeight.Medium)
-            Text('从 GitHub 或 CDN 获取最新运行时与 Diet 精简包')
+            Text('从 ' + DEFAULT_GITHUB_REPO + ' Releases 获取运行时 HAP 与 Diet 精简包')
               .fontSize(12)
               .fontColor(this.theme.fgSub)
           }
@@ -1859,7 +1913,10 @@ struct Launcher {
 
         if (this.ocSourceMode === 'custom') {
           Column({ space: 8 }) {
-            TextInput({ text: this.ocCustomRuntimeUrl, placeholder: '运行时 .zip 链接（https://…）' })
+            TextInput({
+              text: this.ocCustomRuntimeUrl,
+              placeholder: '运行时 HAP 链接（…/hsl-runtime-aot-unsigned.hap 或 .zip）'
+            })
               .height(36)
               .fontSize(12)
               .fontColor(this.theme.fg)
@@ -1869,7 +1926,10 @@ struct Launcher {
               .enabled(!this.ocRunning)
               .onChange((v: string) => { this.ocCustomRuntimeUrl = v; })
 
-            TextInput({ text: this.ocCustomDietUrl, placeholder: 'Diet 包 .zip 或 .pck 链接（https://…）' })
+            TextInput({
+              text: this.ocCustomDietUrl,
+              placeholder: 'Diet 包链接（…/SlayTheSpire2.diet.zip 或 .pck）'
+            })
               .height(36)
               .fontSize(12)
               .fontColor(this.theme.fg)
@@ -1882,9 +1942,52 @@ struct Launcher {
           .width('100%')
         }
 
+        // Which runtime HAP to fetch. Only CoreCLR hosts .NET, so the choice is
+        // really "stable/resource mods" vs "DLL mods".
+        if (this.ocInstallRuntime) {
+          Column({ space: 6 }) {
+            Text('运行时频道')
+              .fontSize(11)
+              .fontColor(this.theme.dim)
+              .width('100%')
+            Row({ space: 6 }) {
+              ForEach(RUNTIME_CHANNEL_OPTIONS, (opt: SegmentedOption) => {
+                Button(opt.label, { type: ButtonType.Normal })
+                  .height(30)
+                  .borderRadius(this.radius.btn)
+                  .fontSize(12)
+                  .layoutWeight(1)
+                  .backgroundColor(this.ocRuntimeChannel === opt.id ? this.theme.accentSoft : Color.Transparent)
+                  .fontColor(this.ocRuntimeChannel === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
+                  .enabled(!this.ocRunning)
+                  .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                  .onClick(() => { this.setOneClickChannel(opt.id); })
+              }, (opt: SegmentedOption) => opt.id)
+            }
+            .width('100%')
+            .padding(3)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgInput)
+            Text(this.ocRuntimeChannel === 'coreclr'
+              ? '测试版（CoreCLR）：支持 C# DLL Mod（Harmony / BaseLib / RitsuLib）'
+              : '稳定版（AOT）：启动快，只支持资源 Mod，不支持 C# DLL Mod')
+              .fontSize(10)
+              .fontColor(this.theme.dim)
+              .width('100%')
+            Text('将下载 ' + defaultRuntimeAsset(this.ocRuntimeChannel))
+              .fontSize(10)
+              .fontColor(this.theme.dim)
+              .width('100%')
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+
         Column({ space: 8 }) {
           this.oneClickStepRow(
-            '最新运行时包',
+            this.ocRuntimeChannel === 'coreclr' ? '运行时 HAP（测试版 CoreCLR）' : '运行时 HAP（稳定版 AOT）',
             this.ocRuntimeNote,
             this.ocInstallRuntime,
             this.ocRuntimeStatus,
