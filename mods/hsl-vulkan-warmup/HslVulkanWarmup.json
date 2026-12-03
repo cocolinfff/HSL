@@ -1,0 +1,11 @@
+{
+  "id": "HslVulkanWarmup",
+  "name": "HSL Vulkan Warmup",
+  "author": "HSL",
+  "description": "Pre-compiles 2D canvas Vulkan pipelines (PSO) behind the loading screen: draws every CanvasItemMaterial blend mode and every .gdshader in the game pack once, off-screen, a few per frame. Godot 4.5.1 has no 2D ubershader, so this removes the first-play animation stutter.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}

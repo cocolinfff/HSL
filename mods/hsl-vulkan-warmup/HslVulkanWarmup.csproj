@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Built-in HSL mod: Vulkan 2D pipeline (PSO) warm-up for the CoreCLR runtime.
+
+    Godot 4.5.1 has NO ubershader for the canvas renderer: the first draw of any
+    new 2D PipelineKey blocks the render thread inside vkCreateGraphicsPipelines
+    (renderer_canvas_render_rd.cpp:493 forces wait_for_compilation = true). The
+    only supported way to pay that cost early is to *draw* each material once.
+
+    This mod draws every CanvasItemMaterial blend mode + every .gdshader in the
+    game PCK on throw-away sprites parked far outside the viewport, a few per
+    frame, so the PSOs are compiled while nothing is animating.
+
+    All references are Private=false: only our own DLL is emitted.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>HslVulkanWarmup</AssemblyName>
+    <RootNamespace>HslVulkanWarmup</RootNamespace>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)../../build/hsl/dotnet</GameDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(GameDir)/sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDir)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(GameDir)/GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
