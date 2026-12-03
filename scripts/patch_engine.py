@@ -7,11 +7,13 @@ and that the patch has not already been applied. Run once after copying the
 
 See docs/ENGINE_PORT.md for the full checklist and rationale.
 """
+import os
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-ENGINE = ROOT / "build" / "engine-src"
+# HSL_ENGINE_SRC lets the same script drive an out-of-tree engine checkout.
+ENGINE = Path(os.environ.get("HSL_ENGINE_SRC", ROOT / "build" / "engine-src"))
 FORK = ROOT / "third_party" / "reference" / "godot-openharmony"
 
 if not ENGINE.is_dir():
@@ -353,3 +355,20 @@ patch("platform/openharmony/bridge_openharmony.cpp",
 print(f"\n  {len(changes)} patches applied to {ENGINE}")
 if changes:
     print("  " + ", ".join(changes))
+
+# ---- engine/patches/*.py ---------------------------------------------------
+# The larger, self-contained hooks live in engine/patches/ so they can be
+# reviewed on their own. Each one is idempotent and asserts its own anchors, so
+# running this script on an already-patched tree is a no-op. Order matters only
+# for readability; every patch touches a different span.
+import importlib.util  # noqa: E402  (kept next to its use)
+
+for _patch_file in sorted((ROOT / "engine" / "patches").glob("*.py")):
+    print(f"\n  -- {_patch_file.name}")
+    _spec = importlib.util.spec_from_file_location(f"hsl_patch_{_patch_file.stem}", _patch_file)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    if hasattr(_mod, "main"):
+        _rc = _mod.main()
+        if isinstance(_rc, int) and _rc != 0:
+            sys.exit(f"!! {_patch_file.name} failed with rc={_rc}")

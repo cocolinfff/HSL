@@ -10,22 +10,33 @@ game PCK.
 
 Idempotent. Run before scripts/build_engine.py.
 """
+import os
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "build" / "engine-src" / "core" / "extension" / "gdextension_library_loader.cpp"
+ROOT = Path(__file__).resolve().parents[2]
+ENGINE = Path(os.environ.get("HSL_ENGINE_SRC", ROOT / "build" / "engine-src"))
+SRC = ENGINE / "core" / "extension" / "gdextension_library_loader.cpp"
 ANCHOR = "\t\tif (!best_library_path.is_empty()) {\n"
 PATCH = '''\t\t// HSL: the original PCK has no openharmony.* library entries. The Android
 \t\t// arm64 build is the same aarch64 ELF and is packaged in the HAP lib dir, so
 \t\t// reuse it instead of modifying the game data.
 \t\tif (best_library_path.is_empty()) {
+\t\t\tString android_path;
 \t\t\tif (p_config->has_section_key("libraries", "android.release.arm64")) {
-\t\t\t\tconst String android_path = p_config->get_value("libraries", "android.release.arm64");
-\t\t\t\tbest_library_path = "res://libs/arm64-v8a/" + android_path.get_file();
+\t\t\t\tandroid_path = p_config->get_value("libraries", "android.release.arm64");
 \t\t\t} else if (p_config->has_section_key("libraries", "android.debug.arm64")) {
-\t\t\t\tconst String android_path = p_config->get_value("libraries", "android.debug.arm64");
-\t\t\t\tbest_library_path = "res://libs/arm64-v8a/" + android_path.get_file();
+\t\t\t\tandroid_path = p_config->get_value("libraries", "android.debug.arm64");
+\t\t\t}
+\t\t\tif (!android_path.is_empty()) {
+\t\t\t\t// MUST be absolute: parse_gdextension_file() re-joins relative and
+\t\t\t\t// res:// paths against res://addons/<ext>/, where the .so does not
+\t\t\t\t// exist, and the pck has no libs/arm64* entries either.
+\t\t\t\tString libs_dir = OS::get_singleton()->get_environment("HSL_PACK_LIBS");
+\t\t\t\tif (libs_dir.is_empty()) {
+\t\t\t\t\tlibs_dir = "/data/storage/el1/bundle/libs/arm64";
+\t\t\t\t}
+\t\t\t\tbest_library_path = libs_dir.path_join(android_path.get_file());
 \t\t\t}
 \t\t}
 
