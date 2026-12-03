@@ -30,6 +30,7 @@
 
 #include "bridge_openharmony.h"
 #include "crash_guard.h"
+#include "pck_format.h"
 #ifdef HSL_PACKED_ENGINE
 #include "hsl_engine_api.h"
 // The engine is not linked into the HAP in this build: every entry point comes
@@ -500,6 +501,24 @@ static napi_value NAPI_Global_hslPathSize(napi_env env, napi_callback_info info)
 	return out;
 }
 
+// Plan D: "astc" | "desktop" | "unknown" for a game PCK, in a few milliseconds
+// even on a 1.6 GB pack (header + directory + ~16 `.ctex` headers only).
+static napi_value NAPI_Global_hslInspectPckTextureFormat(napi_env env, napi_callback_info info) {
+	size_t argc = 1;
+	napi_value args[1] = { nullptr };
+	napi_value out = nullptr;
+	std::string verdict = "unknown";
+	if (napi_ok == napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) && argc >= 1) {
+		char path[4096] = { 0 };
+		size_t len = 0;
+		if (napi_ok == napi_get_value_string_utf8(env, args[0], path, sizeof(path), &len)) {
+			verdict = hsl::pck_texture_format(path);
+		}
+	}
+	napi_create_string_utf8(env, verdict.c_str(), verdict.size(), &out);
+	return out;
+}
+
 EXTERN_C_START
 static napi_value Init(napi_env env, napi_value exports) {
 	napi_property_descriptor desc[] = {
@@ -511,6 +530,8 @@ static napi_value Init(napi_env env, napi_value exports) {
 		{ "setup", nullptr, NAPI_Global_setup, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "inputTouch", nullptr, NAPI_Global_inputTouch, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "hslPathSize", nullptr, NAPI_Global_hslPathSize, nullptr, nullptr, nullptr, napi_default, nullptr },
+		{ "hslInspectPckTextureFormat", nullptr, NAPI_Global_hslInspectPckTextureFormat, nullptr, nullptr, nullptr,
+				napi_default, nullptr },
 		{ "setWindowId", nullptr, NAPI_Global_setWindowId, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "sendWindowEvent", nullptr, NAPI_Global_sendWindowEvent, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "inputKey", nullptr, NAPI_Global_inputKey, nullptr, nullptr, nullptr, napi_default, nullptr },

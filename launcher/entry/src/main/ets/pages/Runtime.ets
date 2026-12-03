@@ -109,10 +109,12 @@ struct RuntimePage {
           Text(c.label).fontSize(14)
             .fontColor(c.channel === this.active ? this.theme.onAccentSoft : this.theme.fg)
             .fontWeight(FontWeight.Medium)
-          Text(c.installed ? ('已安装 ' + c.versionName) : '未安装')
+          Text(c.installed
+            ? ('已安装 ' + c.versionName)
+            : (c.downloaded ? '已下载（待安装）' : '未安装'))
             .fontSize(11)
-            .fontColor(c.installed ? this.theme.ok : this.theme.dim)
-            .backgroundColor(c.installed ? this.theme.okSoft : this.theme.bgInput)
+            .fontColor(c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim))
+            .backgroundColor(c.installed ? this.theme.okSoft : (c.downloaded ? this.theme.warnSoft : this.theme.bgInput))
             .padding({ left: 7, right: 7, top: 2, bottom: 2 })
             .borderRadius(this.radius.chip)
           if (c.channel === this.active) {
@@ -177,6 +179,7 @@ struct RuntimePage {
             }.width('100%')
 
             Text('运行时是独立的应用包：稳定版（AOT，只支持资源 Mod）与测试版（CoreCLR，支持 C# DLL Mod）。' +
+              '导入的 .hap 需要先用 HoKit 或开发者证书签名并在系统中安装，「已下载（待安装）」表示文件已就绪。' +
               '安装后在下面切换即可；存档与 Mod 目录在各通道之间共享（Download/HSL/instances/<实例>）。')
               .fontSize(11).fontColor(this.theme.dim).width('100%')
 

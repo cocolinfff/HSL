@@ -23,6 +23,10 @@ export interface RuntimeChannel {
   label: string;
   detail: string;
   installed: boolean;
+  // A HAP can be downloaded/imported long before the user installs it through
+  // HoKit: `downloaded` is "a package is staged on disk", `installed` is "the OS
+  // actually reports this bundle". Never conflate the two.
+  downloaded: boolean;
   versionName: string;
   versionCode: number;
   hapPath: string;   // last imported package, if any
@@ -88,6 +92,7 @@ export function runtimeChannels(): RuntimeChannel[] {
       label: d[2],
       detail: d[3],
       installed: false,
+      downloaded: false,
       versionName: '',
       versionCode: 0,
       hapPath: ''
@@ -117,7 +122,10 @@ export function detectChannel(ch: RuntimeChannel): void {
   } catch (e) {
     ch.installed = false;
   }
-  // Detection can be refused on non-system apps; fall back to our own record.
+  // `getBundleInfoSync()` can be refused for non-system apps on some builds, so
+  // fall back to the record we only ever write after the OS probe succeeded
+  // (installed.json). Older builds wrote it on download as well, which produced
+  // false "已安装" badges - see importRuntimePackage() for the repair.
   try {
     const meta = stripBom(fs.readTextSync(runtimesRoot() + '/' + ch.channel + '/installed.json'));
     const parsed = JSON.parse(meta) as RuntimeRecord;
@@ -135,6 +143,7 @@ export function detectAll(): RuntimeChannel[] {
   const list: RuntimeChannel[] = runtimeChannels();
   for (const ch of list) {
     ch.hapPath = findPackage(ch.channel);
+    ch.downloaded = ch.hapPath.length > 0;
     detectChannel(ch);
   }
   return list;
@@ -153,6 +162,15 @@ function findPackage(channel: string): string {
     // no package yet
   }
   return '';
+}
+
+function writeRecord(path: string, record: RuntimeRecord): void {
+  const w = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+  try {
+    fs.writeSync(w.fd, JSON.stringify(record));
+  } finally {
+    fs.closeSync(w);
+  }
 }
 
 function ensureDir(path: string): void {
@@ -370,14 +388,24 @@ export async function importRuntimePackage(uri: string, fileName: string,
       versionCode: meta.versionCode,
       hapPath: target
     };
+    const channelDir: string = runtimesRoot() + '/' + channel;
+    const installedPath: string = channelDir + '/installed.json';
+    const downloadedPath: string = channelDir + '/downloaded.json';
     try {
-      ensureDir(runtimesRoot() + '/' + channel);
-      const w = fs.openSync(runtimesRoot() + '/' + channel + '/installed.json',
-        fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(w.fd, JSON.stringify(record));
-      } finally {
-        fs.closeSync(w);
+      ensureDir(channelDir);
+      // A staged package is never an installation: only record installed.json
+      // once the OS reports the bundle, otherwise the UI (and detectChannel's
+      // fallback) would claim "已安装" for a HAP that still needs HoKit signing.
+      writeRecord(downloadedPath, record);
+      if (installed) {
+        writeRecord(installedPath, record);
+      } else {
+        // Repair the false positive left behind by older builds (unlink only
+        // succeeds when the file exists).
+        try {
+          fs.unlinkSync(installedPath);
+        } catch (e) {
+        }
       }
     } catch (e) {
       // best effort

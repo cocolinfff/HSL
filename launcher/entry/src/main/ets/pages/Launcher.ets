@@ -17,6 +17,7 @@ import {
   saveInstance, createInstance, touchInstance, prepareLaunch,
   listInstanceMods, setModEnabled, deleteModEntry, ensureInstanceDirs,
   isVersionReady, isInstanceCacheSynced, filesDir,
+  ensureVersionTextureFormat, textureFormatHint,
   instanceDir, inboxDir,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
@@ -213,6 +214,21 @@ struct Launcher {
     this.animOn = this.settings.uiAnimations;
 
     this.versions = listVersions();
+    // Plan D: packs imported by older builds have no textureFormat yet. The
+    // native probe is a few milliseconds, so fill them in lazily and persist.
+    let probed: boolean = false;
+    for (let i = 0; i < this.versions.length; i++) {
+      const v: VersionMeta = this.versions[i];
+      if (v.textureFormat === undefined || v.textureFormat.length === 0) {
+        if (isVersionReady(v.id)) {
+          ensureVersionTextureFormat(v.id);
+          probed = true;
+        }
+      }
+    }
+    if (probed) {
+      this.versions = listVersions();
+    }
     this.runtimePacks = listRuntimePacks();
     this.activeRuntime = activeRuntimeId();
     this.channels = detectAll();
@@ -1070,6 +1086,24 @@ struct Launcher {
         }
         .width('100%')
 
+        // Plan D guidance: the selected pack ships desktop BC7/PNG textures, so
+        // the GPU would transcode them on the CPU at first draw.
+        if (this.selectedVersionMeta() !== undefined &&
+          this.selectedVersionMeta()!.textureFormat === 'desktop') {
+          Row({ space: 8 }) {
+            Text(textureFormatHint('desktop'))
+              .fontSize(10)
+              .fontColor(this.theme.warn)
+              .layoutWeight(1)
+              .maxLines(4)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+          .borderRadius(this.radius.item)
+          .backgroundColor(this.theme.warnSoft)
+        }
+
         if (this.versions.length === 0) {
           Column({ space: 4 }) {
             Text('未导入游戏包')
@@ -1106,6 +1140,12 @@ struct Launcher {
                       if (!isVersionReady(v.id)) {
                         Text('缺失').fontSize(10).fontColor(this.theme.err)
                       }
+                      // Plan D badge: GPU-native ASTC vs raw desktop textures.
+                      if (v.textureFormat === 'astc') {
+                        this.m3Chip('ASTC 优化', this.theme.ok, this.theme.okSoft)
+                      } else if (v.textureFormat === 'desktop') {
+                        this.m3Chip('原版纹理', this.theme.warn, this.theme.warnSoft)
+                      }
                     }
                   }
                   .alignItems(HorizontalAlign.Start)
@@ -1117,7 +1157,8 @@ struct Launcher {
                 .backgroundColor(v.id === this.editVersionId ? this.theme.accentSoft : this.theme.bgCardAlt)
                 .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
                 .onClick(() => { this.chooseVersion(v.id); })
-              }, (v: VersionMeta) => v.id + '_' + v.name + '_' + v.pckBytes.toString())
+              }, (v: VersionMeta) => v.id + '_' + v.name + '_' + v.pckBytes.toString() + '_' +
+                (v.textureFormat !== undefined ? v.textureFormat : ''))
             }
             .width('100%')
           }

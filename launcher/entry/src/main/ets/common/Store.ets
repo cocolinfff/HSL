@@ -16,6 +16,9 @@ export interface VersionMeta {
   importedAt: number;
   pckBytes: number;
   hasData: boolean;
+  // Plan D: 'astc' (diet, GPU-native) | 'desktop' (raw Steam BC7/PNG) | 'unknown'.
+  // Optional so meta.json files written by older builds keep parsing.
+  textureFormat?: string;
 }
 
 export interface InstanceMeta {
@@ -624,6 +627,69 @@ export function resolveVersionPck(versionId: string): string {
     if (exists(GAME_CACHE)) {
       return GAME_CACHE;
     }
+  }
+  return '';
+}
+
+// --- Plan D: texture format of a game pack ------------------------------
+
+export function inspectPckTextureFormat(path: string): string {
+  if (path.length === 0) {
+    return 'unknown';
+  }
+  try {
+    const verdict: string = entry.hslInspectPckTextureFormat(path);
+    return (verdict === 'astc' || verdict === 'desktop') ? verdict : 'unknown';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+
+/** Cached format from meta.json ('' when never inspected). */
+export function textureFormatOf(versionId: string): string {
+  const v: VersionMeta | undefined = findVersion(versionId);
+  if (v === undefined || v.textureFormat === undefined) {
+    return '';
+  }
+  return v.textureFormat;
+}
+
+/**
+ * Lazily probe a game pack and remember the result in meta.json.
+ *
+ * The native side only touches the 112-byte header, the directory and ~16
+ * `.ctex` headers, so this is a few milliseconds even for a 1.6 GB pack and
+ * safe to call from the UI thread.
+ */
+export function ensureVersionTextureFormat(versionId: string): string {
+  const v: VersionMeta | undefined = findVersion(versionId);
+  if (v === undefined) {
+    return 'unknown';
+  }
+  if (v.textureFormat !== undefined && v.textureFormat.length > 0 && v.textureFormat !== 'unknown') {
+    return v.textureFormat;
+  }
+  const pck: string = resolvePublicVersionPck(versionId);
+  const path: string = pck.length > 0 ? pck : resolveVersionPck(versionId);
+  if (path.length === 0) {
+    return 'unknown';
+  }
+  const fmt: string = inspectPckTextureFormat(path);
+  if (fmt !== 'unknown') {
+    v.textureFormat = fmt;
+    try {
+      writeText(versionDir(versionId) + '/meta.json', JSON.stringify(v, null, 2));
+    } catch (e) {
+      console.error(TAG, 'persist textureFormat failed');
+    }
+  }
+  return fmt;
+}
+
+/** One-liner for banners/toasts: what a non-ASTC pack costs the player. */
+export function textureFormatHint(fmt: string): string {
+  if (fmt === 'desktop') {
+    return '原版 PCK 使用桌面端 BC7/PNG 纹理，鸿蒙 GPU 会实时 CPU 软解导致首次动画明显卡顿且显存暴涨约 4 倍；建议通过「一键安装」获取 Diet ASTC 优化包（或运行 pck_diet.py 转换）。';
   }
   return '';
 }
@@ -1268,19 +1334,25 @@ export async function importGameFolder(srcRoot: string, displayName: string,
     }
   }
 
+  // Plan D: classify the pack we just wrote (native probe, milliseconds).
+  const textureFormat: string = inspectPckTextureFormat(pckDst);
   const meta: VersionMeta = {
     id: id,
     name: displayName.length > 0 ? displayName : 'Slay the Spire 2',
     importedAt: Date.now(),
     pckBytes: pckBytes,
-    hasData: hasData
+    hasData: hasData,
+    textureFormat: textureFormat
   };
   writeText(dir + '/meta.json', JSON.stringify(meta, null, 2));
   onStep('完成');
   if (onProgress !== undefined) {
     onProgress({ phase: '完成', detail: meta.name, percent: 100 });
   }
-  return { ok: true, message: '导入成功', version: meta };
+  const done: string = textureFormat === 'astc'
+    ? '导入成功（ASTC 优化包）'
+    : (textureFormat === 'desktop' ? '导入成功（原版桌面纹理，建议改用 Diet ASTC 优化包）' : '导入成功');
+  return { ok: true, message: done, version: meta };
 }
 
 // --- launch -------------------------------------------------------------
@@ -1330,19 +1402,24 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
     removeTree(sandboxVersionDir(id));
     return { ok: false, message: '写入公共目录失败，请确认已授予下载目录读写权限' };
   }
+  const textureFormat: string = inspectPckTextureFormat(pckDst);
   const meta: VersionMeta = {
     id: id,
     name: displayName.length > 0 ? displayName : 'Slay the Spire 2',
     importedAt: Date.now(),
     pckBytes: size,
-    hasData: false
+    hasData: false,
+    textureFormat: textureFormat
   };
   writeText(dir + '/meta.json', JSON.stringify(meta, null, 2));
   onStep('完成');
   if (onProgress !== undefined) {
     onProgress({ phase: '完成', detail: meta.name, percent: 100 });
   }
-  return { ok: true, message: '导入成功', version: meta };
+  const done: string = textureFormat === 'astc'
+    ? '导入成功（ASTC 优化包）'
+    : (textureFormat === 'desktop' ? '导入成功（原版桌面纹理，建议改用 Diet ASTC 优化包）' : '导入成功');
+  return { ok: true, message: done, version: meta };
 }
 
 export async function prepareLaunch(instance: InstanceMeta,

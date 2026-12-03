@@ -75,3 +75,6 @@ export const inputKey: (events: SimplifiedKeyEvent) => any;
 
 export const inputMouse: (events: SimplifiedMouseEvent) => any;
 export const hslPathSize: (path: string) => number;
+
+// 'astc' | 'desktop' | 'unknown' - sampled from the PCK directory + .ctex headers.
+export const hslInspectPckTextureFormat: (path: string) => string;
