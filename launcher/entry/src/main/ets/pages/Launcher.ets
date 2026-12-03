@@ -2,7 +2,8 @@ import { common } from '@kit.AbilityKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
-  channelBundle, channelSupportsDll, channelLabel, RuntimeChannel, detectAll
+  channelBundle, channelSupportsDll, channelLabel, RuntimeChannel, detectAll,
+  markChannelInstalled
 } from '../common/Runtimes';
 import { importModsInto, ModImportResult, DetectedMod } from '../common/ModImport';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -424,6 +425,15 @@ struct Launcher {
     return false;
   }
 
+  private channelDownloaded(channel: string): boolean {
+    for (let i = 0; i < this.channels.length; i++) {
+      if (this.channels[i].channel === channel) {
+        return this.channels[i].downloaded;
+      }
+    }
+    return false;
+  }
+
   private chooseVersion(versionId: string): void {
     this.editVersionId = versionId;
     const v: VersionMeta | undefined = findVersion(versionId);
@@ -791,7 +801,8 @@ struct Launcher {
       // Standalone runtime app: the engine lives in its own bundle, so the
       // launcher only hands it paths. The pack is read in place from
       // Download/HSL (no sandbox copy).
-      const runtimeBundle: string = channelBundle(loadLauncherSettings().runtimeChannel);
+      const runtimeChannel: string = loadLauncherSettings().runtimeChannel;
+      const runtimeBundle: string = channelBundle(runtimeChannel);
       const instanceRoot: string = instanceDir(inst.id);
       await ctx.startAbility({
         bundleName: runtimeBundle,
@@ -803,7 +814,7 @@ struct Launcher {
           modsDir: instanceRoot + '/mods',
           saveDir: instanceRoot + '/save',
           logDir: instanceRoot + '/logs',
-          channel: loadLauncherSettings().runtimeChannel,
+          channel: runtimeChannel,
           mpHost: inst.mpHost.trim(),
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
@@ -811,6 +822,10 @@ struct Launcher {
           keepScreenOn: inst.keepScreenOn
         }
       });
+      // `getBundleInfoSync()` cannot verify another bundle without a system
+      // permission (8521226 on non `-g` installs), so a working launch is the
+      // proof: promote 已下载 → 已安装 permanently, on the very first run.
+      markChannelInstalled(runtimeChannel);
       this.endBusy();
       this.statusTip = '已启动杀戮尖塔 2';
       this.refresh();
@@ -1015,7 +1030,7 @@ struct Launcher {
               Circle({ width: 7, height: 7 })
                 .fill(c.channel === this.settings.runtimeChannel
                   ? this.theme.accent
-                  : (c.installed ? this.theme.ok : this.theme.dim))
+                  : (c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim)))
               Column({ space: 2 }) {
                 Row({ space: 6 }) {
                   Text(c.label)
@@ -1025,9 +1040,9 @@ struct Launcher {
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
-                  Text(c.installed ? '已安装' : '未安装')
+                  Text(c.installed ? '已安装' : (c.downloaded ? '待安装' : '未安装'))
                     .fontSize(10)
-                    .fontColor(c.installed ? this.theme.ok : this.theme.dim)
+                    .fontColor(c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim))
                 }
                 .width('100%')
                 Text(c.channel === 'coreclr' ? '支持 C# DLL Mod' : (c.channel === 'aot' ? '仅资源 Mod' : '预发布'))
@@ -1043,7 +1058,8 @@ struct Launcher {
             .backgroundColor(c.channel === this.settings.runtimeChannel ? this.theme.accentSoft : this.theme.bgCardAlt)
             .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
             .onClick(() => { this.chooseChannel(c.channel); })
-          }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' + c.versionCode.toString())
+          }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' +
+            (c.downloaded ? 'd' : 'n') + '_' + c.versionCode.toString())
         }
         .width('100%')
       }
@@ -1761,7 +1777,9 @@ struct Launcher {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             Text(channelLabel(this.settings.runtimeChannel) +
-              (this.channelInstalled(this.settings.runtimeChannel) ? '' : '（未安装）') +
+              (this.channelInstalled(this.settings.runtimeChannel)
+                ? ''
+                : (this.channelDownloaded(this.settings.runtimeChannel) ? '（待安装）' : '（未安装）')) +
               ' · ' +
               (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '未选择游戏包') +
               ' · ' + this.windowModeLabel(this.editWindowMode) +

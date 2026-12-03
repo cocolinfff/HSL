@@ -164,6 +164,53 @@ function findPackage(channel: string): string {
   return '';
 }
 
+/**
+ * Record that a channel really is installed.
+ *
+ * `bundleManager.getBundleInfoSync(otherBundle)` needs a system permission and
+ * fails with `8521226` on a normal (non `-g`) install, so the OS probe can never
+ * confirm a runtime HAP by itself. A successful `startAbility()` into that bundle
+ * is the strongest signal available, and the Launcher calls this right after it.
+ * Falls back to `downloaded.json` (or a minimal record) so the badge survives
+ * app restarts. Never throws.
+ */
+export function markChannelInstalled(channel: string): void {
+  if (channel.length === 0) {
+    return;
+  }
+  try {
+    const dir: string = runtimesRoot() + '/' + channel;
+    ensureDir(dir);
+    const record: RuntimeRecord = {
+      bundle: channelBundle(channel),
+      versionName: '已安装',
+      versionCode: 1,
+      hapPath: findPackage(channel)
+    };
+    try {
+      const raw: string = stripBom(fs.readTextSync(dir + '/downloaded.json'));
+      const parsed = JSON.parse(raw) as RuntimeRecord;
+      if (parsed.bundle !== undefined && parsed.bundle.length > 0) {
+        record.bundle = parsed.bundle;
+      }
+      if (parsed.versionName !== undefined && parsed.versionName.length > 0) {
+        record.versionName = parsed.versionName;
+      }
+      if (typeof parsed.versionCode === 'number' && parsed.versionCode > 0) {
+        record.versionCode = parsed.versionCode;
+      }
+      if (parsed.hapPath !== undefined && parsed.hapPath.length > 0) {
+        record.hapPath = parsed.hapPath;
+      }
+    } catch (e) {
+      // no download record yet: the minimal record is enough
+    }
+    writeRecord(dir + '/installed.json', record);
+  } catch (e) {
+    // best effort only - the UI must never break because of this
+  }
+}
+
 function writeRecord(path: string, record: RuntimeRecord): void {
   const w = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
   try {
