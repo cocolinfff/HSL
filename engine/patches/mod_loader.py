@@ -49,6 +49,9 @@ PATCH = """\t\t\tif (!game_path.is_empty() || !script.is_empty()) {
 \t\t\t\t\t\t}
 \t\t\t\t\t}
 \t\t\t\t\tif (!hsl_mods_dir.is_empty() && DirAccess::dir_exists_absolute(hsl_mods_dir)) {
+\t\t\t\t\t\t// Mod packs may ship .godot/global_script_class_cache.cfg; mounting
+\t\t\t\t\t\t// replaces the base cache, so snapshot and restore it.
+\t\t\t\t\t\tArray hsl_saved_classes = ProjectSettings::get_singleton()->get_global_class_list();
 \t\t\t\t\t\tfor (const String &hsl_file : DirAccess::get_files_at(hsl_mods_dir)) {
 \t\t\t\t\t\t\tif (!hsl_file.ends_with(".pck")) {
 \t\t\t\t\t\t\t\tcontinue;
@@ -78,6 +81,7 @@ PATCH = """\t\t\tif (!game_path.is_empty() || !script.is_empty()) {
 \t\t\t\t\t\t\tProjectSettings::get_singleton()->add_autoload(hsl_info);
 \t\t\t\t\t\t\tprint_line(vformat("HSL mod: %s -> %s", hsl_name, hsl_script));
 \t\t\t\t\t\t}
+\t\t\t\t\t\tProjectSettings::get_singleton()->store_global_class_list(hsl_saved_classes);
 \t\t\t\t\t}
 \t\t\t\t}
 #endif

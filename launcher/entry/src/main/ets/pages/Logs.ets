@@ -2,20 +2,19 @@ import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { storeInit, filesDir } from '../common/Store';
-
-const BG: string = '#0E0F13';
-const CARD: string = '#171922';
-const FG: string = '#E8E9EE';
-const DIM: string = '#8A8F9E';
-const ACCENT: string = '#C9A227';
+import {
+  BG_ROOT, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_HI,
+  FG, FG_SUB, DIM, ACCENT, BTN_SEC, ERR, ERR_SOFT, OK, OK_SOFT, formatBytes
+} from '../common/Theme';
 
 interface LogFile {
   name: string;
   size: number;
+  isCrash: boolean;
 }
 
 const NAMES: string[] = ['crash.txt', 'stderr.log', 'stdout.log',
-  'crash.txt.prev', 'stderr.log.prev', 'stdout.log.prev', 'mp_host.txt'];
+  'crash.txt.prev', 'stderr.log.prev', 'stdout.log.prev', 'mp_host.txt', 'seccomp.log'];
 
 @Entry
 @Component
@@ -36,8 +35,19 @@ struct Logs {
     for (let i = 0; i < NAMES.length; i++) {
       try {
         const p: string = filesDir() + '/' + NAMES[i];
-        if (fs.accessSync(p)) {
-          out.push({ name: NAMES[i], size: fs.statSync(p).size });
+        let ok: boolean = false;
+        try {
+          fs.statSync(p);
+          ok = true;
+        } catch (e) {
+        }
+        if (ok) {
+          const sz: number = fs.statSync(p).size;
+          out.push({
+            name: NAMES[i],
+            size: sz,
+            isCrash: NAMES[i].startsWith('crash.txt') && sz > 0
+          });
         }
       } catch (e) {
       }
@@ -45,6 +55,8 @@ struct Logs {
     this.files = out;
     if (this.current.length > 0) {
       this.open(this.current);
+    } else if (out.length > 0) {
+      this.open(out[0].name);
     }
   }
 
@@ -53,8 +65,8 @@ struct Logs {
     try {
       const p: string = filesDir() + '/' + name;
       const text: string = fs.readTextSync(p);
-      const limit: number = 40000;
-      this.content = text.length > limit ? ('…(仅显示最后 40 KB)\n' + text.slice(text.length - limit)) : text;
+      const limit: number = 48000;
+      this.content = text.length > limit ? ('…(仅显示最后 48 KB)\n' + text.slice(text.length - limit)) : text;
       this.note = '';
     } catch (e) {
       this.content = '';
@@ -65,54 +77,113 @@ struct Logs {
   build() {
     Column() {
       Row() {
-        Text('运行日志').fontSize(24).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
-        Button('刷新').backgroundColor('#2A2E3A').fontColor(FG).height(36).margin({ right: 8 })
-          .onClick(() => this.refresh())
-        Button('返回').backgroundColor('#2A2E3A').fontColor(FG).height(36)
-          .onClick(() => router.back())
-      }
-      .width('100%').padding({ left: 22, right: 22, top: 16, bottom: 10 })
-
-      Row() {
         Column() {
+          Text('运行与崩溃日志').fontSize(20).fontColor(FG).fontWeight(FontWeight.Bold)
+          Text('查看 :game 进程输出的 stdout / stderr / crash.txt 诊断记录').fontSize(12).fontColor(DIM).margin({ top: 2 })
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+        Row({ space: 8 }) {
+          Button('刷新', { type: ButtonType.Normal })
+            .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
+            .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
+            .onClick(() => this.refresh())
+          Button('返回启动器', { type: ButtonType.Normal })
+            .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
+            .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
+            .onClick(() => router.back())
+        }
+      }
+      .width('100%')
+      .height(62)
+      .padding({ left: 20, right: 20 })
+      .backgroundColor(BG_DOCK)
+      .border({ width: { bottom: 1 }, color: BORDER })
+
+      Row({ space: 14 }) {
+        Column({ space: 4 }) {
+          Text('日志文件 (' + this.files.length.toString() + ')')
+            .fontSize(12).fontColor(DIM).padding({ left: 8, top: 6, bottom: 6 })
           ForEach(this.files, (f: LogFile) => {
             Row() {
-              Text(f.name).fontSize(14)
-                .fontColor(f.name === this.current ? ACCENT : FG).layoutWeight(1)
-              Text((f.size / 1024).toFixed(0) + ' KB').fontSize(12).fontColor(DIM)
+              if (f.isCrash) {
+                Circle({ width: 6, height: 6 }).fill(ERR).margin({ right: 6 })
+              }
+              Text(f.name)
+                .fontSize(13)
+                .fontColor(f.name === this.current ? ACCENT : (f.isCrash ? ERR : FG))
+                .fontWeight(f.name === this.current ? FontWeight.Bold : FontWeight.Normal)
+                .layoutWeight(1)
+              Text(formatBytes(f.size)).fontSize(11).fontColor(DIM)
             }
-            .width('100%').padding({ top: 10, bottom: 10, left: 12, right: 12 })
-            .backgroundColor(f.name === this.current ? '#222634' : Color.Transparent)
+            .width('100%')
+            .padding({ top: 10, bottom: 10, left: 10, right: 10 })
+            .backgroundColor(f.name === this.current ? BG_CARD_ALT : Color.Transparent)
+            .border({ width: 1, color: f.name === this.current ? BORDER_HI : Color.Transparent })
             .borderRadius(8)
             .onClick(() => this.open(f.name))
-          }, (f: LogFile) => f.name)
+          }, (f: LogFile) => f.name + '_' + f.size.toString())
+
           if (this.files.length === 0) {
-            Text('还没有日志文件。启动一次游戏后再回来。').fontSize(13).fontColor(DIM).padding(12)
+            Text('还没有日志文件。请先启动一次游戏后再回来查看。')
+              .fontSize(12).fontColor(DIM).padding(10).lineHeight(18)
           }
         }
-        .width(240).padding(8).borderRadius(12).backgroundColor(CARD).alignItems(HorizontalAlign.Start)
+        .width(250)
+        .height('100%')
+        .padding(10)
+        .borderRadius(14)
+        .backgroundColor(BG_CARD)
+        .border({ width: 1, color: BORDER })
+        .alignItems(HorizontalAlign.Start)
 
         Column() {
           if (this.current.length === 0) {
-            Text('选择左侧文件查看内容').fontSize(13).fontColor(DIM)
+            Column() {
+              Text('选择左侧日志文件查看详细输出').fontSize(13).fontColor(DIM)
+            }.width('100%').height('100%').justifyContent(FlexAlign.Center)
           } else {
-            Text(this.current).fontSize(12).fontColor(DIM).margin({ bottom: 6 })
+            Row() {
+              Text(this.current).fontSize(13).fontColor(ACCENT).fontWeight(FontWeight.Medium).layoutWeight(1)
+              Text(this.content.length.toString() + ' 字符').fontSize(11).fontColor(DIM)
+            }.width('100%').margin({ bottom: 8 })
+
             Scroll() {
-              Text(this.content).fontSize(11).fontColor(FG).width('100%')
+              Text(this.content.length > 0 ? this.content : '(空文件)')
+                .fontSize(11)
+                .fontColor(FG_SUB)
+                .fontFamily('monospace')
+                .lineHeight(17)
+                .width('100%')
+                .padding(12)
                 .wordBreak(WordBreak.BREAK_ALL)
             }
-            .layoutWeight(1).scrollBar(BarState.Auto)
-            Text(this.note).fontSize(11).fontColor('#E57373')
+            .layoutWeight(1)
+            .width('100%')
+            .borderRadius(10)
+            .backgroundColor(BG_INPUT)
+            .border({ width: 1, color: BORDER })
+            .scrollBar(BarState.Auto)
+
+            if (this.note.length > 0) {
+              Text(this.note).fontSize(11).fontColor(ERR).margin({ top: 6 })
+            }
           }
         }
         .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1).margin({ left: 14 }).padding(14)
-        .borderRadius(12).backgroundColor(CARD).height('100%')
+        .layoutWeight(1)
+        .padding(14)
+        .borderRadius(14)
+        .backgroundColor(BG_CARD)
+        .border({ width: 1, color: BORDER })
+        .height('100%')
       }
-      .layoutWeight(1).width('100%')
-      .padding({ left: 22, right: 22, bottom: 22 })
+      .layoutWeight(1)
+      .width('100%')
+      .padding(18)
       .alignItems(VerticalAlign.Top)
     }
-    .width('100%').height('100%').backgroundColor(BG)
+    .width('100%')
+    .height('100%')
+    .backgroundColor(BG_ROOT)
   }
 }

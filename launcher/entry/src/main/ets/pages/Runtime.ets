@@ -1,18 +1,16 @@
 import { common } from '@kit.AbilityKit';
 import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
-import { fileIo as fs } from '@kit.CoreFileKit';
 import {
   RuntimePack, InstallResult, listRuntimePacks, activeRuntimeId, setActiveRuntime,
-  removeRuntimePack, installRuntimeZip, downloadRuntime, runtimeDir
+  removeRuntimePack, installRuntimeZip, downloadRuntime
 } from '../common/Runtime';
 import { storeInit } from '../common/Store';
-
-const BG: string = '#0E0F13';
-const CARD: string = '#171922';
-const FG: string = '#E8E9EE';
-const DIM: string = '#8A8F9E';
-const ACCENT: string = '#C9A227';
+import {
+  BG_ROOT, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_HI,
+  FG, FG_SUB, DIM, ACCENT, ACCENT_SOFT, ACCENT_TEXT, BTN_SEC,
+  OK, OK_SOFT, ERR, ERR_SOFT, INFO, INFO_SOFT, formatBytes, formatDateTime
+} from '../common/Theme';
 
 @Entry
 @Component
@@ -50,8 +48,8 @@ struct RuntimePage {
       if (uris.length === 0) {
         return;
       }
-      const path: string = new fileUri.FileUri(uris[0]).path;
-      await this.install(path, 'import:' + new fileUri.FileUri(uris[0]).name);
+      const fu = new fileUri.FileUri(uris[0]);
+      await this.install(fu.path, 'import:' + fu.name);
     } catch (e) {
       this.status = '选择文件失败: ' + JSON.stringify(e);
     }
@@ -75,12 +73,12 @@ struct RuntimePage {
   }
 
   private async download(): Promise<void> {
-    if (this.busy || this.url.length === 0) {
+    if (this.busy || this.url.trim().length === 0) {
       return;
     }
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.busy = true;
-    this.status = '下载中…';
+    this.status = '连接服务器下载中…';
     const res: InstallResult = await downloadRuntime(ctx, this.url.trim(), (msg: string) => {
       this.status = msg;
     });
@@ -91,87 +89,142 @@ struct RuntimePage {
 
   @Builder
   packCard(p: RuntimePack) {
-    Column() {
-      Row() {
-        Column() {
-          Text(p.id + (p.id === this.active ? '   · 当前' : ''))
-            .fontSize(17).fontColor(p.id === this.active ? ACCENT : FG)
-          Text('v' + p.version + '  ·  ' + (p.bytes / 1e6).toFixed(1) + ' MB  ·  ' + p.source)
-            .fontSize(12).fontColor(DIM).margin({ top: 4 }).wordBreak(WordBreak.BREAK_ALL)
+    Row() {
+      Circle({ width: 10, height: 10 })
+        .fill(p.id === this.active ? ACCENT : '#363E52')
+        .margin({ right: 12 })
+
+      Column({ space: 4 }) {
+        Row({ space: 8 }) {
+          Text(p.id).fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold)
+          Text('v' + p.version)
+            .fontSize(11).fontColor(p.id === this.active ? ACCENT : FG_SUB)
+            .backgroundColor(p.id === this.active ? ACCENT_SOFT : BG_CARD)
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(6)
+          if (p.id === this.active) {
+            Text('当前激活')
+              .fontSize(11).fontColor(OK).backgroundColor(OK_SOFT)
+              .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(6)
+          }
+          Text(formatBytes(p.bytes))
+            .fontSize(11).fontColor(INFO).backgroundColor(INFO_SOFT)
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 }).borderRadius(6)
         }
-        .alignItems(HorizontalAlign.Start).layoutWeight(1)
-        Button('使用').backgroundColor(p.id === this.active ? '#2A2E3A' : ACCENT)
-          .fontColor(p.id === this.active ? DIM : '#111').height(36).width(72)
+        Text('来源: ' + p.source + '  ·  安装于 ' + formatDateTime(p.installedAt) +
+          (p.entry.length > 0 ? ('  ·  入口: ' + p.entry) : ''))
+          .fontSize(11).fontColor(DIM).wordBreak(WordBreak.BREAK_ALL)
+      }
+      .alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+      Row({ space: 8 }) {
+        Button(p.id === this.active ? '已使用' : '设为当前', { type: ButtonType.Normal })
+          .backgroundColor(p.id === this.active ? BTN_SEC : ACCENT)
+          .fontColor(p.id === this.active ? DIM : ACCENT_TEXT)
+          .fontSize(12).height(34).borderRadius(8).padding({ left: 12, right: 12 })
           .enabled(p.id !== this.active)
           .onClick(() => {
             setActiveRuntime(p.id);
             this.refresh();
           })
-        Button('删除').backgroundColor('#3A2326').fontColor('#FF8A80')
-          .height(36).width(64).margin({ left: 8 })
+        Button('删除', { type: ButtonType.Normal })
+          .backgroundColor(ERR_SOFT).fontColor(ERR)
+          .fontSize(12).height(34).borderRadius(8).padding({ left: 12, right: 12 })
           .onClick(() => {
             removeRuntimePack(p.id);
             this.refresh();
           })
       }
-      .width('100%')
     }
-    .padding(16).borderRadius(12).backgroundColor(CARD).width('100%').margin({ bottom: 10 })
+    .width('100%')
+    .padding(14)
+    .borderRadius(12)
+    .backgroundColor(p.id === this.active ? BG_CARD_ALT : BG_INPUT)
+    .border({ width: 1, color: p.id === this.active ? BORDER_HI : BORDER })
   }
 
   build() {
     Column() {
       Row() {
-        Text('游戏运行时').fontSize(24).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
-        Button('返回').backgroundColor('#2A2E3A').fontColor(FG).height(36)
+        Column() {
+          Text('运行时包管理与安装').fontSize(20).fontColor(FG).fontWeight(FontWeight.Bold)
+          Text('支持本地 .zip 导入、HTTP(S) 下载及 TCP 48700 局域网推送').fontSize(12).fontColor(DIM).margin({ top: 2 })
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+
+        Button('返回启动器', { type: ButtonType.Normal })
+          .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
+          .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
           .onClick(() => router.back())
       }
-      .width('100%').padding({ left: 22, right: 22, top: 16, bottom: 6 })
+      .width('100%')
+      .height(62)
+      .padding({ left: 20, right: 20 })
+      .backgroundColor(BG_DOCK)
+      .border({ width: { bottom: 1 }, color: BORDER })
 
       Scroll() {
-        Column() {
-          Text('运行时是数据，不是安装包：引擎 / CoreCLR / 原生库以 runtime pack（zip）形式' +
-            '放在应用数据区，逐文件校验后才会启用。启动器更新不需要重下运行时。')
-            .fontSize(13).fontColor(DIM).margin({ bottom: 16 })
+        Column({ space: 16 }) {
+          Column({ space: 12 }) {
+            Text('安装新的 Runtime Pack').fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold)
+            Text('运行时以数据 zip 包形式存储在应用数据区，解压后会按 runtime.json 逐文件校验 SHA-256。升级启动器壳不会覆盖运行时。')
+              .fontSize(12).fontColor(FG_SUB).lineHeight(18)
 
-          Row() {
-            TextInput({ text: this.url, placeholder: 'https://…/runtime-sts2.zip' })
-              .layoutWeight(1).height(44).backgroundColor(CARD).fontColor(FG)
-              .onChange((v: string) => { this.url = v; })
-            Button('下载', { type: ButtonType.Capsule })
-              .backgroundColor(ACCENT).fontColor('#111').height(44).width(88)
-              .margin({ left: 8 })
-              .enabled(!this.busy)
-              .onClick(() => { this.download(); })
-          }.width('100%')
+            Row({ space: 10 }) {
+              TextInput({ text: this.url, placeholder: 'https://…/runtime-sts2-dev.zip' })
+                .layoutWeight(1).height(40).backgroundColor(BG_INPUT).fontColor(FG)
+                .placeholderColor(DIM).borderRadius(8).border({ width: 1, color: BORDER })
+                .onChange((v: string) => { this.url = v; })
+              Button('从 URL 下载安装', { type: ButtonType.Normal })
+                .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).fontWeight(FontWeight.Medium)
+                .height(40).borderRadius(8).padding({ left: 16, right: 16 })
+                .enabled(!this.busy && this.url.trim().length > 0)
+                .onClick(() => { this.download(); })
+              Button('导入本地 .zip', { type: ButtonType.Normal })
+                .backgroundColor(BTN_SEC).fontColor(FG)
+                .height(40).borderRadius(8).border({ width: 1, color: BORDER })
+                .padding({ left: 16, right: 16 })
+                .enabled(!this.busy)
+                .onClick(() => { this.importZip(); })
+            }.width('100%')
 
-          Row() {
-            Button('导入 runtime pack (.zip)', { type: ButtonType.Capsule })
-              .backgroundColor('#2A2E3A').fontColor(FG).height(44).layoutWeight(1)
-              .enabled(!this.busy)
-              .onClick(() => { this.importZip(); })
-          }.width('100%').margin({ top: 10 })
-
-          Text(this.busy ? this.status : (this.status.length > 0 ? this.status : ' '))
-            .fontSize(12).fontColor(this.busy ? ACCENT : DIM)
-            .margin({ top: 10, bottom: 6 }).width('100%')
-
-          Text('调试通道：TCP 48700（无 UI，HSL/scripts/push_runtime.py）')
-            .fontSize(11).fontColor('#5E6370').margin({ bottom: 18 })
-
-          if (this.packs.length === 0) {
-            Text('尚未安装任何运行时').fontSize(14).fontColor(DIM).margin({ top: 20 })
-          } else {
-            ForEach(this.packs, (p: RuntimePack) => {
-              this.packCard(p)
-            }, (p: RuntimePack) => p.id + p.installedAt.toString())
+            if (this.status.length > 0) {
+              Text(this.status)
+                .fontSize(12)
+                .fontColor(this.busy ? ACCENT : FG_SUB)
+                .padding(10)
+                .width('100%')
+                .borderRadius(8)
+                .backgroundColor(BG_INPUT)
+            }
           }
+          .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
+          .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+
+          Column({ space: 10 }) {
+            Row() {
+              Text('已安装的运行时包 (' + this.packs.length.toString() + ')')
+                .fontSize(15).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+              Text('安装后在一级主页可直接切换').fontSize(11).fontColor(DIM)
+            }.width('100%')
+
+            if (this.packs.length === 0) {
+              Text('尚未安装任何外部运行时包。').fontSize(13).fontColor(DIM).padding(14)
+            } else {
+              ForEach(this.packs, (p: RuntimePack) => {
+                this.packCard(p)
+              }, (p: RuntimePack) => p.id + '_' + p.installedAt.toString())
+            }
+          }
+          .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
+          .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
         }
-        .alignItems(HorizontalAlign.Start)
-        .padding({ left: 22, right: 22, top: 8, bottom: 30 })
+        .padding(20)
+        .width('100%')
       }
-      .layoutWeight(1).scrollBar(BarState.Off)
+      .layoutWeight(1)
+      .scrollBar(BarState.Auto)
     }
-    .width('100%').height('100%').backgroundColor(BG)
+    .width('100%')
+    .height('100%')
+    .backgroundColor(BG_ROOT)
   }
 }

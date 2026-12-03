@@ -4,13 +4,12 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { runtimeDir, installRuntimeZip } from './Runtime';
 import { mkdirp, exists, versionDir, versionsDir, activeDir, activePck, saveInstance, InstanceMeta, VersionMeta } from './Store';
 
-// Debug-only LAN inbox. No UI: the shell listens on TCP 48700 and accepts one
-// runtime pack at a time using a trivial wire format
+// Debug-only LAN inbox. The shell listens on TCP 48700 and accepts one
+// runtime pack or PCK at a time using a trivial wire format:
 //
 //     HSL1 <file-name> <byte-size>\n  <raw bytes>
 //
-// The matching sender is HSL/scripts/push_runtime.py. This exists so we can
-// iterate on runtime packs without rebuilding/reinstalling anything.
+// The matching sender is HSL/scripts/push_runtime.py.
 
 const DOMAIN: number = 0x3302;
 const TAG: string = 'HSLLanInbox';
@@ -25,6 +24,12 @@ class Session {
   remaining: number = 0;
   total: number = 0;
   got: number = 0;
+}
+
+function notifyUi(msg: string): void {
+  LanInbox.lastEvent = msg;
+  LanInbox.lastReceivedAt = Date.now();
+  AppStorage.setOrCreate<number>('hslInboxTick', LanInbox.lastReceivedAt);
 }
 
 function writeBytes(s: Session, data: Uint8Array): void {
@@ -72,6 +77,7 @@ function finish(s: Session): void {
     hilog.info(DOMAIN, TAG, '%{public}s', msg);
   }).then((r) => {
     hilog.info(DOMAIN, TAG, 'install %{public}s: %{public}s', r.ok ? 'ok' : 'FAILED', r.message);
+    notifyUi(r.ok ? ('LAN 已安装运行时 ' + s.name) : ('LAN 安装失败: ' + r.message));
     try {
       fs.unlinkSync(path);
     } catch (e) {
@@ -108,13 +114,16 @@ function publishPck(path: string, name: string): void {
       mods: [],
       renderScale: 1.0,
       mpHost: '',
+      consoleUnlocked: false,
       createdAt: Date.now(),
       lastPlayed: Date.now()
     };
     saveInstance(inst);
     hilog.info(DOMAIN, TAG, 'published PCK %{public}s (%{public}d bytes)', name, size);
+    notifyUi('LAN 已更新游戏本体 ' + name);
   } catch (e) {
     hilog.error(DOMAIN, TAG, 'publish PCK failed: %{public}s', JSON.stringify(e));
+    notifyUi('LAN 发布 PCK 失败');
   }
 }
 
@@ -162,6 +171,17 @@ function onChunk(s: Session, data: Uint8Array): void {
 
 export class LanInbox {
   private static server: socket.TCPSocketServer | undefined;
+  static listening: boolean = false;
+  static lastEvent: string = '';
+  static lastReceivedAt: number = 0;
+
+  static getPort(): number {
+    return PORT;
+  }
+
+  static isListening(): boolean {
+    return LanInbox.listening;
+  }
 
   // Older shells published versions/<id>/game.pck + a symlink. Symlinks fail in
   // this sandbox, so repair on startup: move the newest PCK to the stable path.
@@ -217,8 +237,11 @@ export class LanInbox {
       });
       await server.listen({ address: '0.0.0.0', port: PORT, family: 1 });
       LanInbox.server = server;
+      LanInbox.listening = true;
+      AppStorage.setOrCreate<number>('hslInboxTick', Date.now());
       hilog.info(DOMAIN, TAG, 'debug inbox listening on tcp/%{public}d', PORT);
     } catch (e) {
+      LanInbox.listening = false;
       hilog.error(DOMAIN, TAG, 'listen failed: %{public}s', JSON.stringify(e));
     }
   }

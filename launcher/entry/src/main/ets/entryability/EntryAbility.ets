@@ -18,13 +18,18 @@ export default class EntryAbility extends UIAbility {
     // Ask for the directory permission, then (re)initialise and start the inbox.
     initStorage(this.context);
     storeInit(this.context.filesDir);
+    AppStorage.setOrCreate<number>('hslStorageTick', 0);
+    AppStorage.setOrCreate<number>('hslInboxTick', 0);
     requestDownloadPermission(this.context).then((ok: boolean) => {
       initStorage(this.context);
       storeInit(this.context.filesDir);
       hilog.info(DOMAIN, TAG, 'storage public=%{public}s', ok ? 'yes' : 'no');
-      ensureGameCache();
+      AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+      ensureGameCache().then(() => {
+        AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+      });
     });
-    // Debug-only runtime-pack inbox (TCP 48700); no UI on purpose.
+    // Debug-only runtime-pack inbox (TCP 48700).
     LanInbox.start();
   }
 

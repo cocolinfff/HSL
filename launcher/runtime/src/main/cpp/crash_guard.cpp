@@ -347,17 +347,24 @@ bool patch_settings_file(const std::string &path)
 
     text.insert(brace + 1, "\n  \"full_console\": true,");
 
-    FILE *w = fopen(path.c_str(), "wb");
+    // Atomic replace: the game may rewrite settings.save while we patch, and a
+    // half-written file would be treated as corrupt.
+    const std::string tmp = path + ".hsl-tmp";
+    FILE *w = fopen(tmp.c_str(), "wb");
     if (!w) {
         return false;
     }
-    fwrite(text.data(), 1, text.size(), w);
+    const bool ok = fwrite(text.data(), 1, text.size(), w) == text.size();
     fclose(w);
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
     OH_LOG_INFO(LOG_APP, "dev console enabled in %{public}s", path.c_str());
     return true;
 }
 
-void enable_dev_console()
+void enable_dev_console(bool verbose)
 {
     // Every save root, whatever its shape: `default/<n>/`, `modded/<n>/`, and
     // once Steam is available `steam/<steamid>/profile1/`. Enabling Steam moved
@@ -392,8 +399,33 @@ void enable_dev_console()
         closedir(d);
     };
 
-    walk(g_files_dir, 0);
-    OH_LOG_INFO(LOG_APP, "dev console: %{public}d settings file(s) patched", patched);
+    // Only the save roots; g_files_dir also holds gigabytes of game data.
+    walk(std::string(g_files_dir) + "/default", 0);
+    walk(std::string(g_files_dir) + "/modded", 0);
+    walk(std::string(g_files_dir) + "/steam", 0);
+    if (verbose || patched > 0) {
+        OH_LOG_INFO(LOG_APP, "dev console: %{public}d settings file(s) patched", patched);
+    }
+}
+
+// Steam acquisition can create `steam/<id>/profile1/settings.save` after boot
+// and the game then reloads settings from it, dropping full_console. Keep
+// re-applying it in the background; the file is tiny and the walk is shallow.
+void *console_keeper(void *)
+{
+    for (;;) {
+        sleep(1);
+        enable_dev_console(false);
+    }
+    return nullptr;
+}
+
+void start_console_keeper()
+{
+    pthread_t tid;
+    if (pthread_create(&tid, nullptr, console_keeper, nullptr) == 0) {
+        pthread_detach(tid);
+    }
 }
 
 // --------------------------------------------------------------- LAN multiplayer
@@ -470,7 +502,8 @@ extern "C" void hsts_host_boot() {
     setenv("HSTS_FILES_DIR", g_files_dir, 1);
 
     // Settings are read by the game before any autoload runs (see enable_dev_console).
-    enable_dev_console();
+    enable_dev_console(true);
+    start_console_keeper();
     export_lan_host();
 
     // Keep the previous run's evidence before truncating anything.

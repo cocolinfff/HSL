@@ -46,12 +46,15 @@ stdout.log / stderr.log / crash.txt   evidence channels (native host)
 
 ## Screens
 
-* `pages/Launcher` — instance list, launch, import, logs, new instance.
+* `pages/Launcher` — single-screen PC workbench: instance sidebar, inline runtime
+  pack switcher, game body selector, render scale / LAN host / console config,
+  mod checklist & importer, readiness indicators, and launch dock.
 * `pages/Import` — pick a game folder (folder picker), a `.zip` (system zlib), or
   type a path; scans for `SlayTheSpire2.pck` (+ optional managed assemblies),
-  copies into `versions/`, then creates a default instance.
-* `pages/InstanceEdit` — name, version, render scale, LAN host, mod files,
-  delete.
+  copies into `games/`, then creates a default instance.
+* `pages/Runtime` — download/import/delete runtime packs (`runtime-*.zip`).
+* `pages/Settings` — secondary menu for storage permissions, `:game` PCK cache
+  warm/clear, LAN TCP 48700 status, launcher preferences, version cleanup, and about.
 * `pages/Logs` — `crash.txt` / `stderr.log` / `stdout.log` (+ `.prev`).
 * `pages/Game` — the XComponent + engine input bridge, unchanged from the
   validated host (`build/host/entry/src/main/ets/pages/Index.ets`).

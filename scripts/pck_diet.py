@@ -44,8 +44,10 @@ GODOT_VER = (4, 5, 1)
 
 DROP_FONT = ("CJKjp", "CJKtc", "Gyeonggi", "SourceHanSerifTC")
 KEEP_LOCALES = {"eng", "zhs"}
-DROP_PATH_PARTS = ("RiderTestRunner", "debug_audio/")
-DROP_NAME_PARTS = ("character_icon_deprecated", "test_subject", "boot_sequence")
+# debug_audio is still referenced by the main-menu logo animation and the dev
+# console; test_subject by run history. Both are small — keep them.
+DROP_PATH_PARTS = ("RiderTestRunner",)
+DROP_NAME_PARTS = ("character_icon_deprecated", "boot_sequence")
 
 
 def align4(n: int) -> int:
@@ -85,7 +87,54 @@ def read_ctex_header(f, base: int, e) -> tuple[int, int, int]:
     return w, h, datafmt
 
 
-def plan(entries, f, base):
+def _text(f, base, e) -> str:
+    f.seek(base + e["off"])
+    return f.read(e["size"]).decode("utf-8", "replace")
+
+
+def atlas_images(entries, f, base) -> set:
+    """Texture basenames whose pixels are addressed by region/atlas metadata.
+
+    Resizing these changes the pixel grid under Spine .atlas, TexturePacker
+    .tpsheet and AtlasTexture.region, which shows up as tiled/wrapped garbage.
+    """
+    import re
+    unsafe = set()
+    for e in entries:
+        p = e["path"]
+        if p.endswith((".atlas", ".spatlas")):
+            txt = _text(f, base, e)
+            if p.endswith(".spatlas"):
+                # Godot stores Spine's atlas text as {"atlas_data": "..."}.
+                try:
+                    txt = json.loads(txt).get("atlas_data", "")
+                except Exception:
+                    txt = ""
+            for line in txt.splitlines():
+                line = line.strip()
+                if line.lower().endswith((".png", ".jpg", ".webp")) and ":" not in line:
+                    unsafe.add(line.split("/")[-1])
+        elif p.endswith(".tpsheet"):
+            for m in re.finditer(r"[\w\-./]+\.(?:png|jpg)", _text(f, base, e)):
+                unsafe.add(m.group().split("/")[-1])
+    for e in entries:
+        p = e["path"]
+        if not p.endswith((".tscn", ".tres")):
+            continue
+        txt = _text(f, base, e)
+        if "AtlasTexture" not in txt:
+            continue
+        ids = {}
+        for m in re.finditer(r'\[ext_resource[^\]]*?path="([^"]+)"[^\]]*?id="([^"]+)"', txt):
+            ids[m.group(2)] = m.group(1)
+        for m in re.finditer(r'AtlasTexture[\s\S]{0,400}?atlas\s*=\s*ExtResource\("([^"]+)"\)', txt):
+            path = ids.get(m.group(1), "")
+            if path:
+                unsafe.add(path.split("/")[-1])
+    return unsafe
+
+
+def plan(entries, f, base, unsafe):
     drops = set()
     jobs = []
     for i, e in enumerate(entries):
@@ -94,8 +143,11 @@ def plan(entries, f, base):
         drop = False
         if p.endswith(".fontdata") and any(k in p for k in DROP_FONT):
             drop = True
-        if p.startswith("localization/") and p.split("/")[1] not in KEEP_LOCALES:
-            drop = True
+        if p.startswith("localization/"):
+            seg = p.split("/")
+            # localization/completion.json is shared by every language.
+            if len(seg) >= 3 and seg[1] not in KEEP_LOCALES:
+                drop = True
         if p.endswith(".md") or any(part in p for part in DROP_PATH_PARTS):
             drop = True
         if any(k in name for k in DROP_NAME_PARTS):
@@ -104,10 +156,10 @@ def plan(entries, f, base):
             w, h, datafmt = read_ctex_header(f, base, e)
             if w > 0:
                 mx = max(w, h)
-                if mx >= 3000:
-                    jobs.append({"i": i, "path": p, "w": w, "h": h,
-                                 "max_side": 2560, "fmt": 8})
-                elif mx < 256:
+                # Never resize: atlases and region-based resources address
+                # pixels by coordinate, so even "safe looking" images can be
+                # shared. Native-resolution ASTC is the GPU win; size is secondary.
+                if mx < 256:
                     jobs.append({"i": i, "path": p, "w": w, "h": h,
                                  "max_side": 0, "fmt": 4})
                 else:
@@ -255,7 +307,9 @@ def main() -> int:
     t0 = time.time()
     f, hdr, entries = read_pck(args.pck)
     print(f"  source {args.pck}  {sum(e['size'] for e in entries)/2**30:.2f} GiB  {len(entries)} entries")
-    drops, jobs = plan(entries, f, hdr["file_base"])
+    unsafe = atlas_images(entries, f, hdr["file_base"])
+    print(f"  atlas/region textures (no resize): {len(unsafe)}")
+    drops, jobs = plan(entries, f, hdr["file_base"], unsafe)
     print(f"  drop {len(drops)} entries ({sum(entries[i]['size'] for i in drops)/2**20:.1f} MiB)")
     print(f"  textures to encode {len(jobs)}  estimated {estimate(jobs)/2**20:.1f} MiB")
     if args.dry_run:

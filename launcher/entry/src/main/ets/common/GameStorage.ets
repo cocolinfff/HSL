@@ -15,6 +15,7 @@ export const DOWNLOAD_PERM: Permissions = 'ohos.permission.READ_WRITE_DOWNLOAD_D
 
 let ROOT: string = '';
 let PUBLIC: boolean = false;
+let HAS_PERMISSION: boolean = false;
 
 export function initStorage(ctx: common.UIAbilityContext): string {
   let dl: string = '';
@@ -46,35 +47,178 @@ export function isPublic(): boolean {
   return PUBLIC;
 }
 
+export function hasDownloadPermission(): boolean {
+  return HAS_PERMISSION;
+}
+
+export function checkDownloadPermission(ctx: common.UIAbilityContext): boolean {
+  try {
+    const at = abilityAccessCtrl.createAtManager();
+    const token = ctx.applicationInfo.accessTokenId;
+    const status = at.checkAccessTokenSync(token, DOWNLOAD_PERM);
+    HAS_PERMISSION = (status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED);
+    return HAS_PERMISSION;
+  } catch (e) {
+    HAS_PERMISSION = false;
+    return false;
+  }
+}
+
 export async function requestDownloadPermission(ctx: common.UIAbilityContext): Promise<boolean> {
   try {
     const at = abilityAccessCtrl.createAtManager();
     const token = ctx.applicationInfo.accessTokenId;
     const status = at.checkAccessTokenSync(token, DOWNLOAD_PERM);
     if (status === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+      HAS_PERMISSION = true;
       return true;
     }
     const res = await at.requestPermissionsFromUser(ctx, [DOWNLOAD_PERM]);
     const ok = res.authResults.length > 0 && res.authResults[0] === 0;
+    HAS_PERMISSION = ok;
     hilog.info(DOMAIN, TAG, 'READ_WRITE_DOWNLOAD_DIRECTORY granted=%{public}s', ok ? 'yes' : 'no');
     return ok;
   } catch (e) {
     hilog.error(DOMAIN, TAG, 'permission request failed: %{public}s', JSON.stringify(e));
+    HAS_PERMISSION = false;
     return false;
   }
 }
 
-
 // The :game process can open /data/storage/el2/base/files but not the public
 // Download mount, so the shell keeps a cached copy there for the engine. The
 // canonical user file stays in Download/HSL.
-export const GAME_CACHE: string = '/data/storage/el2/base/files/games/dev/game.pck';
+export const GAME_CACHE_DIR: string = '/data/storage/el2/base/files/games/dev';
+export const GAME_CACHE: string = GAME_CACHE_DIR + '/game.pck';
+const GAME_CACHE_MARKER: string = GAME_CACHE_DIR + '/.version';
+
 // The engine mounts <main pack dir>/mods/*.pck; the :game process can read the
 // app-level sandbox but not the public Download mount, so mirror the selected
 // instance's mods next to the cached PCK.
 export const MODS_CACHE: string = '/data/storage/el2/base/files/mods';
 
-export function publishMods(instanceId: string): number {
+export interface CacheStatus {
+  exists: boolean;
+  size: number;
+  path: string;
+  versionId: string;
+}
+
+function readMarker(): string {
+  try {
+    return fs.readTextSync(GAME_CACHE_MARKER).trim();
+  } catch (e) {
+    return '';
+  }
+}
+
+function writeMarker(value: string): void {
+  try {
+    fs.mkdirSync(GAME_CACHE_DIR, true);
+    const f = fs.openSync(GAME_CACHE_MARKER,
+      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, value);
+    } finally {
+      fs.closeSync(f.fd);
+    }
+  } catch (e) {
+  }
+}
+
+export function getCacheStatus(): CacheStatus {
+  let exists: boolean = false;
+  let size: number = 0;
+  try {
+    size = fs.statSync(GAME_CACHE).size;
+    exists = size > 0;
+  } catch (e) {
+  }
+  const marker: string = readMarker();
+  const sep: number = marker.indexOf(':');
+  const vid: string = sep >= 0 ? marker.substring(0, sep) : '';
+  return {
+    exists: exists,
+    size: size,
+    path: GAME_CACHE,
+    versionId: vid
+  };
+}
+
+export function clearGameCache(): boolean {
+  let removed: boolean = false;
+  try {
+    fs.unlinkSync(GAME_CACHE);
+    removed = true;
+  } catch (e) {
+  }
+  try {
+    fs.unlinkSync(GAME_CACHE_MARKER);
+  } catch (e) {
+  }
+  return removed;
+}
+
+export function isCacheSyncedFor(srcPck: string, versionId: string): boolean {
+  if (srcPck.length === 0) {
+    return false;
+  }
+  try {
+    const sSize: number = fs.statSync(srcPck).size;
+    const cSize: number = fs.statSync(GAME_CACHE).size;
+    if (sSize <= 0 || cSize !== sSize) {
+      return false;
+    }
+    const marker: string = readMarker();
+    if (marker.length === 0) {
+      // Legacy cache created without marker: treat matching size as valid when
+      // versionId is 'dev' or unspecified, otherwise verify marker matches.
+      return versionId === 'dev' || versionId.length === 0;
+    }
+    return marker === (versionId + ':' + sSize.toString());
+  } catch (e) {
+    return false;
+  }
+}
+
+export async function ensureGameCacheFor(srcPck: string, versionId: string,
+  onStep?: (msg: string) => void): Promise<boolean> {
+  try {
+    if (srcPck.length === 0) {
+      return false;
+    }
+    const sSize: number = fs.statSync(srcPck).size;
+    if (sSize <= 0) {
+      return false;
+    }
+    if (srcPck === GAME_CACHE) {
+      writeMarker(versionId + ':' + sSize.toString());
+      return true;
+    }
+    if (isCacheSyncedFor(srcPck, versionId)) {
+      hilog.info(DOMAIN, TAG, 'cache hit for %{public}s', versionId);
+      return true;
+    }
+    try {
+      fs.mkdirSync(GAME_CACHE_DIR, true);
+    } catch (e) {
+    }
+    if (onStep !== undefined) {
+      onStep('同步游戏缓存 ' + (sSize / 1e9).toFixed(2) + ' GB…');
+    }
+    hilog.info(DOMAIN, TAG, 'caching %{public}s (%{public}d bytes) -> %{public}s',
+      srcPck, sSize, GAME_CACHE);
+    await fs.copyFile(srcPck, GAME_CACHE);
+    writeMarker(versionId + ':' + sSize.toString());
+    hilog.info(DOMAIN, TAG, 'cache done');
+    return true;
+  } catch (e) {
+    hilog.error(DOMAIN, TAG, 'cache failed: %{public}s', JSON.stringify(e));
+    return false;
+  }
+}
+
+export function publishMods(instanceId: string, enabledMods?: string[]): number {
   const src: string = storageRoot() + '/instances/' + instanceId + '/mods';
   try {
     fs.mkdirSync(MODS_CACHE, true);
@@ -90,12 +234,33 @@ export function publishMods(instanceId: string): number {
     }
   } catch (e) {
   }
+
+  let allowAll: boolean = enabledMods === undefined;
+  const allowed: string[] = [];
+  if (enabledMods !== undefined) {
+    for (let i = 0; i < enabledMods.length; i++) {
+      const m: string = enabledMods[i];
+      if (!allowed.includes(m)) {
+        allowed.push(m);
+      }
+      if (m.endsWith('.pck')) {
+        const sidecar: string = m.substring(0, m.length - 4) + '.json';
+        if (!allowed.includes(sidecar)) {
+          allowed.push(sidecar);
+        }
+      }
+    }
+  }
+
   let n: number = 0;
   try {
     const names: string[] = fs.listFileSync(src);
     for (let i = 0; i < names.length; i++) {
       const name: string = names[i];
       if (!name.endsWith('.pck') && !name.endsWith('.json')) {
+        continue;
+      }
+      if (!allowAll && !allowed.includes(name)) {
         continue;
       }
       fs.copyFileSync(src + '/' + name, MODS_CACHE + '/' + name);
@@ -107,7 +272,6 @@ export function publishMods(instanceId: string): number {
   return n;
 }
 
-
 export async function ensureGameCache(): Promise<boolean> {
   try {
     const candidates: string[] = [
@@ -115,34 +279,19 @@ export async function ensureGameCache(): Promise<boolean> {
       storageRoot() + '/active/game.pck'
     ];
     let src: string = '';
-    let sSize: number = 0;
     for (let i = 0; i < candidates.length; i++) {
       try {
-        sSize = fs.statSync(candidates[i]).size;
-        src = candidates[i];
-        break;
+        if (fs.statSync(candidates[i]).size > 0) {
+          src = candidates[i];
+          break;
+        }
       } catch (e) {
       }
     }
-    hilog.info(DOMAIN, TAG, 'cache probe: src=%{public}s size=%{public}d', src, sSize);
     if (src.length === 0) {
       return false;
     }
-    let cSize: number = 0;
-    try {
-      cSize = fs.statSync(GAME_CACHE).size;
-    } catch (e) {
-    }
-    if (cSize === sSize) {
-      hilog.info(DOMAIN, TAG, 'cache hit');
-      return true;
-    }
-    const dir: string = '/data/storage/el2/base/files/games/dev';
-    try { fs.mkdirSync(dir, true); } catch (e) { }
-    hilog.info(DOMAIN, TAG, 'caching game.pck (%{public}d bytes) -> %{public}s', sSize, GAME_CACHE);
-    await fs.copyFile(src, GAME_CACHE);
-    hilog.info(DOMAIN, TAG, 'cache done');
-    return true;
+    return await ensureGameCacheFor(src, 'dev');
   } catch (e) {
     hilog.error(DOMAIN, TAG, 'cache failed: %{public}s', JSON.stringify(e));
     return false;

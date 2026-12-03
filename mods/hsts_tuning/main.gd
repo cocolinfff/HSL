@@ -244,7 +244,7 @@ func _mp_host_value() -> String:
 #
 # The console then toggles with the ` key: host/overrides ... Index.ets maps
 # KEYCODE_GRAVE to Key::QUOTELEFT, which is what the game listens for.
-const DEFAULT_CONSOLE := true
+const DEFAULT_CONSOLE := false
 
 var _full_console := DEFAULT_CONSOLE
 var _console_done := false
