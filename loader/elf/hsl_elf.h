@@ -30,7 +30,17 @@ struct LoadedObject {
     void *handle = nullptr;
 };
 
+// Directories searched (after the requesting object's own directory) for
+// DT_NEEDED sonames that the platform does not provide.
+void add_search_dir(const char *dir);
+
 LoadedObject *load(const char *path, std::string *err);
+
+// Batch loading: map and parse every object first, then relocate. Needed when
+// libraries reference each other's symbols (the engine and its GDExtensions do),
+// because eager relocation would see them as undefined.
+void begin_batch();
+void end_batch(std::string *err);
 void *lookup(LoadedObject *obj, const char *name);
 size_t count();
 

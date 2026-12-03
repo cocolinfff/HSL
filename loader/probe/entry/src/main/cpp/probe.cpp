@@ -279,6 +279,84 @@ int probe_dlopen_from_files() {
     return 1;
 }
 
+// 1c. Runtime-pack path: map a library that lives in the app sandbox with the
+// in-tree loader, which is what the release architecture depends on.
+void probe_runtime_pack() {
+    const std::string libs = g_files_dir + "/rp/libs";
+    mkdirs(libs);
+    const char *names[] = {"libgodot.so", "libfmod.so", "libfmodstudio.so",
+                           "libspine_godot.android.template_release.arm64.so",
+                           "libGodotFmod.android.template_release.arm64.so",
+                           "libtlsprobe.so", "libc++_shared.so"};
+    for (const char *name : names) {
+        std::string src = std::string("/data/storage/el1/bundle/libs/arm64/") + name;
+        std::string dst = libs + "/" + name;
+        struct stat st {};
+        if (stat(dst.c_str(), &st) == 0) {
+            continue;
+        }
+        FILE *in = fopen(src.c_str(), "rb");
+        if (in == nullptr) {
+            plog("[rp] missing %s", src.c_str());
+            continue;
+        }
+        FILE *out = fopen(dst.c_str(), "wb");
+        if (out == nullptr) {
+            fclose(in);
+            plog("[rp] cannot write %s", dst.c_str());
+            continue;
+        }
+        char buf[1 << 16];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+            fwrite(buf, 1, n, out);
+        }
+        fclose(in);
+        fclose(out);
+    }
+    hsl_elf::add_search_dir(libs.c_str());
+    std::string err;
+
+    // Batch mode: map+register everything, then relocate with the full symbol
+    // set, then run initialisers in dependency order.
+    hsl_elf::begin_batch();
+    std::string cxxerr;
+    hsl_elf::LoadedObject *cxx = hsl_elf::load((libs + "/libc++_shared.so").c_str(), &cxxerr);
+    hsl_elf::LoadedObject *godot = hsl_elf::load((libs + "/libgodot.so").c_str(), &cxxerr);
+    hsl_elf::LoadedObject *spine = hsl_elf::load(
+        (libs + "/libspine_godot.android.template_release.arm64.so").c_str(), &cxxerr);
+    hsl_elf::LoadedObject *tls = hsl_elf::load((libs + "/libtlsprobe.so").c_str(), &cxxerr);
+    std::string batcherr;
+    hsl_elf::end_batch(&batcherr);
+
+    plog("[rp] batch done: cxx=%p godot=%p spine=%p tls=%p err=%s",
+         cxx, godot, spine, tls, batcherr.empty() ? "-" : batcherr.c_str());
+    if (godot != nullptr) {
+        plog("[rp] libgodot unresolved=%d unsupported=%d span=%.1f MB",
+             godot->unresolved, godot->unsupported_relocs, godot->span / 1e6);
+    }
+    if (spine != nullptr) {
+        plog("[rp] libspine unresolved=%d unsupported=%d", spine->unresolved,
+             spine->unsupported_relocs);
+    }
+    if (tls != nullptr) {
+        auto bump = (int (*)(int))hsl_elf::lookup(tls, "hsl_tls_bump");
+        plog("[rp] libtlsprobe unresolved=%d bump=%d-%d", tls->unresolved,
+             bump ? bump(3) : -1, bump ? bump(2) : -1);
+    }
+    // The real target; only present when the engine libs are staged.
+    err.clear();
+    hsl_elf::LoadedObject *o = hsl_elf::load((libs + "/libgodot.so").c_str(), &err);
+    if (o == nullptr) {
+        plog("[rp] libgodot load FAILED: %s", err.c_str());
+        return;
+    }
+    plog("[rp] libgodot loaded: unresolved=%d unsupported=%d span=%.1f MB",
+         o->unresolved, o->unsupported_relocs, o->span / 1e6);
+    void *sym = hsl_elf::lookup(o, "godotsharp_printerr");
+    plog("[rp] lookup godotsharp_printerr -> %p", sym);
+}
+
 // 1b. Load the same DSO with the in-tree loader (runtime-pack path).
 int probe_custom_loader() {
     std::string p = g_files_dir + "/shlib/testshim.so";
@@ -708,6 +786,9 @@ int run_probe(NativeResourceManager *rm) {
         plog("[elf] selftest skipped");
     }
     probe_execmem();
+    if (getenv("HSL_TEST_RP") != nullptr) {
+        probe_runtime_pack();
+    }
 
     // Everything below runs inside CoreCLR; optionally under a syscall tracer.
     const char *trace_log = getenv("HSL_TRACE_SYSCALL");

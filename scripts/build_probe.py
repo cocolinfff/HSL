@@ -162,6 +162,21 @@ def stage_libs() -> None:
         src = native / name
         if src.is_file():
             copy_if_different(src, libs / name)
+    # Loader test payloads: a real GDExtension-shaped library and a tiny TLS
+    # probe, so the runtime-pack path can be exercised without shipping 220 MB.
+    extra = [
+        (env.BUILD / "hap-payload" / "libspine_godot.android.template_release.arm64.so",
+         "libspine_godot.android.template_release.arm64.so"),
+        (env.HSL / "loader" / "probe" / "prebuilt" / "libtlsprobe.so", "libtlsprobe.so"),
+        (env.BUILD / "syslibs" / "libc++_shared.so", "libc++_shared.so"),
+        # Engine image: only needed to prove the loader can map it; skipped when
+        # the payload has not been staged (keep the probe small by default).
+        (env.PAYLOAD / "libgodot.so", "libgodot.so"),
+    ]
+    for src, name in extra:
+        if src.is_file():
+            copy_if_different(src, libs / name)
+
     for so in (env.HSL_BUILD / "shim").glob("*.so*"):
         if so.is_file() and so.suffix in (".so", ".1", ".6"):
             copy_if_different(so, libs / so.name)
