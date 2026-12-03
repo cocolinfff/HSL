@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HDC = Path(r"D:\py\Hunciv\sdk\ohos\23\toolchains\hdc.exe")
 LOCK = ROOT / "sts2.lock.json"
 
-# Endpoint from the lock file (192.168.31.138:40483, direct LAN) -- the
+# Endpoint from the lock file (<device-ip>:40483, direct LAN) -- the
 # wireless default. The device also answers on its EasyTier address; the direct
 # LAN is preferred because it costs the CPU no relay work.
 def default_endpoint() -> str:

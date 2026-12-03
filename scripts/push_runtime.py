@@ -3,7 +3,7 @@
 
 No UI on the device by design; this is the dev loop:
     1. install/start the shell HAP
-    2. py -3 -I HSL/scripts/push_runtime.py --host 192.168.31.138 --file build/hsl/runtime-pack/runtime-sts2-dev.zip
+    2. py -3 -I HSL/scripts/push_runtime.py --host <device-ip> --file build/hsl/runtime-pack/runtime-sts2-dev.zip
     3. the shell verifies and publishes it under files/runtime/<id>/ (watch HSLRuntime / HSLLanInbox in hilog)
 
 Wire format: b"HSL1 <name> <size>\\n" + raw bytes.
@@ -20,11 +20,17 @@ from pathlib import Path
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default=os.environ.get("HSTS_DEVICE_HOST", "192.168.31.138"))
+    ap.add_argument("--host", default=os.environ.get("HSTS_DEVICE_HOST", os.environ.get("HSL_DEVICE_HOST", "")))
     ap.add_argument("--port", type=int, default=48700)
     ap.add_argument("--file", type=Path, required=True)
     ap.add_argument("--timeout", type=float, default=600.0)
     args = ap.parse_args()
+
+    if not args.host:
+        sys.exit(
+            "!! no device host given: pass --host <device-ip> "
+            "or set HSTS_DEVICE_HOST / HSL_DEVICE_HOST"
+        )
 
     f = args.file
     if not f.is_file():

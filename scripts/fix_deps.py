@@ -6,7 +6,7 @@ resolve `coreclr.dll`/`hostpolicy.dll` and fails with `CoreClrResolveFailure`
 (0x80008087). We rebuild the same file for `linux-musl-arm64`, taking the
 runtime-pack section from the CoreCLR build we ship:
 
-    py -3 -I scripts/fix_deps.py          # → build/hsl/dotnet/sts2.deps.json
+    py -3 -I scripts/fix_deps.py          # -> build/hsl/dotnet/sts2.deps.json
 
 Run it after `stage_dotnet.py` (which wipes the output directory).
 """
@@ -21,6 +21,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _hsl_env as env  # noqa: E402
 
 RID = "linux-musl-arm64"
+
+# Native assets of the runtime pack that OHOS cannot load, so they are removed
+# from the deps file even when a staged copy exists:
+#   libcoreclrtraceptprovider.so -> needs liblttng-ust.so.0, no Bionic port exists,
+#     and only the (disabled) diagnostics server ever dlopen()s it.
+DROP_NATIVES = {"libcoreclrtraceptprovider.so", "createdump"}
 
 
 def main() -> int:
@@ -67,6 +73,9 @@ def main() -> int:
         return keep, missing
 
     runtime_pack = {"runtime": dict(fx_entry.get("runtime", {})), "native": dict(fx_entry.get("native", {}))}
+    for name in list(runtime_pack["native"]):
+        if name in DROP_NATIVES:
+            del runtime_pack["native"][name]
     missing_all: list[str] = []
     runtime_pack["runtime"], m = filter_existing(runtime_pack["runtime"], checks)
     missing_all += m

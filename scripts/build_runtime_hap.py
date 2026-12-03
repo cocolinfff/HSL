@@ -6,13 +6,21 @@ and loaded by the system linker, so no CFI-shadow/custom-loader workarounds are
 needed. Channels differ only in bundle name, payload and versionCode:
 
     py -3 -I scripts/build_runtime_hap.py --channel aot
-    py -3 -I scripts/build_runtime_hap.py --channel coreclr   # later
+    py -3 -I scripts/build_runtime_hap.py --channel coreclr
 
-Output: build/hsl/runtime/<channel>/hsl-runtime-<channel>-unsigned.hap
+For `coreclr` the staged `build/hsl/dotnet/` directory is copied verbatim into
+`entry/libs/arm64-v8a/` (managed assemblies *and* the already DT_NEEDED-patched
+natives) and every shared object in that directory is re-checked for
+`libc.musl-aarch64.so.1` / RPATH before hvigor runs. Nothing is ever copied from
+`build/hsl/runtime/native/` on top of it - that copy is what silently restored
+the musl soname.
+
+Output: build/hsl/runtime-app/<channel>/hsl-runtime-<channel>-unsigned.hap
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -23,9 +31,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _hsl_env as env  # noqa: E402
+import _hslbin as binlib  # noqa: E402
 
 PROJECT = env.HSL / "runtime-host"
 OUT = env.HSL_BUILD / "runtime-app"
+RAWFILE = PROJECT / "entry" / "src" / "main" / "resources" / "rawfile"
 
 # Engine libraries staged into the HAP: they are loaded by the system linker or
 # by the engine's own dlopen from the HAP libs directory.
@@ -38,22 +48,37 @@ ENGINE_LIBS = [
     "sts2.so",
 ]
 
+# Every native .NET library the coreclr channel loads. They are NOT copied from
+# the payload/runtime dirs: the only source is the staged build/hsl/dotnet
+# directory, whose `*.so*` all went through the DT_NEEDED rewrite in
+# stage_dotnet.py. Copying the unpatched originals over them is exactly the bug
+# that made every libcoreclr dlopen fail.
+DOTNET_LIBS = [
+    "libhostfxr.so", "libhostpolicy.so", "libcoreclr.so", "libclrjit.so",
+    "libclrgc.so", "libclrgcexp.so", "libmscordaccore.so", "libmscordbi.so",
+    "libSystem.Native.so", "libSystem.IO.Compression.Native.so",
+    "libSystem.Net.Security.Native.so",
+    "libSystem.Security.Cryptography.Native.OpenSsl.so",
+    # The crypto shim dlopens these by soname; without an OpenSSL 3 pair it
+    # aborts with "No usable version of libssl was found".
+    "libcrypto.so.3", "libssl.so.3",
+    "libSystem.Globalization.Native.so",
+    # MonoMod/Harmony exception helper, extracted from 0Harmony.dll by stage_dotnet.
+    "libmm_exhelper.so",
+    "libstdc++.so.6", "libgcc_s.so.1",
+]
+# libcoreclrtraceptprovider.so is deliberately not shipped: it needs
+# liblttng-ust.so.0, which has no Bionic port, and only the diagnostics server
+# loads it (DOTNET_EnableDiagnostics=0).
+DOTNET_SKIP = {"libcoreclrtraceptprovider.so"}
+
 CHANNELS = {
-    # channel: (bundle suffix, extra native libs)
-    "aot": ("aot", []),
+    # channel: (bundle suffix, ships the managed .NET payload)
+    "aot": ("aot", False),
     # Every .NET native goes into the HAP libs directory: OHOS only lets an app
     # dlopen from its own libs dir (or system dirs), never from its data dir.
-    "coreclr": ("coreclr", [
-        "libhostfxr.so", "libhostpolicy.so", "libcoreclr.so", "libclrjit.so",
-        "libclrgc.so", "libclrgcexp.so", "libmscordaccore.so", "libmscordbi.so",
-        "libcoreclrtraceptprovider.so",
-        "libSystem.Native.so", "libSystem.IO.Compression.Native.so",
-        "libSystem.Net.Security.Native.so",
-        "libSystem.Security.Cryptography.Native.OpenSsl.so",
-        "libSystem.Globalization.Native.so",
-        "libstdc++.so.6", "libgcc_s.so.1",
-    ]),
-    "beta": ("beta", []),
+    "coreclr": ("coreclr", True),
+    "beta": ("beta", True),
 }
 
 
@@ -68,10 +93,37 @@ def run(cmd: list[str], cwd: Path | None = None, env_extra: dict | None = None) 
 
 
 def copy_if_different(src: Path, dst: Path) -> None:
-    if dst.is_file() and dst.stat().st_size == src.stat().st_size:
-        return
+    """Copy unless the destination already has identical *content*.
+
+    The DT_NEEDED rewrite in stage_dotnet.py edits `.dynstr` in place, so a
+    patched and an unpatched library have exactly the same size - comparing
+    `st_size` alone silently keeps the stale copy in the HAP.
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_file() and dst.stat().st_size == src.stat().st_size:
+        if sha256_file(dst) == sha256_file(src):
+            return
     shutil.copyfile(src, dst)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_native_payload(libs: Path) -> None:
+    """Last gate before hvigor: no HAP lib may still need musl or a stray RPATH."""
+    problems: list[str] = []
+    for so in binlib.so_files(libs):
+        bad, notes = binlib.elf_gate_file(so)
+        problems += bad
+        for note in notes:
+            print(f"  -- {note}")
+    if problems:
+        sys.exit("!! unshippable native libs:\n   " + "\n   ".join(problems))
 
 
 def bump(channel: str) -> int:
@@ -85,7 +137,7 @@ def bump(channel: str) -> int:
 
 
 def prepare(channel: str, version_code: int) -> None:
-    suffix = CHANNELS[channel][0]
+    suffix, _wants_dotnet = CHANNELS[channel]
     bundle = f"{env.BUNDLE_LAUNCHER}.runtime.{suffix}"
 
     # hvigor scaffolding from the shared template.
@@ -116,14 +168,15 @@ def prepare(channel: str, version_code: int) -> None:
     app.write_text(s, encoding="utf-8")
     print(f"  bundle={bundle} versionCode={version_code}")
 
-    # Engine libs (and the payload) live in the module's libs directory.
+    # Engine libs live in the module's libs directory. Only ENGINE_LIBS here:
+    # the .NET natives come from build/hsl/dotnet in stage_dotnet_payload(), so
+    # nothing can overwrite their DT_NEEDED rewrite with an unpatched original.
     libs = PROJECT / "entry" / "libs" / "arm64-v8a"
     if libs.is_dir():
         shutil.rmtree(libs)
     libs.mkdir(parents=True)
-    names = list(ENGINE_LIBS) + CHANNELS[channel][1]
     total = 0
-    for name in names:
+    for name in ENGINE_LIBS:
         src = env.PAYLOAD / name
         if not src.is_file():
             src = env.RUNTIME / "native" / name
@@ -135,39 +188,52 @@ def prepare(channel: str, version_code: int) -> None:
     print(f"  libs: {len(list(libs.iterdir()))} files, {total / 1e6:.1f} MB")
 
 
+def purge_stale_rawfile() -> None:
+    """Drop the payload leftovers older builds unpacked into rawfile/.
+
+    The coreclr payload ships in libs/ now (hsl_extract_dotnet() is gone), so a
+    stale resources/rawfile/dotnet tree or its `dotnet.version` marker would
+    only bloat the HAP and confuse the next reader.
+    """
+    raw = RAWFILE / "dotnet"
+    if raw.is_dir():
+        shutil.rmtree(raw)
+        print(f"  removed stale {raw.relative_to(PROJECT)}")
+    marker = RAWFILE / "dotnet.version"
+    if marker.is_file():
+        marker.unlink()
+        print(f"  removed stale {marker.relative_to(PROJECT)}")
+
+
 def stage_dotnet_payload(channel: str, libs: Path) -> None:
     """Ship the whole self-contained .NET layout in the HAP libs directory.
 
     OHOS only lets an app dlopen from its own libs dir, and hostfxr expects the
     runtime next to the app assembly, so managed dlls and native libs must share
-    that directory.
+    that directory. `build/hsl/dotnet` is the single source of truth: its .so
+    files already carry the DT_NEEDED rewrite, so nothing else may be copied
+    over them here.
     """
-    raw = PROJECT / "entry" / "src" / "main" / "resources" / "rawfile" / "dotnet"
-    if raw.is_dir():
-        shutil.rmtree(raw)
-    if channel not in ("coreclr", "beta"):
+    purge_stale_rawfile()
+    _suffix, wants_dotnet = CHANNELS[channel]
+    if not wants_dotnet:
         return
     src = env.HSL_BUILD / "dotnet"
     if not src.is_dir():
         sys.exit("!! build/hsl/dotnet missing; run scripts/stage_dotnet.py first")
-    native = env.HSL_BUILD / "runtime" / "native"
-    total = 0
-    count = 0
+    total = count = 0
     for f in sorted(src.iterdir()):
-        if not f.is_file():
+        if not f.is_file() or f.name in DOTNET_SKIP:
             continue
-        shutil.copyfile(f, libs / f.name)
-        total += f.stat().st_size
-        count += 1
-    # Native .NET runtime goes to the same directory for the same reason.
-    for f in sorted(native.glob("*.so*")):
-        dst = libs / f.name
-        if dst.is_file():
-            continue
-        shutil.copyfile(f, dst)
+        copy_if_different(f, libs / f.name)
         total += f.stat().st_size
         count += 1
     print(f"  dotnet payload: {count} files, {total / 1e6:.1f} MB -> libs/arm64")
+
+    missing = [n for n in DOTNET_LIBS if not (libs / n).is_file()]
+    if missing:
+        sys.exit("!! staged dotnet payload lacks " + ", ".join(missing)
+                 + "; re-run scripts/stage_dotnet.py")
 
 
 def build(store_dir: Path | None) -> Path:
@@ -196,7 +262,9 @@ def main() -> int:
 
     code = bump(args.channel)
     prepare(args.channel, code)
-    stage_dotnet_payload(args.channel, PROJECT / "entry" / "libs" / "arm64-v8a")
+    libs = PROJECT / "entry" / "libs" / "arm64-v8a"
+    stage_dotnet_payload(args.channel, libs)
+    verify_native_payload(libs)
     hap = build(args.store_dir)
     target_dir = OUT / args.channel
     target_dir.mkdir(parents=True, exist_ok=True)
