@@ -1,172 +1,128 @@
-# HSL — Slay the Spire 2 for HarmonyOS PC
+<div align="center">
 
-在 HarmonyOS PC（ARM64，已实测 MateBook Pro S / Maleoon 935）上运行《杀戮尖塔 2》：
-一个 **3.3 MB** 的 ArkTS 启动器 HAP + **可导入的运行时 HAP**（引擎 + .NET 9 + 游戏载荷），
-游戏 PCK 原样零拷贝使用。仓库只放 HSL 自己的代码；游戏数据、引擎二进制、SDK 与签名
-材料都不入库。
+<img src="launcher/AppScope/resources/base/media/app_icon.png" alt="HSL Logo" width="112" />
 
-**当前状态：可玩。** 原版 / diet PCK 进主菜单进局稳定 60 FPS，Spine 动画与 FMOD 音频
-正常，**C# / Harmony DLL mod 已真机验证**（BaseLib `287/287` 补丁成功、RitsuLib、
-随机数预测 RandomForeseer 四个 mod 同时加载）。
+# HSL
+
+**《杀戮尖塔 2》（Slay the Spire 2）HarmonyOS PC 原生启动器与运行时**
+
+[![HarmonyOS PC](https://img.shields.io/badge/HarmonyOS%20PC-ARM64%20%7C%20API%2023%2B-0A59F7?style=flat-square)](https://github.com/cocolinfff/HSL)
+[![GitHub Release](https://img.shields.io/github/v/release/cocolinfff/HSL?include_prereleases&style=flat-square&label=Releases)](https://github.com/cocolinfff/HSL/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)](LICENSE)
+
+非模拟器、非云串流，在 HarmonyOS PC 上原生 60 FPS 畅玩《杀戮尖塔 2》，完整支持 Spine 动画、FMOD 音频、C# / Harmony 模组与 Steam 好友联机。
+
+[实机画面](#实机画面) · [核心亮点](#核心亮点) · [三步开玩](#快速上手三步开玩) · [联机与 Mod](#联机与-mod-使用提示) · [开发者文档](#开发者与进阶文档)
+
+<br />
+
+<img src="docs/assets/launcher.jpg" alt="HSL 启动器主界面" width="880" />
+
+<sub>HSL 启动器：双运行时频道切换、游戏包管理、渲染倍率调节与 Mod 一键启停</sub>
+
+</div>
 
 ---
 
-## 1. 架构（方案 2：启动器 + 独立运行时 App）
+## 实机画面
 
-```
-                 ┌──────────────────────────────┐
-  用户点击 ──────▶│  hsl 启动器 HAP (3.3 MB)      │  ArkTS 壳 + :game 进程
-                 │  loader/elf (hsl_elf)         │  下载 / 导入 / 局域网推送 pack
-                 └───────────┬──────────────────┘
-                             │ 启动（bundle + aa start 参数）
-             ┌───────────────┴────────────────┐
-             ▼                                ▼
-  ┌───────────────────────┐        ┌──────────────────────────────┐
-  │ AOT 运行时 HAP         │        │ CoreCLR 运行时 HAP (beta)     │
-  │ sts2.so (NativeAOT)    │        │ libcoreclr + libhostfxr + BCL │
-  │ 稳定、体积小、启动快    │        │ 可加载 sts2.dll + C#/DLL mod  │
-  └───────────────────────┘        └──────────────────────────────┘
-             └──────────── 共用 ─────────────┘
-                    游戏 PCK（零拷贝、原样）
-                    mods/*.pck, mods/*/*.dll
-```
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/assets/mod-showcase.jpg" alt="MateBook Pro S HarmonyOS 7.0 实机运行 LexNinja2 模组" width="100%" />
+      <br />
+      <sub><b>华为 MateBook Pro S（HarmonyOS 7.0）实机拍摄</b><br />CoreCLR 通道同时加载 BaseLib / RitsuLib / LexNinja2 等角色模组</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/assets/main-menu.jpg" alt="Slay the Spire 2 中文主菜单与多模组加载" width="100%" />
+      <br />
+      <sub><b>原生中文主菜单（60 FPS）</b><br />Spine 骨骼动画、FMOD 音频与 5 个模组协同运行正常</sub>
+    </td>
+  </tr>
+</table>
 
-- **引擎是补丁后的 Godot 4.5.1**（`engine/patches/`，`scripts/patch_engine.py` 一键打全）。
-- **游戏数据零修改**：Steam 的 `SlayTheSpire2.pck` 直接使用。原版 PCK 的 `.gdextension`
-  里没有 `openharmony.*` 条目，引擎回退到 Android arm64 库并解析成 HAP libs 的绝对路径
-  （`engine/patches/compat_gdextension.py`）。
-- **运行时是数据**：pack = zip + 逐文件 sha256 的 `runtime.json`，装到
-  `个人/下载/HSL`，不进系统安装流程；换引擎不重装 App。
-- **mod 是外挂**：PCK mod 启动时挂载 `<files>/mods/*.pck`；DLL mod 由游戏的
-  `ModManager` 扫描 `<instance>/mods/<Mod>/*.json` 清单，CoreCLR 运行时加载程序集。
-- **引擎跑在自己的线程上**：`platform/openharmony/bridge_openharmony.cpp` 把整个
-  `godot_step` 移到 8 MB 的 `HSL_GameThread`。ArkUI 的 `OS_VSyncThread` 栈太小，
-  CoreCLR 在 FMOD/Spine 就绪后做一次大 `alloca` 会直接踩到 guard page
-  （`SIGSEGV si_code=2`、`addr == sp`、`libcoreclr+0x63077c`）。
+---
 
-## 2. 已验证能力（真机，HarmonyOS PC / ARM64）
+## 核心亮点
 
-| 能力 | 状态 | 说明 |
-|---|---|---|
-| 原版 / diet PCK 启动、进局 | ✅ | 60 FPS 稳定（`Project FPS: 60 (16.66 mspf)`） |
-| Spine 骨骼动画 | ✅ | 主菜单背景、角色、卡面特效全部渲染 |
-| FMOD / FMOD Studio 音频 | ✅ | `FMOD Sound System: Successfully initialized` |
-| 资源覆盖型 PCK mod | ✅ | 「劣人TV」等 Workshop PCK mod |
-| **C# / Harmony DLL mod** | ✅ | BaseLib **287/287** 补丁成功；RitsuLib、随机数预测同时装载 |
-| .NET 9 CoreCLR 自包含运行时 | ✅ | hostfxr → coreclr → 托管 `sts2.dll` → `GodotPlugins` |
-| 局域网 / 中转联机 | ✅ | `LanMultiplayerPatches` + PC 端 `HstsRelay.exe`（链路已打通） |
-| 官方 ReleaseInfo（版本校验） | ✅ | `release_info.json` 放到实例根目录即可 |
+- **原生 60 FPS 满帧运行**：基于原生 ARM64 编译的 Godot 4.5.1 引擎与 Vulkan 渲染管线，不走模拟器也不靠串流，在鸿蒙 PC 上直接获得满帧体验。
+- **双运行时自由切换**：提供**稳定版（AOT）**与**测试版（CoreCLR）**两套独立运行时。AOT 轻快省心、启动迅速；CoreCLR 内置 .NET 9 自包含环境，原生跑通 C# `.dll` 与 Harmony 模组。两套运行时共用游戏包与存档，随时一键切换。
+- **拖拽即装的 Mod 与游戏包管理**：把 `.zip`、Mod 文件夹、`.pck` 资源包或游戏本体直接拖进启动器窗口即可自动识别归类；支持多实例隔离，不同周目、不同 Mod 组合互不打架。
+- **Steam 好友联机中继**：搭配 Windows 端轻量中继工具 `HstsRelay`，无论是稳定版还是测试版，都能在 HarmonyOS PC 上连回 Steam 好友大厅一起组队爬塔。
+- **一键拉取与零拷贝启动**：内置 GitHub / CDN 加速拉取能力；游戏数据直接存放在公共 `Download/HSL` 目录，引擎零拷贝原样读取，不改写 Steam 原版 `SlayTheSpire2.pck`。
 
-已知非阻塞项：`dxgi.dll`（Windows 显卡探测）在 OHOS 上缺失只是日志噪音；
-`text_server_adv` 动态字体会刷 `_ensure_cache_for_size` 警告（不影响游戏）。
+---
 
-## 3. 从零构建（Build from zero）
+## 快速上手（三步开玩）
 
-### 3.1 依赖
+### 1. 下载并安装启动器与运行时
 
-| 组件 | 版本 / 来源 | 用途 |
-|---|---|---|
-| OpenHarmony SDK | API 23（`hvigor` + `hdc` + native toolchain） | 编译 HAP |
-| JDK | 21 | hvigor |
-| Node.js | 18+ | hvigor |
-| Python | 3.11+ | 全部脚本 |
-| Godot 源码 | 4.5.1-stable + OpenHarmony 平台层 | 引擎 |
-| .NET SDK / runtime pack | 9.x，**`linux-musl-arm64`** 自包含包 | CoreCLR 频道 |
-| Steam 游戏 | 《Slay the Spire 2》（用户自购） | PCK + 游戏二进制 + Workshop mod |
-| HOKIT 调试签名 | 华为开发者证书 + profile | 装到本机 |
+前往 [GitHub Releases](https://github.com/cocolinfff/HSL/releases) 下载启动器 `hsl-launcher-unsigned.hap`，以及至少一个运行时 `.hap`：
 
-另外需要 Alpine `crossrootfs` 里的 `libcrypto.so.3` / `libssl.so.3`（.NET 加密模块用；
-没有它们 `libSystem.Security.Cryptography.Native.OpenSsl.so` 会 abort）。
+| 通道 | 安装包标识 | 图标 | 适用场景 |
+| :---: | :--- | :---: | :--- |
+| **稳定版（AOT）** | `HSL 运行时 AOT` | <img src="runtime-host/channel-assets/aot/app_icon.png" alt="AOT 图标" width="40" /> | 启动最快、体积更小，支持原版游戏、资源覆盖型 `.pck` Mod 与好友联机 |
+| **测试版（CoreCLR）** | `HSL 运行时 CoreCLR` | <img src="runtime-host/channel-assets/coreclr/app_icon.png" alt="CoreCLR 图标" width="40" /> | 内置 .NET 9 与 Harmony 兼容层，原生运行 C# `.dll` 模组与大型扩展内容 |
 
-### 3.2 步骤
+> [!NOTE]
+> 由于 HarmonyOS 应用签名机制限制，Releases 中公开发布的 `.hap` 均为**未签名版**。安装到本机前，请使用 **HOKIT** 或个人开发者证书进行自签名后再安装（具体签名命令见 [从零构建与签名指南](docs/building.md)）。
 
-```bash
-cp hsl.env.example hsl.env              # SDK / JDK / 游戏目录 / 设备地址
-py -3 scripts/bootstrap_host.py --from <已有 hvigor 工程>   # 一次性 node_modules
+### 2. 导入游戏本体
 
-# 1) 引擎：把 Godot 4.5.1 源码解到 build/engine-src，然后
-HSL_ENGINE_SRC=build/engine-src py -3 scripts/patch_engine.py   # 幂等，可重复跑
-cd build/engine-src && uv run --with scons==4.11.1 scons platform=openharmony arch=arm64 \
-  target=template_release module_mono_enabled=yes vulkan=yes opengl3=no use_volk=yes \
-  OPENHARMONY_SDK_PATH=<SDK>/23 generate_bundle=no -j6
-cp bin/libgodot.openharmony.template_release.arm64.so ../hap-payload/libgodot.so
+打开安装好的 **HSL 启动器**，任选一种方式准备游戏数据：
 
-# 2) 游戏载荷 + .NET 运行时
-py -3 -I scripts/stage_dotnet.py         # 程序集整形、PE 机器字、musl→libc、0Harmony 补丁
-py -3 -I scripts/fix_deps.py             # 重写 sts2.deps.json 的目标 RID
-HSL_HOST_TEMPLATE=<hvigor 模板> py -3 -I scripts/build_runtime_hap.py --channel coreclr
+- **一键拉取**：点击右上角 **「一键安装」**，按提示从 Releases / CDN 加速通道拉取运行时与配套游戏包。
+- **本地导入**：将你自己 Steam 正版目录中的 `SlayTheSpire2.pck`（或通过瘦身脚本生成的 Diet 瘦身包）**直接拖进启动器窗口**，或点击左侧「游戏包 → 导入」。
 
-# 3) 上机前最后一道闸：必须 0 problems
-py -3 -I scripts/check_runtime_pack.py \
-  --hap build/hsl/runtime-app/coreclr/hsl-runtime-coreclr-unsigned.hap \
-  --channel coreclr --allow-unversioned-coreclr
+### 3. 调整配置并启动
 
-# 4) 签名 → 安装
-HOKIT_P12_PWD=*** py -3 scripts/sign_hap_hokit.py --hap <unsigned.hap> --bundle <bundle> --profile <p7b>
-hdc install -r -g -p <signed.hap>
+在中间栏按需选择显示模式（全屏 / 窗口化 / 无边框）与渲染倍率（如 `0.50x` ~ `1.25x`），右侧勾选你想启用的 Mod，点击右下角 **「启动游戏」** 即可开玩。
 
-# 5) PCK 瘦身（可选）与 mod 体检
-py -3 -I scripts/pck_diet.py --pck "<Steam>/SlayTheSpire2.pck"
-py -3 -I scripts/pck_mod_check.py --base <pck> --mod <mod.pck>
-```
+---
 
-`scripts/stage_dotnet.py` 会做四件容易被忽略的事，缺一件 CoreCLR 就起不来：
+## 联机与 Mod 使用提示
 
-1. **PE 机器字**：`sts2.dll` / `Steamworks.NET.dll` 是 PE32+ + ILONLY + `Machine=0x8664`。
-   CoreCLR 的 binder 对 PE32+ 图像**只按机器字判架构**（即使 ILONLY），arm64 进程会以
-   `ERROR_BAD_FORMAT` 拒绝 —— 必须在**暂存副本**上改成 `0xAA64`（游戏目录原文件不动）。
-2. **musl soname**：`.so` 的 `DT_NEEDED libc.musl-aarch64.so.1` 改写成 `libc.so`。
-3. **0Harmony**：两处 2~3 字节的 IL 补丁 —— 平台判定 `Posix→Linux`；`DropLibrary`
-   直接返回 `MONOMOD_HelperDropPath`（OHOS 沙箱没有 `/tmp`，也不允许从数据目录 `dlopen`）。
-4. **异常辅助库**：从 `0Harmony.dll` 抽出 `exhelper_linux_arm64.so`（4312 字节），用
-   `patchelf --add-needed libgcc_s.so.1 --add-needed libc.so` 补上依赖。musl 只按对象自己的
-   `DT_NEEDED` 解析未定义符号，缺这两条就会 `_Unwind_RaiseException: symbol not found`，
-   Harmony 的每个包装器都会失败。
+- **Steam 好友联机中继**：
+  1. 在一台已登录正版 Steam 账号的 Windows 电脑上，解压并运行 Releases 提供的 `HstsRelay-win-x64.zip`。
+  2. 在 HSL 启动器「联机中继」输入框中填入 `PC局域网IP:33772`（例如 `192.168.1.10:33772`）。
+  3. 启动游戏后进入「多人模式 → 加入好友」即可接入好友的 Steam 大厅（若开启了影响玩法的 Mod，需确保联机双方的玩法 Mod 列表与版本一致）。
+- **加载创意工坊 Mod**：
+  - 纯资源覆盖类 `.pck` Mod 在 **AOT** 与 **CoreCLR** 通道下均可运行。
+  - 包含 `.dll` 的 C# / Harmony Mod 请在启动器左上角切换到 **测试版（CoreCLR）** 运行时，然后将 Mod 的 `.zip` 压缩包或解压后的文件夹直接拖入窗口右侧列表，打开开关即可生效。
 
-## 4. 目录
+---
 
-```
-launcher/            ArkTS 启动器（entry）+ 游戏进程（runtime），同一 bundle
-runtime-host/        独立运行时 App 工程（coreclr / aot 频道）
-loader/              ELF loader / shim / probe：hsl_elf、CoreCLR 探针
-engine/patches/      引擎补丁（patch_engine.py 自动调用，全部幂等）
-  compat_gdextension.py  原版 PCK 的 GDExtension 回退 + 绝对路径解析
-  mod_loader.py          mods/*.pck 挂载、autoload、全局类表保护
-  elf_loader.py          hsl_elf 钩子（从 pack 里加载引擎 .so）
-  audio_dummy.py         无 FMOD 时的音频占位
-  hsl_ohos_runtime.py    HSL_CL_ARGS_FILE / 8MB HSL_GameThread / 目录与 .NET 环境钩子
-scripts/             构建、打包、签名、推送、PCK 工具、载荷整形
-host-template/       hvigor 模板
-mods/hsts_tuning/    渲染倍率 / 特效密度 mod 源
-docs/                架构、构建、mod、联机、平台坑（索引见 docs/README.md）
-tools/godot_diet/    headless Godot 工程（PCK 瘦身宿主）
-```
+## 已验证环境与模组
 
-## 5. 合法边界（重要）
+- **真机测试平台**：华为 MateBook Pro S（`Kirin XE90` / `HarmonyOS 7.0` / `OpenHarmony 7.0`），原版及 Diet 瘦身包实测稳定 **60 FPS**。
+- **已验证可运行模组**：
+  - `BaseLib`（核心前置库）
+  - `RitsuLib`（框架前置库）
+  - `RandomForeseer`（随机数预测）
+  - `LexNinja2`（新增角色 Mod）
+  - `LieRenTVmod`（劣人 TV 资源 Mod）
+  - `HslLanMultiplayer`（局域网 / 中继联机补丁）
 
-HSL 只发布**它自己的源代码**：启动器、运行时宿主、loader、引擎补丁与构建脚本。
+---
 
-- **不包含**《杀戮尖塔 2》的任何游戏数据（PCK、`.so`、`sts2.dll`、美术 / 音频），
-  也不包含 FMOD / Spine 的二进制 —— 这些都由**用户自己的 Steam 副本**在本地构建。
-- **不包含**签名证书、私钥、profile 或设备信息。
-- FHSL 不鼓励也不协助绕过游戏授权：CoreCLR 频道使用游戏自身在 `--force-steam=off`
-  下的单机路径（游戏官方支持的离线/编辑器模式），不伪造 Steam 身份。
-- 引擎（Godot 4.5.1）为 MIT；第三方组件见 `THIRD_PARTY_NOTICES.md`。
-- 发布构建产物（HAP）前请自行确认 FMOD / Spine / 游戏素材的再分发许可；推荐的公开
-  产物是 **源码 + 启动器 HAP**，引擎与载荷由用户本地生成。
+## 开发者与进阶文档
 
-## 6. 文档
+如果你想了解底层原理、自行从源码编译引擎与 CoreCLR，或适配更多 HarmonyOS PC 特性，可以查阅 `docs/` 目录：
 
-[`docs/`](docs/README.md) 是文档索引：
+| 文档 | 内容说明 |
+| :--- | :--- |
+| [docs/README.md](docs/README.md) | 完整文档索引与常见问题速查 |
+| [docs/architecture.md](docs/architecture.md) | 独立运行时架构、Want 协议、零拷贝 PCK 与线程模型 |
+| [docs/building.md](docs/building.md) | 从零构建：Godot 4.5.1 引擎、CoreCLR 交叉编译、载荷整形与 HOKIT 签名 |
+| [docs/modding.md](docs/modding.md) | PCK / C# Harmony Mod 加载机制、兼容层与适配指南 |
+| [docs/multiplayer.md](docs/multiplayer.md) | 局域网直连、`HstsRelay` 中转联机与双端 Mod 一致性规则 |
+| [docs/ohos-quirks.md](docs/ohos-quirks.md) | HarmonyOS PC 平台限制、`dlopen` 边界与错误码排查 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 参与贡献指南与代码规范 |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方开源组件与许可声明 |
 
-- [`docs/architecture.md`](docs/architecture.md) — 方案 2 架构：三层 HAP、Want Protocol、零拷贝 PCK、dlopen 边界、`HSL_GameThread`
-- [`docs/building.md`](docs/building.md) — 从零构建：引擎、diet PCK、patched CoreCLR 交叉编译、载荷整形、HAP 打包与签名
-- [`docs/modding.md`](docs/modding.md) — PCK / C# Harmony mod、`ModManager` 规则、智能导入、ARM64 兼容层、已验证 mod
-- [`docs/multiplayer.md`](docs/multiplayer.md) — 局域网与 `HstsRelay` 联机、`release_info.json`、双端 mod 一致性
-- [`docs/ohos-quirks.md`](docs/ohos-quirks.md) — HarmonyOS PC 平台坑与错误码排错
+---
 
-贡献方式见 `CONTRIBUTING.md`，第三方组件与许可见 `THIRD_PARTY_NOTICES.md`。
+## 版权声明与协议
 
-## 7. 许可
-
-MIT，见 `LICENSE`。
+- **合法边界**：本仓库仅包含开源的启动器、运行时适配宿主、引擎补丁与构建脚本，**不包含任何《杀戮尖塔 2》版权游戏文件、美术/音频素材或 FMOD / Spine 商业二进制**。请支持 Mega Crit 正版游戏，并在拥有正版的前提下于本地使用相关游戏资源。
+- **开源协议**：本项目源代码基于 [MIT License](LICENSE) 开源。

@@ -36,6 +36,7 @@ runtime-host/entry/src/main/resources/rawfile/dotnet/
 *.log
 *.jpeg
 *.jpg
+!docs/assets/*.jpg
 *.tar
 release_info.json
 user_info.json
