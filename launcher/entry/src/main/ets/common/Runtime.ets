@@ -3,7 +3,7 @@ import { zlib } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { http } from '@kit.NetworkKit';
 import { common } from '@kit.AbilityKit';
-import { mkdirp, exists } from './Store';
+import { mkdirp, exists, sandboxRoot } from './Store';
 import { storageRoot } from './GameStorage';
 import { ProgressCallback, formatBytes, formatSpeed } from './Theme';
 
@@ -437,7 +437,9 @@ export async function installRuntimeZip(zipPath: string, source: string,
 export async function downloadRuntime(ctx: common.UIAbilityContext, url: string,
   onStep: (msg: string) => void, onProgress?: ProgressCallback,
   cancelToken?: DownloadCancelToken): Promise<InstallResult> {
-  const tmp: string = runtimeDir() + '/.download-' + Date.now().toString(36) + '.zip';
+  const tmpDir: string = sandboxRoot() + '/import-tmp';
+  mkdirp(tmpDir);
+  const tmp: string = tmpDir + '/rt-' + Date.now().toString(36) + '.zip';
   const dl: DownloadResult = await downloadFileStream(url, tmp, '下载运行时', onStep, onProgress, cancelToken);
   if (!dl.ok) {
     return { ok: false, message: dl.message };

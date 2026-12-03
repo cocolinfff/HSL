@@ -7,7 +7,7 @@ import {
   importGameFolder, importPckFile, createInstance, loadLauncherSettings,
   saveLauncherSettings, sandboxRoot, mkdirp, removeTree, exists,
   locateGameRoot, findGamePckInDir, findInstance, listInstances, saveInstance,
-  importModUri, importModFolderUri, instanceDir
+  importModUri, importModFolderUri, modsDir
 } from './Store';
 import { copyFileWithProgress } from './GameStorage';
 import { installRuntimeZip, setActiveRuntime } from './Runtime';
@@ -219,7 +219,7 @@ function enableModsOnInstance(instanceId: string, fileNames: string[]): void {
 }
 
 function importModsFromExtractedDir(dir: string, instanceId: string): number {
-  const dstDir: string = instanceDir(instanceId) + '/mods';
+  const dstDir: string = modsDir();
   mkdirp(dstDir);
   const copied: string[] = [];
   const scanDir = (cur: string, depth: number): void => {

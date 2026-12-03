@@ -12,7 +12,7 @@ import {
   storeInit, listInstances, listVersions, findVersion, findInstance,
   saveInstance, createInstance, touchInstance, prepareLaunch,
   listInstanceMods, importModUri, importModFolderUri, deleteModFile,
-  isVersionReady, isInstanceCacheSynced, resolveVersionPck, filesDir,
+  isVersionReady, isInstanceCacheSynced, resolveVersionPck, filesDir, inboxDir,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
 import { ensureGameCacheFor } from '../common/GameStorage';
@@ -366,22 +366,24 @@ struct Launcher {
     if (this.busy) {
       return;
     }
-    let names: string[] = [];
-    try {
-      names = fs.listFileSync(filesDir());
-    } catch (e) {
-      this.getUIContext().getPromptAction().showToast({ message: '无法读取下载目录' });
-      return;
-    }
+    const scanDirs: string[] = [inboxDir(), filesDir()];
     const packs: string[] = [];
-    for (let i = 0; i < names.length; i++) {
-      const lower: string = names[i].toLowerCase();
-      if (lower.endsWith('.zip') || lower.endsWith('.pck')) {
-        packs.push(filesDir() + '/' + names[i]);
+    for (let d = 0; d < scanDirs.length; d++) {
+      let names: string[] = [];
+      try {
+        names = fs.listFileSync(scanDirs[d]);
+      } catch (e) {
+        continue;
+      }
+      for (let i = 0; i < names.length; i++) {
+        const lower: string = names[i].toLowerCase();
+        if (lower.endsWith('.zip') || lower.endsWith('.pck')) {
+          packs.push(scanDirs[d] + '/' + names[i]);
+        }
       }
     }
     if (packs.length === 0) {
-      this.getUIContext().getPromptAction().showToast({ message: 'Download/HSL 中没有 .zip 或 .pck' });
+      this.getUIContext().getPromptAction().showToast({ message: 'HSL/inbox 与 HSL/ 中没有 .zip 或 .pck' });
       return;
     }
     this.startBusy('扫描导入', '发现 ' + packs.length.toString() + ' 个文件');

@@ -75,6 +75,17 @@ def load_versions() -> dict:
     return {}
 
 
+def pinned_version() -> int:
+    """HSL_VERSION_CODE=<n> freezes the HAP versionCode.
+
+    The shell and the runtime module must share one versionCode, so a shell-only
+    iteration can reuse the runtime HAP already signed and stored on the device
+    instead of re-sending 220 MB. Only pin when the engine payload is unchanged.
+    """
+    raw = os.environ.get("HSL_VERSION_CODE", "").strip()
+    return int(raw) if raw.isdigit() else 0
+
+
 def bump_versions(key: str) -> dict:
     """Monotonic across all HSL HAPs: they share one bundle, so install -r
     rejects equal or lower versionCode (9568263)."""
@@ -82,7 +93,8 @@ def bump_versions(key: str) -> dict:
     top = [VERSION_CODE]
     for name in v:
         top.append(int(v[name]))
-    v[key] = max(top) + 1
+    pin = pinned_version()
+    v[key] = pin if pin else max(top) + 1
     HSL_BUILD.mkdir(parents=True, exist_ok=True)
     (HSL_BUILD / "versions.json").write_text(json.dumps(v, indent=2), encoding="utf-8")
     return v

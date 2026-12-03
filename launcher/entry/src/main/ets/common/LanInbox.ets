@@ -2,7 +2,7 @@ import { socket } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { runtimeDir, installRuntimeZip } from './Runtime';
-import { mkdirp, exists, versionDir, versionsDir, activeDir, activePck, saveInstance, InstanceMeta, VersionMeta } from './Store';
+import { mkdirp, exists, versionDir, versionsDir, activeDir, activePck, sandboxRoot, saveInstance, InstanceMeta, VersionMeta } from './Store';
 
 // Debug-only LAN inbox. The shell listens on TCP 48700 and accepts one
 // runtime pack or PCK at a time using a trivial wire format:
@@ -149,8 +149,8 @@ function onChunk(s: Session, data: Uint8Array): void {
     s.name = parts[1].replace(/[^A-Za-z0-9._-]/g, '_');
     s.total = Number(parts[2]);
     s.remaining = s.total;
-    const inbox: string = runtimeDir() + '/incoming';
-    hilog.info(DOMAIN, TAG, 'runtimeDir=%{public}s', runtimeDir());
+    const inbox: string = sandboxRoot() + '/incoming';
+    hilog.info(DOMAIN, TAG, 'incomingDir=%{public}s', inbox);
     mkdirp(inbox);
     s.path = inbox + '/' + s.name;
     try {

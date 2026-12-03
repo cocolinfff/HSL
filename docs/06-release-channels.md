@@ -80,3 +80,48 @@ out:
 Never rebuild only one of the two HAPs: shell and runtime module must share the
 same `versionCode`, and a runtime module built without `HSL_PAYLOAD` silently
 drops the beta engine (falls back to `build/hap-payload`).
+
+## Why the shell cannot be updated alone (and the cheap workaround)
+
+One bundle, two HAPs: `entry` (shell, 1.7 MB) and `runtime` (engine libs +
+AOT payload, 221 MB). OpenHarmony requires **every HAP of a bundle to carry the
+same `versionCode`**, and `bm install -r -p <one hap>` interprets the missing
+HAP as *remove that module*. Consequences:
+
+* `bm install` with only the shell **uninstalls the runtime module** (bundle
+  loses `libgodot.so` / `sts2.so` and the game stops launching);
+* a new shell version cannot reuse the runtime HAP still on the device unless
+  the versionCodes match (`9568263 install version downgrade` otherwise);
+* the 221 MB is *only* on the wire because the engine lives inside the HAP.
+
+### Cheap iteration (works today)
+
+```bash
+# freeze the version at the value already installed
+HSL_VERSION_CODE=7000022 HSL_PAYLOAD=build/payload-beta HSL_HOST_TEMPLATE=D:/py/Hsts1/poc/host   py -3 -I scripts/build_launcher.py --with-devhost
+py -3 scripts/sign_hap_hokit.py --hap build/hsl/launcher/hsl-shell-unsigned.hap ...
+# send 1.7 MB, then install *both*: new shell + runtime HAP already on device
+hdc file send build/hsl/launcher/hsl-shell-unsigned-hokit-signed.hap /data/local/tmp/hslb3
+hdc shell "bm install -r -g -p /data/local/tmp/hslb3/hsl-shell-...hap                                   /data/local/tmp/hslb3/hsl-runtime-...hap"
+```
+
+Same-version reinstall is accepted (verified on device). Keep the signed runtime
+HAP in `/data/local/tmp/hslbN/`; it is the second argument of every later
+install. Re-pin only when the *engine payload* changes — that is the only case
+that must re-send 221 MB.
+
+### The real fix
+
+The runtime module exists only because the engine (`libgodot.so` + `sts2.so`)
+currently has to be inside the HAP, so `dlopen` can resolve it. The target
+architecture — engine loaded from `Download/HSL/runtimes/<id>/libs` by our ELF
+loader, HAP stays ~1.5 MB, runtime arrives as a *pack* (network/file import,
+never installed) — removes the coupling completely:
+
+* engine change ⇒ new runtime **pack** (89 MB zip, imported through the UI, no
+  reinstall, no versionCode);
+* shell change ⇒ 1.7 MB.
+
+Blocked on the loader: TLS relocations (582 in `libgodot.so`), TLSDESC, IFUNC and
+`__register_frame` support. That work — not the packaging — is what makes the
+two parts independent.
