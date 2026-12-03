@@ -1,10 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { storeInit, resolveLogFile } from '../common/Store';
+import { storeInit, resolveLogFile, loadLauncherSettings } from '../common/Store';
 import {
-  BG_ROOT, BG_TOP_GLOW, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_HI,
-  FG, FG_SUB, DIM, ACCENT, BTN_SEC, ERR, formatBytes
+  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens, formatBytes
 } from '../common/Theme';
 
 interface LogFile {
@@ -20,6 +19,8 @@ const NAMES: string[] = ['crash.txt', 'stderr.log', 'stdout.log',
 @Entry
 @Component
 struct Logs {
+  @State theme: ThemePalette = getThemePalette('blue');
+  @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State files: LogFile[] = [];
   @State current: string = '';
   @State content: string = '';
@@ -32,6 +33,9 @@ struct Logs {
   }
 
   private refresh(): void {
+    const s = loadLauncherSettings();
+    this.theme = getThemePalette(s.uiTheme);
+    this.radius = getRadiusTokens(s.uiRadius);
     const out: LogFile[] = [];
     for (let i = 0; i < NAMES.length; i++) {
       try {
@@ -78,75 +82,74 @@ struct Logs {
   build() {
     Column() {
       Row() {
-        Text('运行日志').fontSize(18).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+        Text('运行日志').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
         Row({ space: 8 }) {
           Button('刷新', { type: ButtonType.Normal })
-            .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
-            .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
+            .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
+            .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
             .onClick(() => this.refresh())
           Button('返回', { type: ButtonType.Normal })
-            .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
-            .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
+            .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
+            .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
             .onClick(() => router.back())
         }
       }
       .width('100%')
-      .height(56)
+      .height(58)
       .padding({ left: 20, right: 20 })
-      .backgroundColor(BG_DOCK)
-      .border({ width: { bottom: 1 }, color: BORDER })
+      .backgroundColor(this.theme.bgDock)
+      .border({ width: { bottom: 1 }, color: this.theme.border })
 
       Row({ space: 14 }) {
         Column({ space: 4 }) {
           Text('文件 (' + this.files.length.toString() + ')')
-            .fontSize(12).fontColor(DIM).padding({ left: 8, top: 6, bottom: 6 })
+            .fontSize(12).fontColor(this.theme.dim).padding({ left: 10, top: 6, bottom: 6 })
           ForEach(this.files, (f: LogFile) => {
             Row() {
               if (f.isCrash) {
-                Circle({ width: 6, height: 6 }).fill(ERR).margin({ right: 6 })
+                Circle({ width: 6, height: 6 }).fill(this.theme.err).margin({ right: 6 })
               }
               Text(f.name)
                 .fontSize(12)
-                .fontColor(f.name === this.current ? ACCENT : (f.isCrash ? ERR : FG))
-                .fontWeight(f.name === this.current ? FontWeight.Bold : FontWeight.Normal)
+                .fontColor(f.name === this.current ? this.theme.onAccentSoft : (f.isCrash ? this.theme.err : this.theme.fg))
+                .fontWeight(f.name === this.current ? FontWeight.Medium : FontWeight.Normal)
                 .layoutWeight(1)
-              Text(formatBytes(f.size)).fontSize(10).fontColor(DIM)
+              Text(formatBytes(f.size)).fontSize(10).fontColor(this.theme.dim)
             }
             .width('100%')
             .padding({ top: 9, bottom: 9, left: 10, right: 10 })
-            .backgroundColor(f.name === this.current ? BG_CARD_ALT : Color.Transparent)
-            .border({ width: 1, color: f.name === this.current ? BORDER_HI : Color.Transparent })
-            .borderRadius(8)
+            .backgroundColor(f.name === this.current ? this.theme.accentSoft : Color.Transparent)
+            .borderRadius(this.radius.item)
             .onClick(() => this.open(f.name))
           }, (f: LogFile) => f.name + '_' + f.size.toString())
 
           if (this.files.length === 0) {
-            Text('暂无日志').fontSize(12).fontColor(DIM).padding(10)
+            Text('暂无日志').fontSize(12).fontColor(this.theme.dim).padding(10)
           }
         }
         .width(236)
         .height('100%')
         .padding(10)
-        .borderRadius(14)
-        .backgroundColor(BG_CARD)
-        .border({ width: 1, color: BORDER })
+        .borderRadius(this.radius.card)
+        .backgroundColor(this.theme.bgCard)
+        .border({ width: 1, color: this.theme.border })
         .alignItems(HorizontalAlign.Start)
 
         Column() {
           if (this.current.length === 0) {
             Column() {
-              Text('选择左侧文件查看日志').fontSize(13).fontColor(DIM)
+              Text('选择左侧文件查看日志').fontSize(13).fontColor(this.theme.dim)
             }.width('100%').height('100%').justifyContent(FlexAlign.Center)
           } else {
             Row() {
-              Text(this.current).fontSize(13).fontColor(ACCENT).fontWeight(FontWeight.Medium).layoutWeight(1)
-              Text(this.content.length.toString() + ' 字符').fontSize(11).fontColor(DIM)
+              Text(this.current).fontSize(13).fontColor(this.theme.accent).fontWeight(FontWeight.Medium).layoutWeight(1)
+              Text(this.content.length.toString() + ' 字符').fontSize(11).fontColor(this.theme.dim)
             }.width('100%').margin({ bottom: 8 })
 
             Scroll() {
               Text(this.content.length > 0 ? this.content : '(空)')
                 .fontSize(11)
-                .fontColor(FG_SUB)
+                .fontColor(this.theme.fgSub)
                 .fontFamily('monospace')
                 .lineHeight(17)
                 .width('100%')
@@ -155,34 +158,30 @@ struct Logs {
             }
             .layoutWeight(1)
             .width('100%')
-            .borderRadius(10)
-            .backgroundColor(BG_INPUT)
-            .border({ width: 1, color: BORDER })
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgInput)
             .scrollBar(BarState.Auto)
 
             if (this.note.length > 0) {
-              Text(this.note).fontSize(11).fontColor(ERR).margin({ top: 6 })
+              Text(this.note).fontSize(11).fontColor(this.theme.err).margin({ top: 6 })
             }
           }
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
         .padding(14)
-        .borderRadius(14)
-        .backgroundColor(BG_CARD)
-        .border({ width: 1, color: BORDER })
+        .borderRadius(this.radius.card)
+        .backgroundColor(this.theme.bgCard)
+        .border({ width: 1, color: this.theme.border })
         .height('100%')
       }
       .layoutWeight(1)
       .width('100%')
-      .padding(18)
+      .padding(16)
       .alignItems(VerticalAlign.Top)
     }
     .width('100%')
     .height('100%')
-    .linearGradient({
-      angle: 180,
-      colors: [[BG_TOP_GLOW, 0.0], [BG_ROOT, 0.35], [BG_ROOT, 1.0]]
-    })
+    .backgroundColor(this.theme.bgRoot)
   }
 }

@@ -24,6 +24,7 @@ struct Index {
     this.detail = 'files/probe.log + hilog tag HslProbe';
     try {
       probe.setResourceManager(this.resMgr);
+      probe.setEnv(AppStorage.get<string>('probeEnv') ?? '');
       const rc: number = probe.runProbe();
       this.result = rc === 49 ? 'PASS  coreclr + Harmony detour' : ('FAIL  rc=' + rc);
       this.detail = rc === 49

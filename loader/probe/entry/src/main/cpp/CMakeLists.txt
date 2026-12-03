@@ -8,7 +8,7 @@ if(NOT DEFINED OHOS_ARCH)
     set(OHOS_ARCH arm64-v8a)
 endif()
 
-add_library(hslprobe SHARED probe.cpp
+add_library(hslprobe SHARED probe.cpp sys_trace.cpp
     ../../../../../../loader/elf/hsl_elf.cpp)
 
 target_include_directories(hslprobe PRIVATE ../../../../../../loader/elf)

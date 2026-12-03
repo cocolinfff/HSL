@@ -2,7 +2,8 @@ import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.Ab
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LanInbox } from '../common/LanInbox';
-import { storeInit } from '../common/Store';
+import { storeInit, loadLauncherSettings } from '../common/Store';
+import { getThemePalette } from '../common/Theme';
 import { initStorage, requestDownloadPermission, ensureGameCache } from '../common/GameStorage';
 
 const DOMAIN: number = 0x3300;
@@ -18,8 +19,15 @@ export default class EntryAbility extends UIAbility {
     // Ask for the directory permission, then (re)initialise and start the inbox.
     initStorage(this.context);
     storeInit(this.context.filesDir);
+    const savedTheme = getThemePalette(loadLauncherSettings().uiTheme);
+    this.context.getApplicationContext().setColorMode(
+      savedTheme.isDark
+        ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+        : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
+    );
     AppStorage.setOrCreate<number>('hslStorageTick', 0);
     AppStorage.setOrCreate<number>('hslInboxTick', 0);
+    AppStorage.setOrCreate<number>('hslThemeTick', 0);
     requestDownloadPermission(this.context).then((ok: boolean) => {
       initStorage(this.context);
       storeInit(this.context.filesDir);

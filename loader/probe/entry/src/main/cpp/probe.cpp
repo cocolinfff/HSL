@@ -515,6 +515,44 @@ void *dlopen_module_local(const char *soname) {
     return nullptr;
 }
 
+// `K=V;K=V` supplied by the ability (aa start --ps probeEnv ...). Applied after
+// probe.cfg so knobs can be swept from the host without rebuilding the HAP.
+std::string g_env_spec;
+
+void apply_env_spec() {
+    size_t start = 0;
+    while (start < g_env_spec.size()) {
+        size_t sep = g_env_spec.find(';', start);
+        std::string kv = g_env_spec.substr(start, sep == std::string::npos ? std::string::npos : sep - start);
+        start = (sep == std::string::npos) ? g_env_spec.size() : sep + 1;
+        while (!kv.empty() && kv.front() == ' ') {
+            kv.erase(kv.begin());
+        }
+        if (kv.empty() || kv[0] == '#') {
+            continue;
+        }
+        size_t eq = kv.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string k = kv.substr(0, eq);
+        const std::string v = kv.substr(eq + 1);
+        setenv(k.c_str(), v.c_str(), 1);
+        plog("env: %s=%s", k.c_str(), v.c_str());
+    }
+}
+
+extern "C" int hsl_traced_run(const char *log, int (*body)(void *), void *arg);
+
+struct TraceCtx {
+    std::string dotnet_dir;
+    std::string lib_dir;
+    std::string files;
+};
+
+static int coreclr_phase(const std::string &dotnet_dir, const std::string &lib_dir, const char *files);
+static int coreclr_phase_thunk(void *arg);
+
 int run_probe(NativeResourceManager *rm) {
     char files[512] = {0};
     if (!read_files_dir(files, sizeof(files))) {
@@ -557,11 +595,22 @@ int run_probe(NativeResourceManager *rm) {
     setenv("DOTNET_gcServer", "0", 1);
     setenv("DOTNET_gcConcurrent", "0", 1);
     // CoreCLR's own trace channel: the failing PAL call is printed before the
-    // HRESULT is returned. Silenced by default; probe.cfg can turn it on.
+    // HRESULT is returned. Needs LogEnable *and* a sink (file/console).
     setenv("DOTNET_LogEnable", "1", 1);
-    setenv("DOTNET_LogFacility", "0x0000000c", 1);
-    setenv("DOTNET_LogLevel", "0x0000000a", 1);
+    setenv("DOTNET_LogFacility", "0xffffffff", 1);
+    setenv("DOTNET_LogLevel", "0xffffffff", 1);
+    setenv("DOTNET_LogToFile", "1", 1);
+    setenv("DOTNET_LogFile", (std::string(files) + "/clr.log").c_str(), 1);
+    setenv("DOTNET_LogFileAppend", "1", 1);
+    setenv("DOTNET_LogFlushFile", "1", 1);
+    setenv("DOTNET_LogToConsole", "1", 1);
+    // Trace every mapping PAL/GC performs; the shim writes them to this file.
+    setenv("HSL_TRACE_MMAP", (std::string(files) + "/mm.log").c_str(), 1);
+    setenv("HSL_SKIP_ELF_SELFTEST", "1", 1);
+    setenv("HSL_TRACE_MMAP", (std::string(files) + "/mm.log").c_str(), 1);
+    setenv("HSL_TRACE_SYSCALL", (std::string(files) + "/sys.log").c_str(), 1);
     apply_probe_cfg(files);
+    apply_env_spec();
 
     // CoreCLR reports init failures on stderr; in an app that channel is gone.
     // Redirect both streams into the sandbox before touching coreclr.
@@ -591,9 +640,34 @@ int run_probe(NativeResourceManager *rm) {
     install_crash_handlers();
     probe_memory();
     probe_dlopen_from_files();
-    probe_custom_loader();
+    // The custom ELF loader self-test mutates its own mappings and is only
+    // needed for loader work; skip it while chasing CoreCLR init so a crash in
+    // the test cannot mask the runtime's own failure.
+    if (getenv("HSL_SKIP_ELF_SELFTEST") == nullptr) {
+        probe_custom_loader();
+    } else {
+        plog("[elf] selftest skipped");
+    }
     probe_execmem();
 
+    // Everything below runs inside CoreCLR; optionally under a syscall tracer.
+    const char *trace_log = getenv("HSL_TRACE_SYSCALL");
+    if (trace_log != nullptr && trace_log[0] != 0) {
+        plog("syscall trace -> %s", trace_log);
+        TraceCtx ctx{dotnet_dir, lib_dir, std::string(files)};
+        return hsl_traced_run(trace_log, &coreclr_phase_thunk, &ctx);
+    }
+    return coreclr_phase(dotnet_dir, lib_dir, files);
+}
+
+// CoreCLR part, factored out so it can run in a ptraced child.
+static int coreclr_phase_thunk(void *arg) {
+    TraceCtx *ctx = (TraceCtx *)arg;
+    return coreclr_phase(ctx->dotnet_dir, ctx->lib_dir, ctx->files.c_str());
+}
+
+static int coreclr_phase(const std::string &dotnet_dir, const std::string &lib_dir, const char *files) {
+    const std::string tmp_dir = std::string(files) + "/tmp";
     // 2. coreclr. Absolute path first, then soname (HAP libs are in the
     //    process linker namespace).
     std::string coreclr_path = lib_dir + "/libcoreclr.so";
@@ -687,12 +761,31 @@ int run_probe(NativeResourceManager *rm) {
 
 NativeResourceManager *g_rm = nullptr;
 
+
 napi_value js_set_resource_manager(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc >= 1) {
         g_rm = OH_ResourceManager_InitNativeResourceManager(env, args[0]);
+    }
+    napi_value ret = nullptr;
+    napi_get_undefined(env, &ret);
+    return ret;
+}
+
+napi_value js_set_env(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    g_env_spec.clear();
+    if (argc >= 1) {
+        size_t len = 0;
+        if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) == napi_ok && len > 0) {
+            std::vector<char> buf(len + 1, 0);
+            napi_get_value_string_utf8(env, args[0], buf.data(), buf.size(), &len);
+            g_env_spec.assign(buf.data(), len);
+        }
     }
     napi_value ret = nullptr;
     napi_get_undefined(env, &ret);
@@ -713,6 +806,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"setResourceManager", nullptr, js_set_resource_manager, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runProbe", nullptr, js_run_probe, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setEnv", nullptr, js_set_env, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     return exports;

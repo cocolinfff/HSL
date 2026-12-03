@@ -9,14 +9,15 @@ import {
   loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
 import {
-  BG_ROOT, BG_TOP_GLOW, BG_DOCK, BG_CARD, BG_INPUT, BORDER, BORDER_SOFT, BORDER_HI,
-  FG, FG_SUB, DIM, ACCENT, ACCENT_TEXT, BTN_SEC, OK, OK_SOFT,
+  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens,
   ProgressInfo, formatBytes
 } from '../common/Theme';
 
 @Entry
 @Component
 struct Import {
+  @State theme: ThemePalette = getThemePalette('blue');
+  @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State pickedPath: string = '';
   @State pickedIsFile: boolean = false;
   @State displayName: string = 'Slay the Spire 2';
@@ -31,6 +32,9 @@ struct Import {
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     storeInit(ctx.filesDir);
+    const s = loadLauncherSettings();
+    this.theme = getThemePalette(s.uiTheme);
+    this.radius = getRadiusTokens(s.uiRadius);
   }
 
   aboutToDisappear(): void {
@@ -87,11 +91,9 @@ struct Import {
       const fu = new fileUri.FileUri(uris[0]);
       this.pickedIsFile = true;
       this.pickedPath = uris[0];
-      if (fu.name.toLowerCase().indexOf('diet') >= 0) {
-        this.displayName = 'Slay the Spire 2 (Diet)';
-      } else {
-        this.displayName = 'Slay the Spire 2';
-      }
+      this.displayName = fu.name.toLowerCase().indexOf('diet') >= 0
+        ? 'Slay the Spire 2 (Diet)'
+        : 'Slay the Spire 2';
       try {
         const f: fs.File = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
         try {
@@ -218,109 +220,111 @@ struct Import {
   build() {
     Column() {
       Row() {
-        Text('导入游戏包').fontSize(18).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+        Text('导入游戏包').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
         Button('返回', { type: ButtonType.Normal })
-          .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
-          .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
+          .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
+          .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
           .onClick(() => router.back())
       }
       .width('100%')
-      .height(56)
+      .height(58)
       .padding({ left: 20, right: 20 })
-      .backgroundColor(BG_DOCK)
-      .border({ width: { bottom: 1 }, color: BORDER })
+      .backgroundColor(this.theme.bgDock)
+      .border({ width: { bottom: 1 }, color: this.theme.border })
 
       Scroll() {
         Column({ space: 14 }) {
           Column({ space: 12 }) {
-            Text('选择来源').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
+            Text('选择来源').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
             Row({ space: 10 }) {
               Button('选择 .pck 文件', { type: ButtonType.Normal })
-                .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).fontWeight(FontWeight.Medium)
-                .height(40).borderRadius(9).layoutWeight(1)
+                .backgroundColor(this.theme.accent).fontColor(this.theme.accentText).fontWeight(FontWeight.Medium)
+                .height(38).borderRadius(this.radius.btn).layoutWeight(1)
                 .enabled(!this.busy)
                 .onClick(() => { this.pickPck(); })
               Button('选择 .zip 压缩包', { type: ButtonType.Normal })
-                .backgroundColor(BTN_SEC).fontColor(FG)
-                .height(40).borderRadius(9).border({ width: 1, color: BORDER_SOFT }).layoutWeight(1)
+                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
+                .height(38).borderRadius(this.radius.btn).layoutWeight(1)
                 .enabled(!this.busy)
                 .onClick(() => { this.pickZip(); })
               Button('选择文件夹', { type: ButtonType.Normal })
-                .backgroundColor(BTN_SEC).fontColor(FG)
-                .height(40).borderRadius(9).border({ width: 1, color: BORDER_SOFT }).layoutWeight(1)
+                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
+                .height(38).borderRadius(this.radius.btn).layoutWeight(1)
                 .enabled(!this.busy)
                 .onClick(() => { this.pickFolder(); })
             }.width('100%')
 
             Row({ space: 8 }) {
               TextInput({ text: this.pickedPath, placeholder: '或直接输入目录路径' })
-                .layoutWeight(1).height(38).backgroundColor(BG_INPUT).fontColor(FG)
-                .placeholderColor(DIM).fontSize(12).borderRadius(8).border({ width: 1, color: BORDER })
+                .layoutWeight(1).height(38).backgroundColor(this.theme.bgInput).fontColor(this.theme.fg)
+                .placeholderColor(this.theme.dim).fontSize(12).borderRadius(this.radius.input)
                 .onChange((v: string) => { this.pickedPath = v; })
               Button('扫描', { type: ButtonType.Normal })
-                .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(38).borderRadius(8)
-                .border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
+                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12)
+                .height(38).borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
                 .onClick(() => this.scan())
             }.width('100%')
           }
-          .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-          .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+          .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
           Column({ space: 12 }) {
             Row() {
-              Text('确认导入').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+              Text('确认导入').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
               if (this.found && this.pckSize > 0) {
                 Text('已就绪 · ' + formatBytes(this.pckSize))
-                  .fontSize(11).fontColor(OK).backgroundColor(OK_SOFT)
-                  .padding({ left: 8, right: 8, top: 3, bottom: 3 }).borderRadius(6)
+                  .fontSize(11).fontColor(this.theme.ok).backgroundColor(this.theme.okSoft)
+                  .padding({ left: 8, right: 8, top: 3, bottom: 3 }).borderRadius(this.radius.chip)
               }
             }.width('100%')
 
             TextInput({ text: this.displayName, placeholder: '版本名称' })
-              .height(38).backgroundColor(BG_INPUT).fontColor(FG).fontSize(13)
-              .placeholderColor(DIM).borderRadius(8).border({ width: 1, color: BORDER })
+              .height(38).backgroundColor(this.theme.bgInput).fontColor(this.theme.fg).fontSize(13)
+              .placeholderColor(this.theme.dim).borderRadius(this.radius.input)
               .onChange((v: string) => { this.displayName = v; })
 
             if (this.busy) {
               Column({ space: 6 }) {
                 Row() {
-                  Text(this.progressPhase).fontSize(12).fontColor(ACCENT).fontWeight(FontWeight.Medium)
+                  Text(this.progressPhase).fontSize(12).fontColor(this.theme.accent).fontWeight(FontWeight.Medium)
                   Blank()
                   Text(this.progressPercent >= 0 ? (this.progressPercent.toString() + '%') : '处理中…')
-                    .fontSize(12).fontColor(FG_SUB)
+                    .fontSize(12).fontColor(this.theme.fgSub)
                 }.width('100%')
                 Progress({
                   value: this.progressPercent >= 0 ? this.progressPercent : 35,
                   total: 100,
                   type: ProgressType.Linear
                 })
-                  .width('100%').height(5).color(ACCENT).backgroundColor('#1E2536')
+                  .width('100%').height(5).color(this.theme.accent).backgroundColor(this.theme.bgTrack)
                   .style({ strokeWidth: 5, enableSmoothEffect: true })
-                Text(this.progressDetail).fontSize(11).fontColor(DIM)
+                Text(this.progressDetail).fontSize(11).fontColor(this.theme.dim)
               }
-              .width('100%').padding(12).borderRadius(10).backgroundColor(BG_INPUT)
+              .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
             } else {
               Text(this.status)
                 .fontSize(12)
-                .fontColor(this.found ? OK : DIM)
-                .padding(10)
+                .fontColor(this.found ? this.theme.ok : this.theme.fgSub)
+                .padding(12)
                 .width('100%')
-                .borderRadius(8)
-                .backgroundColor(BG_INPUT)
+                .borderRadius(this.radius.item)
+                .backgroundColor(this.theme.bgCardAlt)
             }
 
-            Button(this.busy ? '导入中…' : '开始导入', { type: ButtonType.Capsule })
-              .backgroundColor(this.found && !this.busy ? ACCENT : '#242B3B')
-              .fontColor(this.found && !this.busy ? ACCENT_TEXT : DIM)
-              .fontWeight(FontWeight.Bold)
+            Button(this.busy ? '导入中…' : '开始导入', { type: ButtonType.Normal })
+              .backgroundColor(this.found && !this.busy ? this.theme.accent : this.theme.bgTrack)
+              .fontColor(this.found && !this.busy ? this.theme.accentText : this.theme.dim)
+              .fontWeight(FontWeight.Medium)
+              .borderRadius(this.radius.btn)
               .width('100%').height(42)
               .enabled(this.found && !this.busy)
               .onClick(() => { this.doImport(); })
           }
-          .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-          .border({ width: 1, color: this.found ? BORDER_HI : BORDER }).alignItems(HorizontalAlign.Start)
+          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+          .border({ width: 1, color: this.found ? this.theme.borderHi : this.theme.border })
+          .alignItems(HorizontalAlign.Start)
         }
-        .padding(20)
+        .padding(18)
         .width('100%')
       }
       .layoutWeight(1)
@@ -328,9 +332,6 @@ struct Import {
     }
     .width('100%')
     .height('100%')
-    .linearGradient({
-      angle: 180,
-      colors: [[BG_TOP_GLOW, 0.0], [BG_ROOT, 0.35], [BG_ROOT, 1.0]]
-    })
+    .backgroundColor(this.theme.bgRoot)
   }
 }

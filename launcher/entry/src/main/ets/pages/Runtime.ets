@@ -5,16 +5,17 @@ import {
   RuntimePack, InstallResult, listRuntimePacks, activeRuntimeId, setActiveRuntime,
   removeRuntimePack, installRuntimeZip, downloadRuntime
 } from '../common/Runtime';
-import { storeInit } from '../common/Store';
+import { storeInit, loadLauncherSettings } from '../common/Store';
 import {
-  BG_ROOT, BG_TOP_GLOW, BG_DOCK, BG_CARD, BG_CARD_ALT, BG_INPUT, BORDER, BORDER_SOFT, BORDER_HI,
-  FG, FG_SUB, DIM, ACCENT, ACCENT_SOFT, ACCENT_TEXT, BTN_SEC,
-  OK, OK_SOFT, ERR, ERR_SOFT, INFO, INFO_SOFT, ProgressInfo, formatBytes, formatDateTime
+  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens,
+  ProgressInfo, formatBytes, formatDateTime
 } from '../common/Theme';
 
 @Entry
 @Component
 struct RuntimePage {
+  @State theme: ThemePalette = getThemePalette('blue');
+  @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State packs: RuntimePack[] = [];
   @State active: string = '';
   @State url: string = '';
@@ -35,6 +36,9 @@ struct RuntimePage {
   }
 
   private refresh(): void {
+    const s = loadLauncherSettings();
+    this.theme = getThemePalette(s.uiTheme);
+    this.radius = getRadiusTokens(s.uiRadius);
     this.packs = listRuntimePacks();
     this.active = activeRuntimeId();
   }
@@ -106,44 +110,44 @@ struct RuntimePage {
   @Builder
   packCard(p: RuntimePack) {
     Row() {
-      Circle({ width: 9, height: 9 })
-        .fill(p.id === this.active ? ACCENT : '#363F54')
+      Circle({ width: 8, height: 8 })
+        .fill(p.id === this.active ? this.theme.accent : this.theme.dim)
         .margin({ right: 12 })
 
       Column({ space: 4 }) {
         Row({ space: 8 }) {
-          Text(p.id).fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
+          Text(p.id).fontSize(14).fontColor(p.id === this.active ? this.theme.onAccentSoft : this.theme.fg).fontWeight(FontWeight.Medium)
           Text('v' + p.version)
-            .fontSize(11).fontColor(p.id === this.active ? ACCENT : FG_SUB)
-            .backgroundColor(p.id === this.active ? ACCENT_SOFT : BG_CARD)
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(5)
+            .fontSize(11).fontColor(p.id === this.active ? this.theme.accent : this.theme.fgSub)
+            .backgroundColor(p.id === this.active ? this.theme.bgCard : this.theme.bgInput)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(this.radius.chip)
           if (p.id === this.active) {
             Text('使用中')
-              .fontSize(10).fontColor(OK).backgroundColor(OK_SOFT)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(5)
+              .fontSize(10).fontColor(this.theme.ok).backgroundColor(this.theme.okSoft)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(this.radius.chip)
           }
           Text(formatBytes(p.bytes))
-            .fontSize(10).fontColor(INFO).backgroundColor(INFO_SOFT)
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(5)
+            .fontSize(10).fontColor(this.theme.info).backgroundColor(this.theme.infoSoft)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(this.radius.chip)
         }
         Text('安装于 ' + formatDateTime(p.installedAt))
-          .fontSize(11).fontColor(DIM)
+          .fontSize(11).fontColor(this.theme.dim)
       }
       .alignItems(HorizontalAlign.Start).layoutWeight(1)
 
       Row({ space: 8 }) {
         Button(p.id === this.active ? '当前' : '启用', { type: ButtonType.Normal })
-          .backgroundColor(p.id === this.active ? BTN_SEC : ACCENT)
-          .fontColor(p.id === this.active ? DIM : ACCENT_TEXT)
-          .fontSize(12).height(32).borderRadius(8).padding({ left: 12, right: 12 })
+          .backgroundColor(p.id === this.active ? this.theme.btnSec : this.theme.accent)
+          .fontColor(p.id === this.active ? this.theme.dim : this.theme.accentText)
+          .fontSize(12).height(32).borderRadius(this.radius.btn).padding({ left: 12, right: 12 })
           .enabled(p.id !== this.active)
           .onClick(() => {
             setActiveRuntime(p.id);
             this.refresh();
           })
         Button('删除', { type: ButtonType.Normal })
-          .backgroundColor(ERR_SOFT).fontColor(ERR)
-          .fontSize(12).height(32).borderRadius(8).padding({ left: 12, right: 12 })
+          .backgroundColor(this.theme.errSoft).fontColor(this.theme.err)
+          .fontSize(12).height(32).borderRadius(this.radius.btn).padding({ left: 12, right: 12 })
           .onClick(() => {
             removeRuntimePack(p.id);
             this.refresh();
@@ -151,45 +155,43 @@ struct RuntimePage {
       }
     }
     .width('100%')
-    .padding(14)
-    .borderRadius(12)
-    .backgroundColor(p.id === this.active ? BG_CARD_ALT : BG_INPUT)
-    .border({ width: 1, color: p.id === this.active ? BORDER_HI : BORDER })
+    .padding(12)
+    .borderRadius(this.radius.item)
+    .backgroundColor(p.id === this.active ? this.theme.accentSoft : this.theme.bgCardAlt)
   }
 
   build() {
     Column() {
       Row() {
-        Text('运行时管理').fontSize(18).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+        Text('运行时管理').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
         Button('返回', { type: ButtonType.Normal })
-          .backgroundColor(BTN_SEC).fontColor(FG_SUB).fontSize(12).height(32)
-          .borderRadius(9).border({ width: 1, color: BORDER }).padding({ left: 14, right: 14 })
+          .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
+          .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
           .onClick(() => router.back())
       }
       .width('100%')
-      .height(56)
+      .height(58)
       .padding({ left: 20, right: 20 })
-      .backgroundColor(BG_DOCK)
-      .border({ width: { bottom: 1 }, color: BORDER })
+      .backgroundColor(this.theme.bgDock)
+      .border({ width: { bottom: 1 }, color: this.theme.border })
 
       Scroll() {
         Column({ space: 14 }) {
           Column({ space: 12 }) {
-            Text('安装运行时包').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
+            Text('安装运行时包').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
             Row({ space: 10 }) {
               TextInput({ text: this.url, placeholder: '输入运行时 .zip 链接（https://…）' })
-                .layoutWeight(1).height(38).backgroundColor(BG_INPUT).fontColor(FG).fontSize(12)
-                .placeholderColor(DIM).borderRadius(8).border({ width: 1, color: BORDER_SOFT })
+                .layoutWeight(1).height(38).backgroundColor(this.theme.bgInput).fontColor(this.theme.fg).fontSize(12)
+                .placeholderColor(this.theme.dim).borderRadius(this.radius.input)
                 .onChange((v: string) => { this.url = v; })
               Button('下载安装', { type: ButtonType.Normal })
-                .backgroundColor(ACCENT).fontColor(ACCENT_TEXT).fontWeight(FontWeight.Medium)
-                .fontSize(12).height(38).borderRadius(8).padding({ left: 14, right: 14 })
+                .backgroundColor(this.theme.accent).fontColor(this.theme.accentText).fontWeight(FontWeight.Medium)
+                .fontSize(12).height(38).borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
                 .enabled(!this.busy && this.url.trim().length > 0)
                 .onClick(() => { this.download(); })
               Button('本地 .zip', { type: ButtonType.Normal })
-                .backgroundColor(BTN_SEC).fontColor(FG)
-                .fontSize(12).height(38).borderRadius(8).border({ width: 1, color: BORDER_SOFT })
-                .padding({ left: 14, right: 14 })
+                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
+                .fontSize(12).height(38).borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
                 .enabled(!this.busy)
                 .onClick(() => { this.importZip(); })
             }.width('100%')
@@ -197,50 +199,50 @@ struct RuntimePage {
             if (this.busy) {
               Column({ space: 6 }) {
                 Row() {
-                  Text(this.progressPhase).fontSize(12).fontColor(ACCENT).fontWeight(FontWeight.Medium)
+                  Text(this.progressPhase).fontSize(12).fontColor(this.theme.accent).fontWeight(FontWeight.Medium)
                   Blank()
                   Text(this.progressPercent >= 0 ? (this.progressPercent.toString() + '%') : '处理中…')
-                    .fontSize(12).fontColor(FG_SUB)
+                    .fontSize(12).fontColor(this.theme.fgSub)
                 }.width('100%')
                 Progress({
                   value: this.progressPercent >= 0 ? this.progressPercent : 35,
                   total: 100,
                   type: ProgressType.Linear
                 })
-                  .width('100%').height(5).color(ACCENT).backgroundColor('#1E2536')
+                  .width('100%').height(5).color(this.theme.accent).backgroundColor(this.theme.bgTrack)
                   .style({ strokeWidth: 5, enableSmoothEffect: true })
-                Text(this.progressDetail).fontSize(11).fontColor(DIM)
+                Text(this.progressDetail).fontSize(11).fontColor(this.theme.dim)
               }
-              .width('100%').padding(12).borderRadius(10).backgroundColor(BG_INPUT)
+              .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
             } else if (this.status.length > 0) {
               Text(this.status)
                 .fontSize(12)
-                .fontColor(FG_SUB)
-                .padding(10)
+                .fontColor(this.theme.fgSub)
+                .padding(12)
                 .width('100%')
-                .borderRadius(8)
-                .backgroundColor(BG_INPUT)
+                .borderRadius(this.radius.item)
+                .backgroundColor(this.theme.bgCardAlt)
             }
           }
-          .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-          .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+          .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
           Column({ space: 10 }) {
             Text('已安装 (' + this.packs.length.toString() + ')')
-              .fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
+              .fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
 
             if (this.packs.length === 0) {
-              Text('未安装外部运行时包，当前使用内置运行时。').fontSize(12).fontColor(DIM).padding(10)
+              Text('未安装外部运行时包，当前使用内置运行时。').fontSize(12).fontColor(this.theme.dim).padding(10)
             } else {
               ForEach(this.packs, (p: RuntimePack) => {
                 this.packCard(p)
               }, (p: RuntimePack) => p.id + '_' + p.installedAt.toString())
             }
           }
-          .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-          .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+          .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
         }
-        .padding(20)
+        .padding(18)
         .width('100%')
       }
       .layoutWeight(1)
@@ -248,9 +250,6 @@ struct RuntimePage {
     }
     .width('100%')
     .height('100%')
-    .linearGradient({
-      angle: 180,
-      colors: [[BG_TOP_GLOW, 0.0], [BG_ROOT, 0.35], [BG_ROOT, 1.0]]
-    })
+    .backgroundColor(this.theme.bgRoot)
   }
 }

@@ -82,12 +82,14 @@ def main() -> int:
     shutil.copyfile(musl / "libstdc++.so.6.0.32", musl / "libstdc++.so.6")
     (musl / "libstdc++.so.6.0.32").unlink()
 
-    # Empty DSO with the SONAME CoreCLR/libraries ask for.
-    empty_c = out / "empty.c"
-    empty_c.write_text("int hsl_libc_shim_dummy;\n", encoding="utf-8")
+    # Stand-in for the SONAME CoreCLR links against. No longer empty: it owns
+    # mmap/mprotect/munmap so PAL's address-hint contract can be honoured (see
+    # loader/shim/libc_openharmony.cpp).
+    libc_src = env.HSL / "loader" / "shim" / "libc_openharmony.cpp"
     libc_shim = out / "libc.musl-aarch64.so.1"
-    run([CLANG, "--target=aarch64-linux-ohos", f"--sysroot={SYSROOT}", "-shared", "-fPIC",
-         "-nostdlib", "-Wl,-soname,libc.musl-aarch64.so.1", "-o", libc_shim, empty_c],
+    run([CLANGXX, "--target=aarch64-linux-ohos", f"--sysroot={SYSROOT}", "-shared", "-fPIC",
+         "-O2", "-fno-builtin", "-nostdlib++", "-fuse-ld=lld",
+         "-Wl,-soname,libc.musl-aarch64.so.1", "-o", libc_shim, libc_src],
         "libc shim")
 
     shim_src = env.HSL / "loader" / "shim" / "hslshim.cpp"

@@ -88,6 +88,71 @@ extern "C" long syscall(long n, ...) {
     return ret;
 }
 
+
+// ---- memory syscall tracer -------------------------------------------
+// PAL's VirtualAlloc fails with ERROR_INVALID_ADDRESS when mmap does not return
+// the requested address, and GC/EE init then aborts with 0x800701E7 without a
+// useful message. Trace every mapping so the failing request is unambiguous.
+// Enabled by HSL_TRACE_MMAP=<path>; costs nothing otherwise.
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+static int g_mm_fd = -2;
+
+static void mm_trace(const char *op, void *addr, size_t len, int extra,
+                     long arg4, void *ret) {
+    if (g_mm_fd == -2) {
+        const char *path = getenv("HSL_TRACE_MMAP");
+        g_mm_fd = (path != nullptr && path[0] != 0) ? open(path, O_CREAT | O_WRONLY | O_APPEND, 0644) : -1;
+    }
+    if (g_mm_fd < 0) {
+        return;
+    }
+    char line[192];
+    int n = snprintf(line, sizeof(line), "%s addr=%p len=%zu x=%d a4=%ld ret=%p\n",
+                     op, addr, len, extra, arg4, ret);
+    if (n > 0) {
+        ssize_t ignored = write(g_mm_fd, line, (size_t)n);
+        (void)ignored;
+    }
+}
+
+static void *shim_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
+    long r = raw_syscall6(SYS_mmap, (long)addr, (long)len, prot, flags, fd, off);
+    if (r < 0 && r > -4096) {
+        errno = (int)-r;
+        r = -1;
+    }
+    mm_trace("mmap", addr, len, prot, (long)flags, (void *)r);
+    return (void *)r;
+}
+
+extern "C" void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+    return shim_mmap(addr, len, prot, flags, fd, (long)off);
+}
+
+extern "C" int mprotect(void *addr, size_t len, int prot) {
+    long r = raw_syscall6(SYS_mprotect, (long)addr, (long)len, prot, 0, 0, 0);
+    if (r < 0 && r > -4096) {
+        errno = (int)-r;
+        r = -1;
+    }
+    mm_trace("mprotect", addr, len, prot, 0, (void *)r);
+    return (int)r;
+}
+
+extern "C" int munmap(void *addr, size_t len) {
+    long r = raw_syscall6(SYS_munmap, (long)addr, (long)len, 0, 0, 0, 0);
+    if (r < 0 && r > -4096) {
+        errno = (int)-r;
+        r = -1;
+    }
+    mm_trace("munmap", addr, len, 0, 0, (void *)r);
+    return (int)r;
+}
+
 extern "C" char *secure_getenv(const char *name) {
     return getenv(name);
 }

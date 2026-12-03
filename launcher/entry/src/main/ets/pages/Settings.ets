@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import {
   VersionMeta, LauncherSettings,
@@ -12,15 +12,15 @@ import {
 } from '../common/GameStorage';
 import { LanInbox } from '../common/LanInbox';
 import {
-  BG_ROOT, BG_TOP_GLOW, BG_DOCK, BG_CARD, BG_INPUT, BORDER, BORDER_SOFT,
-  FG, FG_SUB, DIM, ACCENT, ACCENT_SOFT, BTN_SEC,
-  OK, OK_SOFT, WARN, WARN_SOFT, ERR, ERR_SOFT, INFO, INFO_SOFT,
-  formatBytes, formatDateTime
+  ThemePalette, RadiusTokens, THEME_PRESETS, RADIUS_PRESETS,
+  getThemePalette, getRadiusTokens, formatBytes, formatDateTime
 } from '../common/Theme';
 
 @Entry
 @Component
 struct SettingsPage {
+  @State theme: ThemePalette = getThemePalette('blue');
+  @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State rootPath: string = '';
   @State publicMode: boolean = false;
   @State permOk: boolean = false;
@@ -39,12 +39,31 @@ struct SettingsPage {
   }
 
   private refresh(): void {
+    this.settings = loadLauncherSettings();
+    this.theme = getThemePalette(this.settings.uiTheme);
+    this.radius = getRadiusTokens(this.settings.uiRadius);
     this.rootPath = storageRoot();
     this.publicMode = isPublic();
     this.permOk = hasDownloadPermission();
     this.cache = getCacheStatus();
     this.versions = listVersions();
-    this.settings = loadLauncherSettings();
+  }
+
+  private applyUiSettings(msg: string): void {
+    saveLauncherSettings(this.settings);
+    this.theme = getThemePalette(this.settings.uiTheme);
+    this.radius = getRadiusTokens(this.settings.uiRadius);
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      ctx.getApplicationContext().setColorMode(
+        this.theme.isDark
+          ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+          : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
+      );
+    } catch (e) {
+    }
+    AppStorage.setOrCreate<number>('hslThemeTick', Date.now());
+    this.tip = msg;
   }
 
   private async recheckPermission(): Promise<void> {
@@ -92,190 +111,266 @@ struct SettingsPage {
   @Builder
   pill(label: string, fg: string, bg: string) {
     Text(label)
-      .fontSize(10)
+      .fontSize(11)
       .fontColor(fg)
       .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-      .borderRadius(5)
+      .borderRadius(this.radius.chip)
       .backgroundColor(bg)
   }
 
   build() {
     Column() {
       Row() {
-        Text('设置').fontSize(18).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+        Text('设置').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
         if (this.tip.length > 0) {
-          Text(this.tip).fontSize(12).fontColor(ACCENT).margin({ right: 14 })
+          Text(this.tip).fontSize(12).fontColor(this.theme.accent).margin({ right: 14 })
         }
         Button('返回', { type: ButtonType.Normal })
-          .backgroundColor(BTN_SEC)
-          .fontColor(FG_SUB)
+          .backgroundColor(this.theme.btnSec)
+          .fontColor(this.theme.fg)
           .fontSize(12)
-          .height(32)
-          .borderRadius(9)
-          .border({ width: 1, color: BORDER })
-          .padding({ left: 14, right: 14 })
+          .height(34)
+          .borderRadius(this.radius.btn)
+          .padding({ left: 16, right: 16 })
           .onClick(() => router.back())
       }
       .width('100%')
-      .height(56)
+      .height(58)
       .padding({ left: 20, right: 20 })
-      .backgroundColor(BG_DOCK)
-      .border({ width: { bottom: 1 }, color: BORDER })
+      .backgroundColor(this.theme.bgDock)
+      .border({ width: { bottom: 1 }, color: this.theme.border })
 
       Scroll() {
-        Row({ space: 16 }) {
-          // Left Column
+        Row({ space: 14 }) {
+          // Left Column: Theme & UI + Preferences
           Column({ space: 14 }) {
+            // Theme & UI Card
+            Column({ space: 14 }) {
+              Text('主题与界面').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+
+              // Color Theme Selector
+              Column({ space: 8 }) {
+                Text('主题配色').fontSize(12).fontColor(this.theme.fgSub)
+                Row({ space: 6 }) {
+                  ForEach(THEME_PRESETS, (tp: ThemePalette) => {
+                    Column({ space: 6 }) {
+                      Circle({ width: 18, height: 18 })
+                        .fill(tp.swatch)
+                        .border({
+                          width: this.settings.uiTheme === tp.id ? 2 : 0,
+                          color: this.theme.fg
+                        })
+                      Text(tp.label)
+                        .fontSize(11)
+                        .fontColor(this.settings.uiTheme === tp.id ? this.theme.onAccentSoft : this.theme.fgSub)
+                        .fontWeight(this.settings.uiTheme === tp.id ? FontWeight.Medium : FontWeight.Normal)
+                    }
+                    .layoutWeight(1)
+                    .padding({ top: 10, bottom: 10 })
+                    .borderRadius(this.radius.item)
+                    .backgroundColor(this.settings.uiTheme === tp.id ? this.theme.accentSoft : this.theme.bgCardAlt)
+                    .border({
+                      width: 1,
+                      color: this.settings.uiTheme === tp.id ? this.theme.borderHi : this.theme.border
+                    })
+                    .onClick(() => {
+                      this.settings.uiTheme = tp.id;
+                      this.applyUiSettings('主题已切换为 ' + tp.label);
+                    })
+                  }, (tp: ThemePalette) => tp.id)
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+
+              // Corner Radius Selector
+              Column({ space: 8 }) {
+                Text('圆角风格').fontSize(12).fontColor(this.theme.fgSub)
+                Row({ space: 6 }) {
+                  ForEach(RADIUS_PRESETS, (rp: RadiusTokens) => {
+                    Button(rp.label, { type: ButtonType.Normal })
+                      .height(34)
+                      .fontSize(12)
+                      .layoutWeight(1)
+                      .borderRadius(this.radius.btn)
+                      .backgroundColor(this.settings.uiRadius === rp.id ? this.theme.accentSoft : this.theme.bgCardAlt)
+                      .fontColor(this.settings.uiRadius === rp.id ? this.theme.onAccentSoft : this.theme.fgSub)
+                      .border({
+                        width: 1,
+                        color: this.settings.uiRadius === rp.id ? this.theme.borderHi : this.theme.border
+                      })
+                      .onClick(() => {
+                        this.settings.uiRadius = rp.id;
+                        this.applyUiSettings('圆角已设为 ' + rp.label);
+                      })
+                  }, (rp: RadiusTokens) => rp.id)
+                }
+                .width('100%')
+              }
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+
+              // UI Animations Toggle
+              Row() {
+                Column({ space: 2 }) {
+                  Text('界面过渡动画').fontSize(13).fontColor(this.theme.fg)
+                  Text('关闭后切换更干脆，适合低功耗模式').fontSize(11).fontColor(this.theme.dim)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: this.settings.uiAnimations })
+                  .selectedColor(this.theme.accent)
+                  .onChange((on: boolean) => {
+                    this.settings.uiAnimations = on;
+                    this.applyUiSettings(on ? '已开启界面动画' : '已关闭界面动画');
+                  })
+              }
+              .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
+            }
+            .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
+
             // Storage & Permission
             Column({ space: 10 }) {
               Row() {
-                Text('存储目录').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+                Text('存储目录').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
                 this.pill(
                   this.publicMode ? (this.permOk ? '已授权' : '待授权') : '沙盒模式',
-                  this.publicMode && this.permOk ? OK : WARN,
-                  this.publicMode && this.permOk ? OK_SOFT : WARN_SOFT
+                  this.publicMode && this.permOk ? this.theme.ok : this.theme.warn,
+                  this.publicMode && this.permOk ? this.theme.okSoft : this.theme.warnSoft
                 )
               }.width('100%')
 
               Text(this.rootPath.length > 0 ? this.rootPath : '-')
-                .fontSize(12).fontColor(FG_SUB).wordBreak(WordBreak.BREAK_ALL)
-                .width('100%').padding(10).borderRadius(9).backgroundColor(BG_INPUT)
-                .border({ width: 1, color: BORDER })
+                .fontSize(12).fontColor(this.theme.fgSub).wordBreak(WordBreak.BREAK_ALL)
+                .width('100%').padding(10).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
 
               Button('检查 / 申请权限', { type: ButtonType.Normal })
-                .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
-                .borderRadius(8).border({ width: 1, color: BORDER_SOFT })
+                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
+                .borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
                 .onClick(() => { this.recheckPermission(); })
             }
-            .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-            .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+            .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
 
+          // Right Column: Cache, LAN, Preferences, Packages
+          Column({ space: 14 }) {
             // Cache Management
             Column({ space: 10 }) {
               Row() {
-                Text('运行缓存').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+                Text('运行缓存').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
                 this.pill(
                   this.cache.exists ? formatBytes(this.cache.size) : '未缓存',
-                  this.cache.exists ? INFO : DIM,
-                  this.cache.exists ? INFO_SOFT : BG_INPUT
+                  this.cache.exists ? this.theme.info : this.theme.dim,
+                  this.cache.exists ? this.theme.infoSoft : this.theme.bgCardAlt
                 )
               }.width('100%')
 
               Row({ space: 10 }) {
                 Button(this.busy ? '同步中…' : '校验缓存', { type: ButtonType.Normal })
-                  .backgroundColor(BTN_SEC).fontColor(FG).fontSize(12).height(34)
-                  .borderRadius(8).border({ width: 1, color: BORDER_SOFT }).layoutWeight(1)
+                  .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12)
+                  .height(34).borderRadius(this.radius.btn).layoutWeight(1)
                   .enabled(!this.busy)
                   .onClick(() => { this.warmCache(); })
 
                 Button('清理缓存', { type: ButtonType.Normal })
-                  .backgroundColor(ERR_SOFT).fontColor(ERR).fontSize(12).height(34)
-                  .borderRadius(8).layoutWeight(1)
+                  .backgroundColor(this.theme.errSoft).fontColor(this.theme.err).fontSize(12)
+                  .height(34).borderRadius(this.radius.btn).layoutWeight(1)
                   .enabled(this.cache.exists && !this.busy)
                   .onClick(() => { this.dropCache(); })
               }.width('100%')
             }
-            .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-            .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+            .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
-            // LAN Debug Inbox
-            Column({ space: 8 }) {
-              Row() {
-                Text('局域网推送').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
-                this.pill(
-                  LanInbox.isListening() ? ('TCP ' + LanInbox.getPort().toString()) : '未监听',
-                  LanInbox.isListening() ? OK : DIM,
-                  LanInbox.isListening() ? OK_SOFT : BG_INPUT
-                )
-              }.width('100%')
-
-              if (LanInbox.lastEvent.length > 0) {
-                Text('最近: ' + LanInbox.lastEvent + ' (' + formatDateTime(LanInbox.lastReceivedAt) + ')')
-                  .fontSize(11).fontColor(ACCENT)
-              } else {
-                Text('端口 ' + LanInbox.getPort().toString() + ' 可直接接收运行时与 PCK 推送')
-                  .fontSize(11).fontColor(DIM)
-              }
-            }
-            .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-            .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
-          }
-          .layoutWeight(1)
-          .alignItems(HorizontalAlign.Start)
-
-          // Right Column
-          Column({ space: 14 }) {
-            // Preferences
+            // General Preferences & LAN
             Column({ space: 10 }) {
-              Text('偏好').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold)
+              Text('常规').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
 
               Row() {
-                Text('删除二次确认').fontSize(13).fontColor(FG).layoutWeight(1)
+                Text('删除二次确认').fontSize(13).fontColor(this.theme.fg).layoutWeight(1)
                 Toggle({ type: ToggleType.Switch, isOn: this.settings.confirmBeforeDelete })
-                  .selectedColor(ACCENT)
+                  .selectedColor(this.theme.accent)
                   .onChange((on: boolean) => {
                     this.settings.confirmBeforeDelete = on;
                     saveLauncherSettings(this.settings);
                     this.tip = '已保存';
                   })
               }
-              .width('100%').padding(12).borderRadius(10).backgroundColor(BG_INPUT)
-              .border({ width: 1, color: BORDER })
+              .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
+
+              Row() {
+                Column({ space: 2 }) {
+                  Text('局域网推送').fontSize(13).fontColor(this.theme.fg)
+                  Text(LanInbox.lastEvent.length > 0
+                    ? ('最近: ' + LanInbox.lastEvent)
+                    : ('TCP ' + LanInbox.getPort().toString()))
+                    .fontSize(11).fontColor(this.theme.dim)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                this.pill(
+                  LanInbox.isListening() ? '监听中' : '未监听',
+                  LanInbox.isListening() ? this.theme.ok : this.theme.dim,
+                  LanInbox.isListening() ? this.theme.okSoft : this.theme.bgInput
+                )
+              }
+              .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
             }
-            .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-            .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+            .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
             // Game Packages Management
             Column({ space: 10 }) {
               Row() {
-                Text('已导入游戏包').fontSize(14).fontColor(FG).fontWeight(FontWeight.Bold).layoutWeight(1)
+                Text('已导入游戏包').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
                 Button('+ 导入', { type: ButtonType.Normal })
-                  .height(26).fontSize(11).backgroundColor(ACCENT_SOFT).fontColor(ACCENT)
-                  .borderRadius(7).padding({ left: 10, right: 10 })
+                  .height(26).borderRadius(this.radius.btn).fontSize(11)
+                  .backgroundColor(this.theme.accentSoft).fontColor(this.theme.onAccentSoft)
+                  .padding({ left: 10, right: 10 })
                   .onClick(() => { router.pushUrl({ url: 'pages/Import' }); })
               }.width('100%')
 
               if (this.versions.length === 0) {
-                Text('暂无游戏包').fontSize(12).fontColor(DIM).padding(8)
+                Text('暂无游戏包').fontSize(12).fontColor(this.theme.dim).padding(8)
               } else {
                 ForEach(this.versions, (v: VersionMeta) => {
                   Row() {
                     Column({ space: 3 }) {
                       Row({ space: 6 }) {
-                        Text(v.name).fontSize(13).fontColor(FG).fontWeight(FontWeight.Medium)
-                        this.pill(formatBytes(v.pckBytes), FG_SUB, BG_CARD)
+                        Text(v.name).fontSize(13).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+                        this.pill(formatBytes(v.pckBytes), this.theme.fgSub, this.theme.bgInput)
                       }
                       Text('导入于 ' + formatDateTime(v.importedAt))
-                        .fontSize(11).fontColor(DIM)
+                        .fontSize(11).fontColor(this.theme.dim)
                     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
 
                     Button(this.confirmDeleteVersionId === v.id ? '确认删除' : '删除', { type: ButtonType.Normal })
-                      .height(28).fontSize(11)
-                      .backgroundColor(this.confirmDeleteVersionId === v.id ? ERR : ERR_SOFT)
-                      .fontColor(this.confirmDeleteVersionId === v.id ? '#1A0708' : ERR)
-                      .borderRadius(7).padding({ left: 10, right: 10 })
+                      .height(28).borderRadius(this.radius.btn).fontSize(11)
+                      .backgroundColor(this.confirmDeleteVersionId === v.id ? this.theme.err : this.theme.errSoft)
+                      .fontColor(this.confirmDeleteVersionId === v.id ? '#3B0808' : this.theme.err)
+                      .padding({ left: 10, right: 10 })
                       .onClick(() => { this.removeVersion(v); })
                   }
-                  .width('100%').padding(11).borderRadius(10).backgroundColor(BG_INPUT)
-                  .border({ width: 1, color: BORDER })
+                  .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
                 }, (v: VersionMeta) => v.id + '_' + v.importedAt.toString())
               }
             }
-            .width('100%').padding(16).borderRadius(14).backgroundColor(BG_CARD)
-            .border({ width: 1, color: BORDER }).alignItems(HorizontalAlign.Start)
+            .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
             // About
             Row() {
-              Text('HSL 启动器').fontSize(13).fontColor(FG_SUB).fontWeight(FontWeight.Medium).layoutWeight(1)
-              Text('arm64-v8a · HarmonyOS PC').fontSize(11).fontColor(DIM)
+              Text('HSL 启动器').fontSize(13).fontColor(this.theme.fgSub).fontWeight(FontWeight.Medium).layoutWeight(1)
+              Text('arm64-v8a · HarmonyOS PC').fontSize(11).fontColor(this.theme.dim)
             }
-            .width('100%').padding(14).borderRadius(14).backgroundColor(BG_CARD)
-            .border({ width: 1, color: BORDER })
+            .width('100%').padding(14).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border })
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
         }
-        .padding(20)
+        .padding(18)
         .width('100%')
         .alignItems(VerticalAlign.Top)
       }
@@ -284,9 +379,6 @@ struct SettingsPage {
     }
     .width('100%')
     .height('100%')
-    .linearGradient({
-      angle: 180,
-      colors: [[BG_TOP_GLOW, 0.0], [BG_ROOT, 0.35], [BG_ROOT, 1.0]]
-    })
+    .backgroundColor(this.theme.bgRoot)
   }
 }

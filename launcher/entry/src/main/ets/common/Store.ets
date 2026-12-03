@@ -69,6 +69,9 @@ export interface LauncherSettings {
   installSource: string; // 'auto' | 'cdn' | 'github' | 'custom'
   customRuntimeUrl: string;
   customDietUrl: string;
+  uiTheme: string;       // 'blue' | 'teal' | 'violet' | 'slate' | 'light'
+  uiRadius: string;      // 'sharp' | 'compact' | 'rounded'
+  uiAnimations: boolean;
 }
 
 const TAG: string = 'HSLStore';
@@ -287,7 +290,10 @@ export function defaultLauncherSettings(): LauncherSettings {
     showTechnicalPaths: false,
     installSource: 'auto',
     customRuntimeUrl: '',
-    customDietUrl: ''
+    customDietUrl: '',
+    uiTheme: 'blue',
+    uiRadius: 'sharp',
+    uiAnimations: true
   };
 }
 
@@ -309,7 +315,10 @@ export function loadLauncherSettings(): LauncherSettings {
       showTechnicalPaths: typeof parsed.showTechnicalPaths === 'boolean' ? parsed.showTechnicalPaths : def.showTechnicalPaths,
       installSource: typeof parsed.installSource === 'string' ? parsed.installSource : def.installSource,
       customRuntimeUrl: typeof parsed.customRuntimeUrl === 'string' ? parsed.customRuntimeUrl : def.customRuntimeUrl,
-      customDietUrl: typeof parsed.customDietUrl === 'string' ? parsed.customDietUrl : def.customDietUrl
+      customDietUrl: typeof parsed.customDietUrl === 'string' ? parsed.customDietUrl : def.customDietUrl,
+      uiTheme: typeof parsed.uiTheme === 'string' ? parsed.uiTheme : def.uiTheme,
+      uiRadius: typeof parsed.uiRadius === 'string' ? parsed.uiRadius : def.uiRadius,
+      uiAnimations: typeof parsed.uiAnimations === 'boolean' ? parsed.uiAnimations : def.uiAnimations
     };
   } catch (e) {
     return def;
