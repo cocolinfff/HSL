@@ -22,3 +22,6 @@ LOCAL_NOTES.md
 **/obj/
 **/bin/
 **/.cxx/
+
+# staged native libs (produced by build_launcher.py)
+launcher/runtime/libs/

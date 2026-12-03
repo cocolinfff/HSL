@@ -16,6 +16,8 @@
   },
   "modules": [
     { "name": "entry", "srcPath": "./entry",
+      "targets": [ { "name": "default", "applyToProducts": ["default"] } ] },
+    { "name": "runtime", "srcPath": "./runtime",
       "targets": [ { "name": "default", "applyToProducts": ["default"] } ] }
   ]
 }
