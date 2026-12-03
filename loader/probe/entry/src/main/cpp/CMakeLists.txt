@@ -9,9 +9,9 @@ if(NOT DEFINED OHOS_ARCH)
 endif()
 
 add_library(hslprobe SHARED probe.cpp
-    ../../../../../../shared/elf/hsl_elf.cpp)
+    ../../../../../../loader/elf/hsl_elf.cpp)
 
-target_include_directories(hslprobe PRIVATE ../../../../../../shared/elf)
+target_include_directories(hslprobe PRIVATE ../../../../../../loader/elf)
 
 target_link_libraries(hslprobe PUBLIC
     libace_napi.z.so

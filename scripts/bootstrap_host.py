@@ -30,9 +30,9 @@ def main() -> int:
         sys.exit(f"!! {src} missing")
     targets = []
     if args.only in ("launcher", "both"):
-        targets.append(ROOT / "phase4-launcher")
+        targets.append(ROOT / "launcher")
     if args.only in ("probe", "both"):
-        targets.append(ROOT / "phase1-coreclr" / "probe")
+        targets.append(ROOT / "loader" / "probe")
     for target in targets:
         dst = target / "node_modules"
         if dst.exists():

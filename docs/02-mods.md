@@ -2,7 +2,7 @@
 
 ## Contract
 
-A mod is a directory `HSL/mods/<id>/` with:
+A mod is a directory `mods/<id>/` with:
 
 ```
 mod.json     {"id":"<id>","name":"...","version":"1.0","autoload":"Name","script":"res://mods/<id>/main.gd"}
@@ -16,7 +16,7 @@ main.gd      Node script, added as an autoload singleton
 
 ## Loading
 
-The engine has one small hook (`HSL/phase3-mods/patch_mod_loader.py`,
+The engine has one small hook (`engine/patches/mod_loader.py`,
 `Main::start()`): before the autoload list is instantiated it looks for
 
 ```

@@ -7,9 +7,9 @@
 | 部分 | 位置 | 作用 |
 |---|---|---|
 | AOT 补丁 | `build/dist/sts2.stripped.so`（patches/STS2Ohos） | 把 ENet 加入地址从硬编码的 `127.0.0.1:33771` 改为读 `HSTS_MP_HOST` |
-| 宿主导出 | `runtime/src/main/cpp/crash_guard.cpp` | 启动时读 `<files>/mp_host.txt`，`setenv("HSTS_MP_HOST", ...)` |
+| 宿主导出 | `launcher/runtime/src/main/cpp/crash_guard.cpp` | 启动时读 `<files>/mp_host.txt`，`setenv("HSTS_MP_HOST", ...)` |
 | 启动器 | `GameStorage.publishMods` + `Store.writeMpHost` | 实例的 `mpHost` 写到 `/data/storage/el2/base/files/mp_host.txt` |
-| PC 中继 | `tools/hsts-relay` → `scripts/pack_relay.py` → `build/relay/HstsRelay-win-x64.zip` | PC 上登录 Steam，加入好友大厅并做 P2P 桥接 |
+| PC 中继 | `tools/hsts-relay`（上游） → `build/relay/HstsRelay-win-x64.zip` | PC 上登录 Steam，加入好友大厅并做 P2P 桥接 |
 
 ## 数据流
 

@@ -29,7 +29,7 @@
   `LanMultiplayerPatches`），宿主日志确认
   `lan multiplayer host=... (from /data/storage/el2/base/files/mp_host.txt)`。
   PC 侧 `build/relay/HstsRelay-win-x64.zip`。
-- Mod：引擎 mod loader（`HSL/phase3-mods/patch_mod_loader.py`）挂载
+- Mod：引擎 mod loader（`engine/patches/mod_loader.py`）挂载
   `<base>/mods/*.pck` 并注册 autoload；`hsts_tuning` 实测加载，
   `render scale 0.50 / vfx density 1.00`。
 - 注意：runtime 模块里的 `crash_guard.cpp` 之前是旧副本（没有 `export_lan_host`），
@@ -40,7 +40,7 @@
 - 数据根统一到 **个人/下载/HSL**（`Environment.getUserDownloadDir()/HSL`），
   游戏、runtime pack、实例、Mod 都在这里；壳仅在启动时把 PCK 缓存到
   `el2/base/files/games/dev/game.pck` 供 `:game` 进程读取（Download 映射在游戏进程不可见）。
-- 引擎兼容补丁（`HSL/phase2-engine/patch_compat_extensions.py`）：原版 PCK 没有
+- 引擎兼容补丁（`engine/patches/compat_gdextension.py`）：原版 PCK 没有
   `openharmony.*` GDExtension 条目时回退到 `android.release.arm64` 的文件名，
   由 `OS_Unix::open_dynamic_library` 的 exe_dir 回退在 HAP libs 中找到 .so。
   真机：原版 PCK + `FMOD Sound System: Successfully initialized`，无 Spine 类错误，
@@ -74,7 +74,7 @@
 
 ## 执行记录（阶段 0 + P4 已落地，P2 暂缓）
 
-- **阶段 0 探针已产出**：`HSL/phase1-coreclr/`
+- **阶段 0 探针已产出**：`loader/probe/`
   - 官方 `linux-musl-arm64` runtime pack 解包（`HSL/scripts/fetch_runtime.py`）。
   - 三个 shim（`HSL/scripts/build_shims.py`）：`libc.musl-aarch64.so.1`（空 DSO 满足
     NEEDED，libc 符号由 OHOS 全局 libc 解析）、Alpine `libstdc++.so.6`/`libgcc_s.so.1`、
@@ -85,7 +85,7 @@
     `Target(21)==42`）。
   - 产物 `build/hsl/probe/hsl-probe-unsigned.hap`（93.6 MB，versionCode 7000002）。
   - **待真机**：需要 HoKit 签名密钥口令，或用户在 HoKit UI 重签。
-- **P4 启动器已产出**：`HSL/phase4-launcher/`
+- **P4 启动器已产出**：`launcher/`
   - 纯 ArkTS/ArkUI（无 Web、无三方 UI 库）；`EntryAbility` 启动器 + `GameAbility`
     （`process: ":game"`）双进程；启动器进程不加载 `libentry.so`/`libgodot.so`。
   - 页面：实例列表、导入（文件夹 / zip / 手输路径）、实例设置（版本、缩放、联机
@@ -194,15 +194,16 @@
 ### 目录约定
 
 ```
-HSL/
+HSL/                  独立仓库根
   README.md            入口：目标、状态、目录说明
-  PLAN.md              本文件（调研 + 计划）
-  phase1-coreclr/      最小 CoreCLR + Harmony 验证工程（独立 HAP，复用 poc/host 的 hvigor 链）
-  phase2-engine/       引擎补丁 delta（相对 build/engine-src）、gd_mono 路径/env 适配说明
-  phase3-compat/       Harmony 补丁集、ModLoader、port_compat 资源生成
-  phase4-launcher/     ArkTS 启动器 + GameAbility(:game) + 导入/实例/Mod UI
-  scripts/             HSL 专用脚本（构建/上机/导出），不修改根 scripts/
-  docs/                阶段报告、实验记录、决策记录
+  docs/PLAN.md         本文件（调研 + 计划）
+  launcher/            ArkTS：entry（壳 UI）+ runtime（GameAbility/:game 进程）
+  loader/              CoreCLR/ELF loader：elf/ 公共代码 + probe/ 探针 HAP
+  engine/patches/      引擎补丁脚本（compat_gdextension.py、mod_loader.py）
+  mods/                mod 源（PCK + autoload）
+  scripts/             构建 / 打包 / 签名 / 推送
+  host-template/       hvigor 模板（node_modules 由 bootstrap 引导）
+  build/               产物（git 忽略）
 ```
 
 原则：
@@ -214,7 +215,7 @@ HSL/
 ### 阶段 0（0.5 天）：实验清单，先证伪
 
 - 解包 runtime pack，量 `libcoreclr.so` 的 NEEDED 与 OHOS 系统库交集。
-- 写 `HSL/phase1-coreclr/probe/`：NAPI 里 `dlopen(libcoreclr.so)` +
+- 写 `loader/probe/`：NAPI 里 `dlopen(libcoreclr.so)` +
   `coreclr_initialize`，只打日志，先确认“能 dlopen、能初始化、能 JIT 一条方法”。
 - 同时验证 ACL：`run_device.py` 读 `bm dump -n com.hsts1.sts2` 的已授权限；
   若缺 `ALLOW_WRITABLE_CODE_MEMORY`，先走 HoKit 重签实验。
@@ -233,7 +234,7 @@ HSL/
 
 ### 阶段 2（P2）：引擎走动态运行时，原版 DLL 起菜单
 
-- 引擎侧只做“可见性/环境”改动（全部落 `HSL/phase2-engine/` 的 patch 脚本，
+- 引擎侧只做“可见性/环境”改动（全部落 `engine/patches/` 的 patch 脚本，
   不改根 `patch_engine.py` 的既有 27 条）：
   1. `GodotSharpDirs::api_assemblies_dir` 指向实例目录（或 `exe_dir` 下软链）；
   2. hostfxr 搜索路径：`DOTNET_ROOT`/`exe_dir`/`files/runtime/` 优先级；
@@ -249,7 +250,7 @@ HSL/
 
 ### 阶段 3（P3）：Harmony 补丁集 + ModLoader + compat 包
 
-- 逐文件迁移 `patches/STS2Ohos/` → `HSL/phase3-compat/Patches/`：
+- 逐文件迁移 `patches/STS2Ohos/` → `engine/patches/Patches/`（未来）：
   `Platform`、`Save`、`Plural`、`Culture`、`Lan`、`Branch`、`Crypto`、`ReleaseInfo`
   先做（机械替换 `[SwitchPrefix]` → `[HarmonyPatch]` + `[HarmonyPrefix]`，
   `SwitchCulture.Ensure()` 保留）；**`ModelDbPatches`(718 行) 最后做**，
@@ -289,7 +290,7 @@ HSL/
 
 ## 六、建议的第一步（等你确认后执行）
 
-在 `HSL/phase1-coreclr/` 落地阶段 0 探针：解包 runtime pack、`dlopen`+`coreclr_initialize`
+在 `loader/probe/` 落地阶段 0 探针：解包 runtime pack、`dlopen`+`coreclr_initialize`
 最小 NAPI 壳、复用 `poc/host` 的 hvigor 与 HoKit 签名链，打一个独立实验 HAP。
 这一步只花半天到两天，却能一次性证伪/证实 HSL 最关键的三个假设（coreclr 可跑、ACL 可签、
 Harmony 可 detour）。

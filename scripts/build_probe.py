@@ -19,7 +19,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _hsl_env as env  # noqa: E402
 
-PROJECT = env.HSL / "phase1-coreclr" / "probe"
+PROJECT = env.HSL / "loader" / "probe"
 HAP = PROJECT / "entry" / "build" / "default" / "outputs" / "default" / "entry-default-unsigned.hap"
 OUT = env.PROBE_OUT
 

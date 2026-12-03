@@ -90,7 +90,7 @@ def main() -> int:
          "-nostdlib", "-Wl,-soname,libc.musl-aarch64.so.1", "-o", libc_shim, empty_c],
         "libc shim")
 
-    shim_src = env.HSL / "phase1-coreclr" / "shim" / "hslshim.cpp"
+    shim_src = env.HSL / "loader" / "shim" / "hslshim.cpp"
     shim_so = out / "libhslshim.so"
     # -fno-builtin avoids clang rewriting getenv/abort calls back to itself.
     run([CLANGXX, "--target=aarch64-linux-ohos", f"--sysroot={SYSROOT}", "-shared", "-fPIC",

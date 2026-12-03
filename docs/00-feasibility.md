@@ -47,7 +47,7 @@
 - 原版 PCK 的 `.gdextension` 只有 `android.*.arm64` 条目，没有 `openharmony.*`。
   之前静态移植的做法是改 PCK 追加条目，这会污染游戏数据，也是“设置里出现渲染倍率”
   的来源（patched PCK 还注入了 `ohos_render_scale.gd` autoload）。
-- 现在改为引擎侧兼容：`HSL/phase2-engine/patch_compat_extensions.py` 在
+- 现在改为引擎侧兼容：`engine/patches/compat_gdextension.py` 在
   `GDExtensionLibraryLoader::find_extension_library()` 里，当没有匹配到当前平台条目时，
   回退到 `android.release.arm64` 的**文件名**，指向 `res://libs/arm64-v8a/<name>`。
   `OS_Unix::open_dynamic_library()` 本来就会把裸文件名回退到 exe_dir（HAP 的 libs 目录），
@@ -57,7 +57,7 @@
   `No GDExtension library ... sentry.gdextension`，非致命。
 - 重新构建顺序：
   ```
-  py -3 -I HSL/phase2-engine/patch_compat_extensions.py
+  py -3 -I engine/patches/compat_gdextension.py
   uv run --with scons==4.11.1 python -I scripts/build_engine.py     # 增量 ~1.5 min
   cp build/engine-src/bin/libgodot.openharmony...so build/hap-payload/libgodot.so
   py -3 -I HSL/scripts/build_launcher.py --with-devhost

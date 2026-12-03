@@ -17,3 +17,8 @@ LOCAL_NOTES.md
 *.p7b
 *.pem
 *.cer
+
+# .NET / CMake intermediates
+**/obj/
+**/bin/
+**/.cxx/

@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _hsl_env as env  # noqa: E402
 
-PROJECT = env.HSL / "phase4-launcher"
+PROJECT = env.HSL / "launcher"
 PAYLOAD = env.PAYLOAD
 OUT = env.LAUNCHER_OUT
 
