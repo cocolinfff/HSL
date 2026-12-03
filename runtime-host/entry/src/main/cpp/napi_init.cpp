@@ -48,7 +48,10 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -180,60 +183,26 @@ static std::string json_field(const std::string &json, const char *key) {
 }
 
 
-// Extracts resources/rawfile/dotnet/* into <dir>/dotnet once per payload build,
-// so the CoreCLR channel installs as a single HAP.
-static bool hsl_extract_dotnet(const std::string &files_dir) {
-	const std::string marker_path = files_dir + "/dotnet.version";
-	const std::string target = files_dir + "/dotnet";
-	RawDir *raw = OH_ResourceManager_OpenRawDir(resourceManager, "rawfile/dotnet");
-	if (raw == nullptr) {
+// Recursive mkdir; only <files>/ exists when the app starts, everything the
+// runtime needs below it is ours to create.
+static bool hsl_mkdir_p(const std::string &path) {
+	if (path.empty()) {
 		return false;
 	}
-	int count = OH_ResourceManager_GetRawFileCount(raw);
-	std::string want = std::to_string(count);
-	std::string have;
-	FILE *mf = fopen(marker_path.c_str(), "rb");
-	if (mf != nullptr) {
-		char mb[32] = { 0 };
-		size_t mn = fread(mb, 1, sizeof(mb) - 1, mf);
-		fclose(mf);
-		have.assign(mb, mn);
-	}
-	if (have == want) {
-		OH_ResourceManager_CloseRawDir(raw);
-		return true;
-	}
-	mkdir(target.c_str(), 0777);
-	for (int i = 0; i < count; i++) {
-		const char *name = OH_ResourceManager_GetRawFileName(raw, i);
-		if (name == nullptr) {
-			continue;
+	size_t pos = 0;
+	while (pos != std::string::npos) {
+		const size_t slash = path.find('/', pos + 1);
+		const std::string cur = path.substr(0, slash == std::string::npos ? path.size() : slash);
+		if (!cur.empty() && cur != "/" && mkdir(cur.c_str(), 0777) != 0 && errno != EEXIST) {
+			return false;
 		}
-		RawFile *rf = OH_ResourceManager_OpenRawFile(resourceManager, (std::string("rawfile/dotnet/") + name).c_str());
-		if (rf == nullptr) {
-			continue;
-		}
-		const std::string out_path = target + "/" + name;
-		FILE *out = fopen(out_path.c_str(), "wb");
-		if (out != nullptr) {
-			char buf[65536];
-			int rd = 0;
-			while ((rd = OH_ResourceManager_ReadRawFile(rf, buf, sizeof(buf))) > 0) {
-				fwrite(buf, 1, (size_t)rd, out);
-			}
-			fclose(out);
-		}
-		OH_ResourceManager_CloseRawFile(rf);
+		pos = slash;
 	}
-	OH_ResourceManager_CloseRawDir(raw);
-	FILE *mw = fopen(marker_path.c_str(), "wb");
-	if (mw != nullptr) {
-		fwrite(want.data(), 1, want.size(), mw);
-		fclose(mw);
-	}
-	fprintf(stderr, "[hsl] dotnet payload extracted: %d files -> %s\n", count, target.c_str());
-	fflush(stderr);
 	return true;
+}
+
+static bool hsl_dir_writable(const char *dir) {
+	return dir != nullptr && dir[0] != 0 && access(dir, W_OK) == 0;
 }
 
 // Reads <files>/launch.json written by GameAbility and prepares the engine launch:
@@ -241,7 +210,6 @@ static bool hsl_extract_dotnet(const std::string &files_dir) {
 static void hsl_prepare_launch() {
 	// context.filesDir is per-module (…/haps/entry/files) even for a single-module
 	// app, so probe both locations.
-	static const char *kFiles = "/data/storage/el2/base/files";
 	static const char *kCandidates[] = {
 		"/data/storage/el2/base/haps/entry/files/launch.json",
 		"/data/storage/el2/base/files/launch.json",
@@ -294,9 +262,31 @@ static void hsl_prepare_launch() {
 	if (!logs.empty()) {
 		setenv("HSL_LOG_DIR", logs.c_str(), 1);
 	}
+	// LAN / HstsRelay multiplayer target. HslLanMultiplayer (built-in mod) reads
+	// HSL_MP_* and the AOT-era patches read HSTS_MP_*, so export both spellings.
+	// Empty values are left alone: an instance with no multiplayer settings keeps
+	// the game's own default (127.0.0.1:33771) and nothing about vanilla changes.
+	const std::string mp_host = json_field(json, "mpHost");
+	const std::string mp_port = json_field(json, "mpPort");
+	const std::string mp_client_id = json_field(json, "mpClientId");
+	if (!mp_host.empty()) {
+		setenv("HSL_MP_HOST", mp_host.c_str(), 1);
+		setenv("HSTS_MP_HOST", mp_host.c_str(), 1);
+	}
+	if (!mp_port.empty()) {
+		setenv("HSL_MP_PORT", mp_port.c_str(), 1);
+		setenv("HSTS_MP_PORT", mp_port.c_str(), 1);
+	}
+	if (!mp_client_id.empty()) {
+		setenv("HSL_MP_CLIENT_ID", mp_client_id.c_str(), 1);
+	}
+	if (!mp_host.empty() || !mp_port.empty() || !mp_client_id.empty()) {
+		fprintf(stderr, "[hsl] mp host=%s port=%s clientId=%s\n",
+				mp_host.c_str(), mp_port.c_str(), mp_client_id.c_str());
+		fflush(stderr);
+	}
 	std::string args_dir = launch_path.substr(0, launch_path.rfind('/'));
 	const std::string args_path = args_dir + "/cl_args.txt";
-	// directory the engine can hand to hostfxr.
 	// CoreCLR channel: the managed payload and the .NET natives ship together in
 	// the HAP libs directory (OHOS only allows dlopen from there).
 	const std::string channel = json_field(json, "channel");
@@ -305,14 +295,61 @@ static void hsl_prepare_launch() {
 		setenv("HSL_MANAGED_DIR", kDotnetLibs, 1);
 		setenv("HSL_DOTNET_LIBS", kDotnetLibs, 1);
 		setenv("HSL_FORCE_DOTNET", "1", 1);
+
+		// Runtime scratch space. CoreCLR/hostfxr create temp files (single-file
+		// bundles, /proc-less fallbacks) and the sandbox has nothing pointing at
+		// a writable TMPDIR by default. <module files>/tmp is what loader/probe
+		// proved writable and is per-instance, so concurrent instances do not
+		// collide.
+		const std::string tmp_dir = args_dir + "/tmp";
+		if (hsl_mkdir_p(tmp_dir)) {
+			setenv("TMPDIR", tmp_dir.c_str(), 1);
+			setenv("TMP", tmp_dir.c_str(), 1);
+			setenv("TEMP", tmp_dir.c_str(), 1);
+		} else {
+			fprintf(stderr, "[hsl] WARN: tmp dir %s not creatable (%s)\n",
+					tmp_dir.c_str(), strerror(errno));
+		}
+		if (!hsl_dir_writable(getenv("HOME"))) {
+			setenv("HOME", args_dir.c_str(), 1);
+		}
+
+		// The env block loader/probe proved on device (coreclr_initialize +
+		// managed delegate ran), minus the probe's heap caps: the probe could
+		// live in 512 MiB, Slay the Spire 2 cannot, so no DOTNET_GCHeapHardLimit
+		// / DOTNET_GCgen0size here - the sandbox already bounds the heap.
+		setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1); // OHOS ships no ICU
+		setenv("DOTNET_EnableDiagnostics", "0", 1);              // no EventPipe/IPC socket
+		setenv("DOTNET_EnableWriteXorExecute", "0", 1);         // double-map/memfd path is refused
+		setenv("DOTNET_gcServer", "0", 1);                       // workstation GC
+		setenv("DOTNET_gcConcurrent", "0", 1);                   // no background GC threads
+		setenv("DOTNET_GCNoAffinitize", "1", 1);                 // no affinity probing
+		setenv("DOTNET_GCHeapCount", "1", 1);
+		// MonoMod/Harmony normally writes its exception-helper .so to /tmp via
+		// mkstemp (ENOENT in the OHOS sandbox) and OHOS refuses dlopen from the
+		// app data dir anyway. 0Harmony is patched to return this path as-is and
+		// the very same file ships in the HAP libs dir (stage_dotnet extracts it).
+		setenv("MONOMOD_HelperDropPath",
+				(std::string(kDotnetLibs) + "/libmm_exhelper.so").c_str(), 1);
+
 		// hostpolicy resolves libcoreclr.so by soname, and OHOS' loader does not
 		// search the HAP libs dir for bare names. Promote the .NET natives here so
 		// the name lookup hits an already-mapped library.
 		static const char *kPreload[] = {
-			"libstdc++.so.6", "libgcc_s.so.1", "libhostfxr.so", "libhostpolicy.so",
+			// libgcc_s must go first: it carries the _Unwind_* symbols the MonoMod
+			// exception helper needs. Loading libstdc++.so.6 (which NEEDs libgcc_s)
+			// first makes musl load libgcc_s as a *local* dependency, and the helper
+			// then fails with "_Unwind_RaiseException: symbol not found".
+			"libgcc_s.so.1", "libstdc++.so.6", "libhostfxr.so", "libhostpolicy.so",
+			// Harmony/MonoMod exception helper: preloading it proves at boot that its
+			// DT_NEEDED (libgcc_s/libc) resolves, and puts it in the global scope.
+			"libmm_exhelper.so",
 			"libclrjit.so", "libclrgc.so", "libclrgcexp.so", "libcoreclr.so",
 			"libSystem.Native.so", "libSystem.Globalization.Native.so",
 			"libSystem.IO.Compression.Native.so", "libSystem.Net.Security.Native.so",
+			// OpenSSL 3 must be mapped before the crypto shim: it aborts with
+			// "No usable version of libssl was found" when no libssl is found.
+			"libcrypto.so.3", "libssl.so.3",
 			"libSystem.Security.Cryptography.Native.OpenSsl.so",
 		};
 		for (const char *lib : kPreload) {
@@ -326,16 +363,28 @@ static void hsl_prepare_launch() {
 			fprintf(stderr, "[hsl] managed probe %s -> %d\n", probe.c_str(),
 					access(probe.c_str(), R_OK) == 0 ? 1 : 0);
 		}
-		// hostfxr/hostpolicy own diagnostics (COREHOST_TRACE) are the only way to
-		// see why runtime resolution fails.
+		// hostfxr/hostpolicy's own trace: the only way to see why runtime
+		// resolution fails, and how the coreclr channel was finally verified. It is
+		// opt-in now (HSL_DOTNET_TRACE=1) - a verbosity-4 trace costs a few MB of
+		// log and start-up time on every launch - and it lands in the instance log
+		// dir so it survives the run.
 		{
-			const std::string trace = args_dir + "/hostfxr.log";
-			setenv("COREHOST_TRACE", "1", 1);
-			setenv("COREHOST_TRACE_VERBOSITY", "4", 1);
-			setenv("COREHOST_TRACEFILE", trace.c_str(), 1);
+			const char *trace_env = getenv("HSL_DOTNET_TRACE");
+			const bool trace = trace_env != nullptr && trace_env[0] != 0 && strcmp(trace_env, "0") != 0;
+			if (trace) {
+				const std::string log_dir = hsl_dir_writable(logs.c_str()) ? logs : args_dir;
+				const std::string trace_path = log_dir + "/hostfxr.log";
+				setenv("COREHOST_TRACE", "1", 1);
+				setenv("COREHOST_TRACE_VERBOSITY", "4", 1);
+				setenv("COREHOST_TRACEFILE", trace_path.c_str(), 1);
+				fprintf(stderr, "[hsl] COREHOST_TRACE=1 -> %s\n", trace_path.c_str());
+			} else {
+				unsetenv("COREHOST_TRACE");
+				unsetenv("COREHOST_TRACEFILE");
+			}
 		}
-		fflush(stderr);
-		fprintf(stderr, "[hsl] dotnet dir=%s\n", kDotnetLibs);
+		fprintf(stderr, "[hsl] dotnet dir=%s tmp=%s\n", kDotnetLibs,
+				getenv("TMPDIR") != nullptr ? getenv("TMPDIR") : "(unset)");
 		fflush(stderr);
 	}
 	FILE *out = fopen(args_path.c_str(), "wb");
@@ -344,6 +393,11 @@ static void hsl_prepare_launch() {
 			fprintf(out, "--main-pack\n%s\n", pck.c_str());
 		}
 		fprintf(out, "--print-fps\n");
+		// The game's own sanctioned offline switch: without Steam, NGame's
+		// InitializePlatform() would abort on the missing steam_api64 native.
+		if (extra.find("force-steam") == std::string::npos) {
+			fprintf(out, "--force-steam=off\n");
+		}
 		if (!extra.empty()) {
 			fprintf(out, "%s\n", extra.c_str());
 		}

@@ -12,6 +12,11 @@ interface LaunchInfo {
   logDir: string;
   extraArgs: string;
   channel: string;
+  // LAN / HstsRelay multiplayer. Always emitted as strings so the native side's
+  // quote-only JSON scanner (napi_init.cpp json_field) reads them reliably.
+  mpHost: string;
+  mpPort: string;
+  mpClientId: string;
 }
 
 const DOMAIN: number = 0x3301;
@@ -51,6 +56,31 @@ export default class GameAbility extends UIAbility {
     // Which runtime channel this app is: coreclr/beta bring their own .NET
     // payload as rawfile and need the managed directory exported.
     const channel: string = (want.parameters?.channel as string) ?? '';
+    // Multiplayer target, optional. Accept either string or number from the
+    // Want (ArkTS callers differ) and normalise to strings; empty means "keep
+    // the game's default" (127.0.0.1:33771).
+    const mpHost: string = ((want.parameters?.mpHost as string) ?? '').trim();
+    // Accept number or string (callers differ); empty means "keep default".
+    let mpPort: string = '';
+    const mpPortValue: Object | undefined = want.parameters?.mpPort;
+    if (typeof mpPortValue === 'number') {
+      const p: number = mpPortValue as number;
+      if (Number.isFinite(p) && p > 0) {
+        mpPort = Math.floor(p).toString();
+      }
+    } else if (typeof mpPortValue === 'string') {
+      mpPort = (mpPortValue as string).trim();
+    }
+    let mpClientId: string = '';
+    const mpClientIdValue: Object | undefined = want.parameters?.mpClientId;
+    if (typeof mpClientIdValue === 'number') {
+      const c: number = mpClientIdValue as number;
+      if (Number.isFinite(c) && c > 0) {
+        mpClientId = Math.floor(c).toString();
+      }
+    } else if (typeof mpClientIdValue === 'string') {
+      mpClientId = (mpClientIdValue as string).trim();
+    }
     const launch: LaunchInfo = {
       instanceId: instanceId,
       pckPath: pckPath,
@@ -58,7 +88,10 @@ export default class GameAbility extends UIAbility {
       saveDir: saveDir,
       logDir: logDir,
       extraArgs: extraArgs,
-      channel: channel
+      channel: channel,
+      mpHost: mpHost,
+      mpPort: mpPort,
+      mpClientId: mpClientId
     };
     try {
       const path: string = this.context.filesDir + '/launch.json';
