@@ -287,12 +287,20 @@ static void hsl_prepare_launch() {
 	}
 	std::string args_dir = launch_path.substr(0, launch_path.rfind('/'));
 	const std::string args_path = args_dir + "/cl_args.txt";
+	// Both channels keep their natives in the HAP libs directory: AOT loads
+	// `sts2.so` from it via GDMono::try_load_native_aot_library() (which resolves
+	// GodotSharpDirs::get_api_assemblies_dir()), CoreCLR loads the managed
+	// assemblies from it. Without this the AOT channel - whose HSL_EXEC_PATH
+	// points at the instance directory so mods/ is per-instance - would look for
+	// sts2.so next to the fake executable and fall back to hostfxr:
+	// "ERROR: .NET: Failed to load hostfxr" then SIGSEGV in the C# autoload.
+	static const char *kDotnetLibs = "/data/storage/el1/bundle/libs/arm64";
+	setenv("HSL_MANAGED_DIR", kDotnetLibs, 1);
+
 	// CoreCLR channel: the managed payload and the .NET natives ship together in
 	// the HAP libs directory (OHOS only allows dlopen from there).
 	const std::string channel = json_field(json, "channel");
 	if (channel == "coreclr" || channel == "beta") {
-		static const char *kDotnetLibs = "/data/storage/el1/bundle/libs/arm64";
-		setenv("HSL_MANAGED_DIR", kDotnetLibs, 1);
 		setenv("HSL_DOTNET_LIBS", kDotnetLibs, 1);
 		setenv("HSL_FORCE_DOTNET", "1", 1);
 
@@ -319,6 +327,12 @@ static void hsl_prepare_launch() {
 		// live in 512 MiB, Slay the Spire 2 cannot, so no DOTNET_GCHeapHardLimit
 		// / DOTNET_GCgen0size here - the sandbox already bounds the heap.
 		setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1); // OHOS ships no ICU
+		// In invariant mode .NET still rejects culture *names* it cannot find
+		// ("en-US is an invalid culture identifier.") because PredefinedCulturesOnly
+		// defaults to on. A fresh instance starts on en-US, the game throws, its
+		// error dialog throws again (CultureNotFoundException) and the app exits.
+		// Allowing arbitrary names keeps them usable as invariant placeholders.
+		setenv("DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY", "0", 1);
 		setenv("DOTNET_EnableDiagnostics", "0", 1);              // no EventPipe/IPC socket
 		setenv("DOTNET_EnableWriteXorExecute", "0", 1);         // double-map/memfd path is refused
 		setenv("DOTNET_gcServer", "0", 1);                       // workstation GC
