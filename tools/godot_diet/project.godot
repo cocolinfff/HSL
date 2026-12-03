@@ -1,0 +1,5 @@
+; Minimal project used only for the offline texture diet.
+config_version=5
+
+[application]
+config/name="hsl-diet"
