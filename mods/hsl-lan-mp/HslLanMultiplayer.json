@@ -1,0 +1,11 @@
+{
+  "id": "HslLanMultiplayer",
+  "name": "HSL LAN Multiplayer",
+  "author": "HSL",
+  "description": "LAN / HstsRelay multiplayer for the HSL runtime channel: rewrites the ENet join target from the hardcoded 127.0.0.1:33771 to HSL_MP_HOST / HSTS_MP_HOST (environment variable, or mp_host.txt).",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}

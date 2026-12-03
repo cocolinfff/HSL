@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Built-in HSL mod for the CoreCLR runtime channel.
+
+    The AOT channel bakes LanMultiplayerPatches.cs into sts2.so (see
+    D:/py/Hsts1/patches/STS2Ohos + scripts/weave-and-aot.sh). The CoreCLR
+    channel runs the *unpatched* sts2.dll, so "Join Friend" still dials the
+    hardcoded 127.0.0.1:33771. This assembly restores the same behaviour with
+    a Harmony prefix, which is now possible because MonoMod detours work on
+    OHOS (see the OSKind / exhelper fixes).
+
+    All game/framework references are Private=false: NOTHING but our own DLL
+    goes to the output, so the mod cannot shadow the shipped payload.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>HslLanMultiplayer</AssemblyName>
+    <RootNamespace>HslLanMultiplayer</RootNamespace>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)../../build/hsl/dotnet</GameDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(GameDir)/sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDir)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(GameDir)/GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
