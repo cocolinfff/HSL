@@ -88,7 +88,7 @@ existing paths** is fully functional on the NativeAOT runtime. `LieRenTVmod`
 
 | File in the mod pack | Effect |
 |---|---|
-| `.godot/global_script_class_cache.cfg` | **clobbers** the base list: measured 72 global script classes → 0 after mount, because `_load_resource_pack()` calls `refresh_global_class_list()` which re-reads the (now replaced) file. **Guarded**: `engine/patches/mod_loader.py` snapshots the list before mounting and calls `store_global_class_list()` afterwards. |
+| `.godot/global_script_class_cache.cfg` | measured on the real binary: **clobbers** the base list: measured 72 global script classes → 0 after mount, because `_load_resource_pack()` calls `refresh_global_class_list()` which re-reads the (now replaced) file. **Guarded**: `engine/patches/mod_loader.py` snapshots the list before mounting and calls `store_global_class_list()` afterwards. |
 | `.godot/uid_cache.bin` | harmless: `load_from_cache(false)` merges without reset, base UIDs keep resolving. |
 | `project.binary` / `project.godot` | inert: `_load_resource_pack()` never re-reads project settings; only the class list and UID cache are refreshed. |
 

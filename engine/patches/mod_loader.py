@@ -17,9 +17,12 @@ Idempotent. Run before scripts/build_engine.py.
 from pathlib import Path
 import sys
 
-ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "build" / "engine-src" / "main" / "main.cpp"
-HDR = ROOT / "build" / "engine-src" / "core" / "config" / "project_settings.h"
+ROOT = Path(__file__).resolve().parents[2]
+import os
+ENGINE = Path(os.environ.get("HSL_ENGINE_SRC", ROOT / "build" / "engine-src"))
+SRC = ENGINE / "main" / "main.cpp"
+HDR = ENGINE / "core" / "config" / "project_settings.h"
+CPP = ENGINE / "core" / "config" / "project_settings.cpp"
 
 INC_ANCHOR = '#include "core/io/dir_access.h"\n'
 INC_ADD = '#include "core/io/file_access.h"\n#include "core/io/json.h"\n'
@@ -81,7 +84,7 @@ PATCH = """\t\t\tif (!game_path.is_empty() || !script.is_empty()) {
 \t\t\t\t\t\t\tProjectSettings::get_singleton()->add_autoload(hsl_info);
 \t\t\t\t\t\t\tprint_line(vformat("HSL mod: %s -> %s", hsl_name, hsl_script));
 \t\t\t\t\t\t}
-\t\t\t\t\t\tProjectSettings::get_singleton()->store_global_class_list(hsl_saved_classes);
+\t\t\t\t\t\tProjectSettings::get_singleton()->restore_global_class_list(hsl_saved_classes);
 \t\t\t\t\t}
 \t\t\t\t}
 #endif
@@ -94,9 +97,36 @@ HDR_NEW = ("\t// HSL: the mod loader mounts packs after project setup.\n"
 HDR_ANCHOR = "protected:\n"
 
 
+def patch_cpp() -> None:
+    c = CPP.read_text(encoding="utf-8", errors="surrogateescape")
+    if "restore_global_class_list" in c:
+        return
+    anchor = "void ProjectSettings::store_global_class_list(const Array &p_classes) {"
+    if anchor not in c:
+        sys.exit("!! project_settings.cpp: store_global_class_list not found")
+    add = (
+        "void ProjectSettings::restore_global_class_list(const Array &p_classes) {\n"
+        "	// Used after mounting mod packs: keep the game's class list even though\n"
+        "	// the mounted pack replaced res://.godot/global_script_class_cache.cfg.\n"
+        "	global_class_list = p_classes;\n"
+        "	is_global_class_list_loaded = true;\n"
+        "}\n\n"
+    )
+    c = c.replace(anchor, add + anchor, 1)
+    CPP.write_text(c, encoding="utf-8", errors="surrogateescape")
+    print("  patched project_settings.cpp (restore_global_class_list)")
+
+
 def patch_header() -> None:
     h = HDR.read_text(encoding="utf-8")
+    if "restore_global_class_list" not in h:
+        if HDR_OLD not in h:
+            sys.exit("!! project_settings.h: load_resource_pack not found")
+        h = h.replace(HDR_OLD, HDR_OLD
+            + "	// HSL: restore a snapshot without touching the (read-only) pack cache.\n"
+            + "	void restore_global_class_list(const Array &p_classes);\n", 1)
     if "HSL: the mod loader mounts packs" in h:
+        HDR.write_text(h, encoding="utf-8")
         return
     if HDR_OLD not in h:
         sys.exit("!! project_settings.h: load_resource_pack not found")
@@ -110,6 +140,7 @@ def main() -> int:
     if not SRC.is_file():
         sys.exit(f"!! {SRC} missing")
     patch_header()
+    patch_cpp()
     s = SRC.read_text(encoding="utf-8", errors="surrogateescape")
     if "HSL mod loader: mount" in s:
         print("  already patched")
