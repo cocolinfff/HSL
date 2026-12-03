@@ -1,0 +1,36 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "description": "$string:module_desc",
+    "mainElement": "GameAbility",
+    "deviceTypes": ["2in1", "tablet"],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "requestPermissions": [
+      { "name": "ohos.permission.INTERNET" },
+      { "name": "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY" },
+      {
+        "name": "ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY",
+        "reason": "$string:perm_download_reason",
+        "usedScene": { "abilities": ["GameAbility"], "when": "inuse" }
+      }
+    ],
+    "abilities": [
+      {
+        "name": "GameAbility",
+        "srcEntry": "./ets/gameability/GameAbility.ets",
+        "description": "$string:game_desc",
+        "icon": "$media:app_icon",
+        "label": "$string:app_name",
+        "startWindowIcon": "$media:startIcon",
+        "startWindowBackground": "$color:game_window_background",
+        "exported": true,
+        "orientation": "landscape",
+        "launchType": "singleton",
+        "supportWindowMode": ["fullscreen"]
+      }
+    ]
+  }
+}

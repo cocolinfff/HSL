@@ -94,10 +94,50 @@ const char *hsl_engine_pack_id()
 	return g_pack_id;
 }
 
+// Temporary: verify whether the public Download directory is usable through
+// plain POSIX open() for files at/above 1 GiB (the media library hides them from
+// the ArkTS fs API). Triggered by Download/HSL/.fsprobe, prints and aborts.
+static void hsl_fs_probe() {
+	const char *paths[] = {
+		"/storage/Users/currentUser/Download/HSL/1000m.bin",
+		"/storage/Users/currentUser/Download/HSL/1024m.bin",
+		"/storage/Users/currentUser/Download/HSL/diet1090m.bin/SlayTheSpire2.diet.pck",
+		"/storage/Users/currentUser/Download/HSL/2200m.bin",
+		"/storage/Users/currentUser/Download/HSL/runtimes/sts2-managed/libs/libgodot.so",
+	};
+	for (const char *p : paths) {
+		struct stat st {};
+		int rc = stat(p, &st);
+		fprintf(stderr, "[fsprobe] stat %s rc=%d errno=%d size=%lld\n", p, rc,
+				rc == 0 ? 0 : errno, rc == 0 ? (long long)st.st_size : -1LL);
+		int fd = open(p, O_RDONLY);
+		fprintf(stderr, "[fsprobe] open %s fd=%d errno=%d\n", p, fd, fd < 0 ? errno : 0);
+		if (fd >= 0) {
+			unsigned char head[4] = {0};
+			ssize_t n = read(fd, head, sizeof(head));
+			off_t end = lseek(fd, (off_t)(st.st_size - 4), SEEK_SET);
+			unsigned char tail[4] = {0};
+			ssize_t m = read(fd, tail, sizeof(tail));
+			fprintf(stderr, "[fsprobe]   read head=%zd errno=%d seek_end=%lld read_tail=%zd\n",
+					n, n < 0 ? errno : 0, (long long)end, m);
+			close(fd);
+		}
+		fflush(stderr);
+	}
+}
+
 bool hsl_engine_load_pack(char *err, size_t err_len)
 {
 	if (g_ready) {
 		return true;
+	}
+	for (const char *root : kCandidateRoots) {
+		std::string flag = std::string(root).substr(0, std::string(root).rfind("/runtimes")) + "/.fsprobe";
+		if (file_exists(flag.c_str())) {
+			hsl_fs_probe();
+			snprintf(err, err_len, "fsprobe");
+			return false;
+		}
 	}
 	std::string libs;
 	std::string id;

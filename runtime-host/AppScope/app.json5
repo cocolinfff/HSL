@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.sts2ohos.hsl.runtime.aot",
+    "vendor": "hsl",
+    "versionCode": 1000011,
+    "versionName": "1.0.11",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}
