@@ -39,6 +39,7 @@ using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Multiplayer;
 using MegaCrit.Sts2.Core.Multiplayer.Connection;
+using MegaCrit.Sts2.Core.Platform.Steam;
 
 namespace HslLanMultiplayer;
 
@@ -72,6 +73,11 @@ public static class HslLanMultiplayerMain
 
     /// <summary>Where Host/Port came from, for logging.</summary>
     internal static string Source = "(none)";
+
+    // Resolved lazily: the assembly must load even if Steamworks.NET.dll is absent
+    // from the payload, so the Steam probe is bound at call time, not at init time.
+    private static MethodInfo? _isSteamRunning;
+    private static bool _steamProbeResolved;
 
     private static bool _ready;
 
@@ -172,6 +178,8 @@ public static class HslLanMultiplayerMain
 
         SplitHostPort(value, out string ip, out int inlinePort);
         Host = ip;
+        // "ip" + separate HSL_MP_PORT works exactly like "ip:port": an inline
+        // port wins, otherwise the split env var supplies it.
         Port = inlinePort != 0 ? inlinePort : envPort;
         Source = source;
     }
@@ -341,6 +349,10 @@ public static class HslLanMultiplayerMain
             nameof(PrefixStartENetHost),
             BindingFlags.Static | BindingFlags.NonPublic);
 
+        MethodInfo? steamPrefix = typeof(HslLanMultiplayerMain).GetMethod(
+            nameof(PrefixSteamInitialize),
+            BindingFlags.Static | BindingFlags.NonPublic);
+
         // 1) The join target. This is the one and only AOT patch.
         try
         {
@@ -362,6 +374,30 @@ public static class HslLanMultiplayerMain
         catch (Exception e)
         {
             Log.Error($"[{ModId}] could not patch the ENet client initializer: {e}");
+        }
+
+        // 3) Steam bring-up: run it for real when the relay/Steam is reachable,
+        //    otherwise report success so the game continues offline. Mirrors
+        //    D:/py/Hsts1/patches/STS2Ohos/PlatformPatches.cs:57-66.
+        try
+        {
+            MethodInfo? steamInit = AccessTools.Method(
+                typeof(SteamInitializer), "Initialize", new[] { typeof(Godot.Node) });
+
+            if (steamInit != null && steamPrefix != null)
+            {
+                _harmony.Patch(steamInit, prefix: new HarmonyMethod(steamPrefix));
+                Log.Info($"[{ModId}] patched {steamInit.FullDescription()}");
+            }
+            else
+            {
+                Log.Warn($"[{ModId}] SteamInitializer.Initialize(Node) not found; " +
+                         "Steam failures will keep their vanilla quit-modal behaviour.");
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Error($"[{ModId}] could not patch SteamInitializer.Initialize: {e}");
         }
 
         // 2) Optional: host port override. Vanilla passes 33771; only touched when
@@ -448,5 +484,82 @@ public static class HslLanMultiplayerMain
             try { Log.Error($"[{ModId}] host port override failed: {e}"); }
             catch { }
         }
+    }
+
+    /// <summary>
+    /// Port of STS2Ohos's SteamInitialize patch (PlatformPatches.cs:57-66).
+    ///
+    /// Vanilla treats "Steam did not initialise" as fatal: NGame.InitializePlatform
+    /// shows a modal whose only button quits. On HSL the relay PC may simply not
+    /// be running, and the right answer then is to continue offline. When the relay
+    /// IS reachable we return true so the game runs its real Steam bring-up against
+    /// the Steamworks.NET relay shim.
+    ///
+    /// LIMITATION (documented, not a bug here): Steam init runs in
+    /// NGame.GameStartupWrapper -> InitializePlatform, which executes BEFORE
+    /// GameStartup -> OneTimeInitialization.ExecuteVeryEarly -> ModManager.Initialize.
+    /// A mod therefore cannot patch it in time for the first, only, call. This is
+    /// kept as defence in depth and as the exact semantic mirror of the AOT weave;
+    /// the working switch for "start without Steam" remains --force-steam=off.
+    /// </summary>
+    private static bool PrefixSteamInitialize(ref bool __result)
+    {
+        try
+        {
+            if (IsSteamRunning())
+            {
+                Log.Info($"[{ModId}] steam relay reachable -- running the game's Steam bring-up");
+                return true;                       // run the original Initialize
+            }
+
+            Log.Info($"[{ModId}] no steam relay reachable -- continuing offline");
+            __result = true;                       // pretend it succeeded
+            return false;                          // skip the original body
+        }
+        catch (Exception e)
+        {
+            try
+            {
+                Log.Warn($"[{ModId}] Steam probe failed ({e.GetType().Name}); continuing offline");
+            }
+            catch { }
+            __result = true;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Steamworks.SteamAPI.IsSteamRunning() by reflection, so this assembly needs no
+    /// hard reference to Steamworks.NET.dll and still loads if the shim is absent.
+    /// Any failure (DllNotFoundException for a missing steam_api64, a null shim,
+    /// a removed method) means "not running".
+    /// </summary>
+    private static bool IsSteamRunning()
+    {
+        if (!_steamProbeResolved)
+        {
+            _steamProbeResolved = true;
+            try
+            {
+                _isSteamRunning = AccessTools.Method("Steamworks.SteamAPI:IsSteamRunning");
+                if (_isSteamRunning == null)
+                {
+                    Log.Warn($"[{ModId}] Steamworks.SteamAPI.IsSteamRunning not found " +
+                             "(no relay shim in this payload?)");
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Warn($"[{ModId}] Steamworks probe unavailable: {e.GetType().Name}");
+            }
+        }
+
+        if (_isSteamRunning == null)
+        {
+            return false;
+        }
+
+        object? result = _isSteamRunning.Invoke(null, null);
+        return result is bool running && running;
     }
 }
