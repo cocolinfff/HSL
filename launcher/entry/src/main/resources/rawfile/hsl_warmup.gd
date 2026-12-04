@@ -46,7 +46,7 @@ const PLAN_PATH := "user://hsl_warmup_plan.json"
 const PLAN_PATH_FALLBACK := "res://hsl_warmup_plan.json"
 const STAMP_PATH := "user://vulkan/hsl_warmup.stamp"
 const CACHE_DIR := "user://vulkan"
-const STAMP_VERSION := "4"
+const STAMP_VERSION := "5"
 const CFG_PATH := "user://hsl_warmup_cfg.json"
 
 const OFFSCREEN := Vector2(-8192, -8192)
@@ -794,7 +794,7 @@ func _build_work() -> void:
 	# ---- Phase 3: synthetic safety net
 	for blend in range(5):
 		for k in ["sprite", "cpu_particles", "gpu_particles", "line2d",
-				  "mesh", "polygon2d", "ninepatch"]:
+				  "mesh", "mesh_arrays", "polygon2d", "ninepatch"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "blend": blend})
 	_work.append({"phase": PHASE_CANVAS, "kind": "cpu_particles", "particles_anim": true})
 	_work.append({"phase": PHASE_CANVAS, "kind": "label", "lcd": true})
@@ -810,8 +810,14 @@ func _build_work() -> void:
 	for p in _shaders:
 		if planned.has(String(p)):
 			continue
-		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d"]:
+		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d", "mesh_arrays"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(p)})
+
+	# Planned shaders are only reached through scene clones, and a clone
+	# reproduces the one mesh that scene happened to use. The residual misses are
+	# covered by the synthetic matrix above (one `mesh_arrays` draw per blend
+	# mode); a per-shader mesh draw was tried and costs ~2 min of cold warm-up for
+	# formats the game may never use, so it is not worth it.
 
 	# Mod shaders / materials discovered by the GDPC scanner.
 	if _mod_warmup:
@@ -1160,6 +1166,25 @@ func _make_3d_particles_item() -> Node:
 	return holder
 
 
+func _make_color_arrays_mesh() -> ArrayMesh:
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = PackedVector2Array([
+		Vector2.ZERO, Vector2(2, 0), Vector2(0, 2)])
+	arrays[Mesh.ARRAY_TEX_UV] = PackedVector2Array([
+		Vector2.ZERO, Vector2(1, 0), Vector2(0, 1)])
+	arrays[Mesh.ARRAY_COLOR] = PackedColorArray([
+		Color.WHITE, Color.WHITE, Color.WHITE])
+	var am := ArrayMesh.new()
+	# NB: ArrayMesh.add_surface_from_arrays() is exposed to GDScript as `void`,
+	# so the error code cannot be captured here (a `var err := ...` fails to
+	# parse and takes the whole warm-up autoload down with it).
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	if am.get_surface_count() < 1:
+		return null
+	return am
+
+
 func _make_empty(kind: String) -> Node:
 	match kind:
 		"sprite":
@@ -1192,6 +1217,17 @@ func _make_empty(kind: String) -> Node:
 			m.mesh = q
 			_keep_refs.append(q)
 			return m
+		"mesh_arrays":
+			# VERTEX + UV + COLOR: the vertex layout Polygon2D/VFX meshes produce.
+			# Godot derives the surface format (and therefore PipelineKey
+			# .vertex_format_id) from the arrays actually present.
+			var mi := MeshInstance2D.new()
+			var am := _make_color_arrays_mesh()
+			if am == null:
+				return null
+			mi.mesh = am
+			_keep_refs.append(am)
+			return mi
 		"line2d":
 			var l := Line2D.new()
 			l.width = 2.0

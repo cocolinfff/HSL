@@ -40,3 +40,7 @@ runtime-host/entry/src/main/resources/rawfile/dotnet/
 *.tar
 release_info.json
 user_info.json
+
+# mod build outputs (bin/obj under mods/)
+mods/*/bin/
+mods/*/obj/
