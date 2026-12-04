@@ -1,9 +1,11 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
+import { picker } from '@kit.CoreFileKit';
 import {
   VersionMeta, LauncherSettings,
   storeInit, listVersions, deleteVersion,
-  loadLauncherSettings, saveLauncherSettings
+  loadLauncherSettings, saveLauncherSettings,
+  getVulkanCacheInfo, clearVulkanShaderCache, VulkanCacheInfo
 } from '../common/Store';
 import {
   storageRoot, isPublic, hasDownloadPermission, checkDownloadPermission,
@@ -30,6 +32,7 @@ struct SettingsPage {
   @State confirmDeleteVersionId: string = '';
   @State busy: boolean = false;
   @State tip: string = '';
+  @State vkCache: VulkanCacheInfo = { bytes: 0, hasStamp: false };
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -47,6 +50,20 @@ struct SettingsPage {
     this.permOk = hasDownloadPermission();
     this.cache = getCacheStatus();
     this.versions = listVersions();
+    this.vkCache = getVulkanCacheInfo();
+  }
+
+  private toast(msg: string): void {
+    this.tip = msg;
+    this.getUIContext().getPromptAction().showToast({ message: msg });
+  }
+
+  private recompileShaders(): void {
+    const ok: boolean = clearVulkanShaderCache();
+    this.refresh();
+    this.toast(ok
+      ? '已重置着色器缓存，下次启动将自动重新编译'
+      : '没有可重置的着色器缓存');
   }
 
   private applyUiSettings(msg: string): void {
@@ -251,6 +268,7 @@ struct SettingsPage {
             }
             .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
             .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
+
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
@@ -281,6 +299,27 @@ struct SettingsPage {
                   .enabled(this.cache.exists && !this.busy)
                   .onClick(() => { this.dropCache(); })
               }.width('100%')
+
+              Row({ space: 8 }) {
+                Column({ space: 2 }) {
+                  Text('Vulkan 管线缓存').fontSize(12).fontColor(this.theme.fg)
+                  Text(this.vkCache.bytes > 0
+                    ? (formatBytes(this.vkCache.bytes) + (this.vkCache.hasStamp ? ' · 已预热' : ''))
+                    : '未生成')
+                    .fontSize(10).fontColor(this.theme.dim)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Button('重新编译着色器', { type: ButtonType.Normal })
+                  .height(30).borderRadius(this.radius.btn).fontSize(11)
+                  .fontColor(this.theme.fg).backgroundColor(this.theme.btnSec)
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => { this.recompileShaders(); })
+              }
+              .width('100%')
+              .padding({ top: 6 })
+              .alignItems(VerticalAlign.Center)
             }
             .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
             .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)

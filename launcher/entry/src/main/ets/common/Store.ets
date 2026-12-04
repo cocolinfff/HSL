@@ -326,6 +326,13 @@ export function modsOffDirFor(id: string): string {
   return instanceDir(id) + '/mods-disabled';
 }
 
+// One shared `user://` for every instance and both runtime channels: STS2 forks
+// saves by account/mod inside it (see SaveSlots.ets), so the player keeps one
+// progress set while switching versions, channels or mod sets.
+export function globalUserDataDir(): string {
+  return storageRoot() + '/userdata';
+}
+
 export function instanceSaveDir(id: string): string {
   return instanceDir(id) + '/save';
 }
@@ -656,7 +663,35 @@ const PSO_OVERRIDE_BODY: string = PSO_OVERRIDE_SECTION + '\n' + PSO_OVERRIDE_LIN
 // other device (it is silently ignored, never an error).
 const PSO_SEED_NAME: string = 'pipelines.mobile.maleoon_935.cache';
 
-/** Writes/patches `<pck_dir>/override.cfg` next to the game pack. */
+const CFG_RENDERING: string = '[rendering]';
+const CFG_AUTOLOAD: string = '[autoload]';
+const CFG_CHUNK_KEY: string = 'rendering_device/pipeline_cache/save_chunk_size_mb';
+const CFG_CHUNK_LINE: string = CFG_CHUNK_KEY + '=0.25';
+const CFG_WARMUP_KEY: string = 'HslWarmup';
+const CFG_WARMUP_LINE: string = 'HslWarmup="*user://hsl_warmup.gd"';
+const WARMUP_SCRIPT: string = 'hsl_warmup.gd';
+
+/** Inserts `line` as the first entry of `section`, creating the section if needed. */
+function insertIntoCfg(raw: string, section: string, line: string): string {
+  const idx: number = raw.indexOf(section);
+  if (idx >= 0) {
+    const after: number = idx + section.length;
+    return raw.substring(0, after) + '\n' + line + raw.substring(after);
+  }
+  const sep: string = raw.length > 0 && !raw.endsWith('\n') ? '\n' : '';
+  return raw + sep + section + '\n' + line + '\n';
+}
+
+/**
+ * Writes/patches `<pck_dir>/override.cfg`.
+ *
+ *   [rendering]  save_chunk_size_mb=0.25  -> Godot flushes the PSO cache
+ *                                            asynchronously mid-session
+ *   [autoload]   HslWarmup="*user://hsl_warmup.gd" -> the first-launch shader
+ *                                            compilation overlay
+ *
+ * Existing sections and keys are preserved; a key is only added when missing.
+ */
 export function ensurePckOverrideCfg(pckPath: string): boolean {
   if (pckPath.length === 0) {
     return false;
@@ -667,28 +702,24 @@ export function ensurePckOverrideCfg(pckPath: string): boolean {
   }
   const target: string = pckPath.substring(0, slash) + '/override.cfg';
   try {
-    if (!exists(target)) {
-      writeText(target, PSO_OVERRIDE_BODY);
-      hilog.info(DOMAIN, TAG, 'override.cfg created: %{public}s', target);
-      return true;
+    let raw: string = exists(target) ? readText(target) : '';
+    let changed: boolean = false;
+    if (raw.indexOf(CFG_CHUNK_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_RENDERING, CFG_CHUNK_LINE);
+      changed = true;
     }
-    const raw: string = readText(target);
-    if (raw.indexOf(PSO_OVERRIDE_KEY) >= 0) {
-      // The player (or an older run) already configured it: never rewrite.
+    if (raw.indexOf(CFG_WARMUP_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_AUTOLOAD, CFG_WARMUP_LINE);
+      changed = true;
+    }
+    if (!changed) {
       return false;
     }
-    const idx: number = raw.indexOf(PSO_OVERRIDE_SECTION);
-    let out: string = '';
-    if (idx >= 0) {
-      // Insert as the first key of the existing [rendering] section.
-      const after: number = idx + PSO_OVERRIDE_SECTION.length;
-      out = raw.substring(0, after) + '\n' + PSO_OVERRIDE_LINE + raw.substring(after);
-    } else {
-      out = raw + (raw.length > 0 && !raw.endsWith('\n') ? '\n' : '') +
-        PSO_OVERRIDE_SECTION + '\n' + PSO_OVERRIDE_LINE + '\n';
+    if (!raw.endsWith('\n')) {
+      raw += '\n';
     }
-    writeText(target, out);
-    hilog.info(DOMAIN, TAG, 'override.cfg patched: %{public}s', target);
+    writeText(target, raw);
+    hilog.info(DOMAIN, TAG, 'override.cfg updated: %{public}s', target);
     return true;
   } catch (e) {
     hilog.warn(DOMAIN, TAG, 'override.cfg failed for %{public}s: %{public}s',
@@ -697,25 +728,174 @@ export function ensurePckOverrideCfg(pckPath: string): boolean {
   }
 }
 
-/**
- * Drops the pre-warmed Maleoon 935 PSO cache into `<instance>/save/vulkan/`.
- * An existing non-empty cache is never touched: after a few sessions the player's
- * own cache is warmer than the shipped seed.
- */
-export function seedVulkanPsoCache(saveDir: string): boolean {
-  if (saveDir.length === 0 || RES_MGR === undefined) {
+/** Copies `<user://>/hsl_warmup.gd` out of the launcher's rawfiles. */
+export function ensureWarmupScript(userDataDir: string): boolean {
+  if (userDataDir.length === 0 || RES_MGR === undefined) {
     return false;
   }
-  const vulkanDir: string = saveDir + '/vulkan';
-  const target: string = vulkanDir + '/' + PSO_SEED_NAME;
+  const target: string = userDataDir + '/' + WARMUP_SCRIPT;
   try {
+    mkdirp(userDataDir);
+    const content: Uint8Array = RES_MGR.getRawFileContentSync(WARMUP_SCRIPT);
+    if (content === undefined || content.length === 0) {
+      hilog.warn(DOMAIN, TAG, 'hsl_warmup.gd rawfile missing');
+      return false;
+    }
     if (exists(target)) {
       const st = fs.statSync(target);
-      if (st.size > 0) {
+      if (st.size === content.length) {
         return false;
       }
     }
+    const buf: ArrayBuffer = new ArrayBuffer(content.length);
+    new Uint8Array(buf).set(content);
+    const f: fs.File = fs.openSync(target,
+      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, buf);
+    } finally {
+      fs.closeSync(f.fd);
+    }
+    hilog.info(DOMAIN, TAG, 'wrote %{public}s (%{public}d B)', target, content.length);
+    return true;
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'warmup script failed for %{public}s: %{public}s',
+      target, JSON.stringify(e));
+    return false;
+  }
+}
+
+/** Newest/largest legacy `<instance>/save/vulkan/*.cache`, or '' when none. */
+function findLegacyPsoCache(): string {
+  const instRoot: string = storageRoot() + '/instances';
+  let best: string = '';
+  let bestSize: number = 0;
+  let ids: string[] = [];
+  try {
+    ids = fs.listFileSync(instRoot);
+  } catch (e) {
+    return '';
+  }
+  for (let i = 0; i < ids.length; i++) {
+    const dir: string = instRoot + '/' + ids[i] + '/save/vulkan';
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(dir);
+    } catch (e) {
+      continue;
+    }
+    for (let j = 0; j < names.length; j++) {
+      if (names[j].indexOf('pipelines.') !== 0 || !names[j].endsWith('.cache')) {
+        continue;
+      }
+      try {
+        const size: number = fs.statSync(dir + '/' + names[j]).size;
+        if (size > bestSize) {
+          bestSize = size;
+          best = dir + '/' + names[j];
+        }
+      } catch (e) {
+      }
+    }
+  }
+  return best;
+}
+
+/** Copies the largest legacy `<instance>/save/shader_cache` when the target is empty. */
+function seedShaderCacheLegacy(userDataDir: string): boolean {
+  const target: string = userDataDir + '/shader_cache';
+  let existing: string[] = [];
+  try {
+    existing = fs.listFileSync(target);
+  } catch (e) {
+    existing = [];
+  }
+  if (existing.length > 0) {
+    return false;
+  }
+  const instRoot: string = storageRoot() + '/instances';
+  let ids: string[] = [];
+  try {
+    ids = fs.listFileSync(instRoot);
+  } catch (e) {
+    return false;
+  }
+  let best: string = '';
+  let bestSize: number = -1;
+  for (let i = 0; i < ids.length; i++) {
+    const src: string = instRoot + '/' + ids[i] + '/save/shader_cache';
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(src);
+    } catch (e) {
+      continue;
+    }
+    let size: number = 0;
+    for (let j = 0; j < names.length; j++) {
+      try {
+        size += fs.statSync(src + '/' + names[j]).size;
+      } catch (e) {
+      }
+    }
+    if (names.length > 0 && size > bestSize) {
+      bestSize = size;
+      best = src;
+    }
+  }
+  if (best.length === 0) {
+    return false;
+  }
+  mkdirp(target);
+  try {
+    const names: string[] = fs.listFileSync(best);
+    for (let i = 0; i < names.length; i++) {
+      try {
+        fs.copyFileSync(best + '/' + names[i], target + '/' + names[i]);
+      } catch (e) {
+      }
+    }
+  } catch (e) {
+    return false;
+  }
+  hilog.info(DOMAIN, TAG, 'kept legacy shader_cache from %{public}s', best);
+  return true;
+}
+
+/**
+ * Drops the pre-warmed Maleoon 935 PSO cache into `<user://>/vulkan/`.
+ *
+ * Priority: (1) an existing cache is never touched, (2) the warmest legacy
+ * `<instance>/save/vulkan` cache is carried over so the player does not lose the
+ * 1.4 MB they already built up, (3) otherwise the bundled 0.8 MB seed.
+ */
+export function seedVulkanPsoCache(userDataDir: string): boolean {
+  if (userDataDir.length === 0) {
+    return false;
+  }
+  const vulkanDir: string = userDataDir + '/vulkan';
+  const target: string = vulkanDir + '/' + PSO_SEED_NAME;
+  try {
     mkdirp(vulkanDir);
+    seedShaderCacheLegacy(userDataDir);
+    if (exists(target) && fs.statSync(target).size > 0) {
+      return false;
+    }
+    const legacy: string = findLegacyPsoCache();
+    if (legacy.length > 0) {
+      if (exists(target)) {
+        try {
+          fs.unlinkSync(target);
+        } catch (e) {
+        }
+      }
+      fs.copyFileSync(legacy, target);
+      hilog.info(DOMAIN, TAG, 'kept legacy Maleoon 935 PSO cache (%{public}d B) from %{public}s',
+        fs.statSync(target).size, legacy);
+      return true;
+    }
+    if (RES_MGR === undefined) {
+      return false;
+    }
     const content: Uint8Array = RES_MGR.getRawFileContentSync(PSO_SEED_NAME);
     if (content === undefined || content.length === 0) {
       hilog.warn(DOMAIN, TAG, 'PSO seed rawfile missing');
@@ -738,6 +918,69 @@ export function seedVulkanPsoCache(saveDir: string): boolean {
       target, JSON.stringify(e));
     return false;
   }
+}
+
+export interface VulkanCacheInfo {
+  bytes: number;
+  hasStamp: boolean;
+}
+
+/** Size of `user:///vulkan/pipelines.*.cache` + whether the warmup stamp exists. */
+export function getVulkanCacheInfo(): VulkanCacheInfo {
+  const dir: string = globalUserDataDir() + '/vulkan';
+  let bytes: number = 0;
+  let hasStamp: boolean = false;
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(dir);
+  } catch (e) {
+    names = [];
+  }
+  for (let i = 0; i < names.length; i++) {
+    if (names[i] === 'hsl_warmup.stamp') {
+      hasStamp = true;
+      continue;
+    }
+    if (!names[i].startsWith('pipelines.') || !names[i].endsWith('.cache')) {
+      continue;
+    }
+    try {
+      bytes += fs.statSync(dir + '/' + names[i]).size;
+    } catch (e) {
+    }
+  }
+  return { bytes: bytes, hasStamp: hasStamp };
+}
+
+/**
+ * Deletes the warmup stamp and every `pipelines.*.cache` so the next launch runs
+ * the full "正在编译着色器" pass again. `shader_cache/` is left alone (it is a
+ * separate pipeline).
+ */
+export function clearVulkanShaderCache(): boolean {
+  const dir: string = globalUserDataDir() + '/vulkan';
+  let removed: boolean = false;
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(dir);
+  } catch (e) {
+    return false;
+  }
+  for (let i = 0; i < names.length; i++) {
+    const isCache: boolean = names[i].startsWith('pipelines.') && names[i].endsWith('.cache');
+    if (names[i] !== 'hsl_warmup.stamp' && !isCache) {
+      continue;
+    }
+    try {
+      fs.unlinkSync(dir + '/' + names[i]);
+      removed = true;
+    } catch (e) {
+    }
+  }
+  if (removed) {
+    hilog.info(DOMAIN, TAG, 'vulkan shader cache cleared');
+  }
+  return removed;
 }
 
 // --- Plan D: texture format of a game pack ------------------------------
@@ -1552,8 +1795,11 @@ export async function prepareLaunch(instance: InstanceMeta,
   const applyLaunchConfig = (pckPath: string): void => {
     ensureInstanceDirs(instance.id);
     syncReleaseInfo(instance.versionId, instance.id);
+    const userData: string = globalUserDataDir();
+    mkdirp(userData);
+    ensureWarmupScript(userData);
     ensurePckOverrideCfg(pckPath);
-    seedVulkanPsoCache(instanceSaveDir(instance.id));
+    seedVulkanPsoCache(userData);
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);
   };
