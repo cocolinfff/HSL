@@ -54,6 +54,24 @@ PAYLOAD = _path("HSL_PAYLOAD", str(BUILD / "hap-payload"))
 
 # HSL-owned outputs.
 HSL_BUILD = BUILD / "hsl"
+
+
+def _node() -> str:
+    """hvigor still calls `fs.rmdirSync(dir, {recursive:true})`, which Node >= 26
+    rejects (`ERR_INVALID_ARG_VALUE`) the moment it has to drop a stale native
+    build dir -- e.g. the first release build after a debug one. Prefer the Node
+    that ships with DevEco Studio (24.x, still accepts the call)."""
+    override = os.environ.get("HSL_NODE", "").strip()
+    if override:
+        return override
+    for cand in (os.environ.get("DEVECO_NODE", ""),
+                 "C:/Program Files/Huawei/DevEco Studio/tools/node/node.exe"):
+        if cand and Path(cand).is_file():
+            return str(Path(cand))
+    return "node"
+
+
+NODE = _node()
 RUNTIME = HSL_BUILD / "runtime"
 PROBE_OUT = HSL_BUILD / "probe"
 LAUNCHER_OUT = HSL_BUILD / "launcher"

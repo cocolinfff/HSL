@@ -334,8 +334,11 @@ def main() -> None:
     ap.add_argument("--cert", type=Path, default=None, help="certificate chain PEM/CER")
     ap.add_argument("--udid", default=None)
     ap.add_argument("--connect", metavar="IP:PORT")
-    ap.add_argument("--acl", default=ACL)
-    ap.add_argument("--compatible-version", default="23")
+    ap.add_argument("--acl", default=ACL,
+                    help="ACL the profile must grant (empty string = skip the check; "
+                         "release profiles carry their ACLs from AGC)")
+    ap.add_argument("--compatible-version", default="20",
+                    help="minimum API level the signed HAP accepts (20 = HarmonyOS 6.0.0)")
     ap.add_argument("--keystore", type=Path, default=KEYSTORE)
     ap.add_argument("--keystore-pwd-env", default="HOKIT_P12_PWD")
     ap.add_argument("--key-alias", default="hokit")
@@ -367,11 +370,27 @@ def main() -> None:
     pbundle = content["bundle-info"]["bundle-name"]
     if pbundle != args.bundle:
         fail(f"profile is for {pbundle}, HAP expects {args.bundle}")
-    if args.acl not in content["acls"]["allowed-acls"]:
-        fail(f"profile does not grant {args.acl}")
-    log(f"profile bundle={pbundle} acl ok udid={content['debug-info']['device-ids']}")
+    allowed = (content.get("acls") or {}).get("allowed-acls") or []
+    # A 发布Profile created in AGC may legitimately carry no ACL block; the
+    # install then simply lacks the restricted permission, so warn instead of
+    # refusing when --acl "" was passed.
+    if args.acl:
+        if args.acl not in allowed:
+            fail(f"profile does not grant {args.acl} (allowed: {allowed})")
+    elif allowed:
+        log(f"acl     {allowed} (not checked)")
+    debug = content.get("debug-info") or {}
+    kind = content.get("type", "?")
+    if debug:
+        log(f"profile type={kind} bundle={pbundle} acl ok udid={debug.get('device-ids')}")
+    else:
+        log(f"profile type={kind} bundle={pbundle} device-unbound (release)")
 
-    cert_chain = args.cert or pick_chain(content["bundle-info"]["development-certificate"])
+    cert_pem = (content["bundle-info"].get("development-certificate")
+                or content["bundle-info"].get("distribution-certificate"))
+    if not cert_pem:
+        fail("profile carries neither development- nor distribution-certificate")
+    cert_chain = args.cert or pick_chain(cert_pem)
     log(f"cert    {cert_chain.name}")
     if not args.keystore.is_file():
         fail(f"keystore {args.keystore} missing")

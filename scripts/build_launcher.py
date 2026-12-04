@@ -31,7 +31,21 @@ import _hsl_env as env  # noqa: E402
 
 PROJECT = env.HSL / "launcher"
 PAYLOAD = env.PAYLOAD
-OUT = env.LAUNCHER_OUT
+
+
+def _arg(name: str, default: str = "") -> str:
+    argv = sys.argv[1:]
+    if name in argv and argv.index(name) + 1 < len(argv):
+        return argv[argv.index(name) + 1]
+    return default
+
+
+# --release builds with `-p buildMode=release`, which is what Huawei's cloud /
+# remote devices require (`module.json` then carries debug:false). Together with
+# a 发布证书 + 发布Profile it produces an installable release package.
+BUILD_MODE = "release" if "--release" in sys.argv[1:] else "debug"
+OUT = Path(_arg("--out-dir", str(env.LAUNCHER_OUT)))
+SUFFIX = "-release" if BUILD_MODE == "release" else ""
 
 SHELL_HAP = PROJECT / "entry" / "build" / "default" / "outputs" / "default" / "entry-default-unsigned.hap"
 RUNTIME_HAP = PROJECT / "runtime" / "build" / "default" / "outputs" / "default" / "runtime-default-unsigned.hap"
@@ -71,7 +85,7 @@ BUILD_PROFILE = '''{
       {
         "name": "default",
         "compileSdkVersion": 23,
-        "compatibleSdkVersion": 23,
+        "compatibleSdkVersion": 20,
         "runtimeOS": "OpenHarmony",
         "buildOption": {
           "strictMode": { "caseSensitiveCheck": true, "useNormalizedOHMUrl": true }
@@ -201,14 +215,14 @@ def build_modules() -> None:
     hvigor = PROJECT / "node_modules" / "@ohos" / "hvigor" / "bin" / "hvigor.js"
     if not hvigor.is_file():
         sys.exit(f"!! {hvigor} missing")
-    run(["node", hvigor, "assembleHap", "-p", "product=default", "-p", "buildMode=debug", "--no-daemon"],
+    run([env.NODE, hvigor, "assembleHap", "-p", "product=default", "-p", f"buildMode={BUILD_MODE}", "--no-daemon"],
         cwd=PROJECT,
         env_extra={
             "DEVECO_SDK_HOME": str(env.OHOS_SDK.parent),
             "OHOS_BASE_SDK_HOME": str(env.OHOS_SDK.parent),
             "PATH": str(env.HOST_JDK) + ";" + os.environ.get("PATH", ""),
         })
-    for hap, name in ((SHELL_HAP, "hsl-shell-unsigned.hap"),):
+    for hap, name in ((SHELL_HAP, f"hsl-shell{SUFFIX}-unsigned.hap"),):
         if not hap.is_file():
             sys.exit(f"!! {hap} not produced")
         OUT.mkdir(parents=True, exist_ok=True)
@@ -235,7 +249,7 @@ def build_shell_only() -> None:
     hvigor = PROJECT / "node_modules" / "@ohos" / "hvigor" / "bin" / "hvigor.js"
     if not hvigor.is_file():
         sys.exit(f"!! {hvigor} missing")
-    run(["node", hvigor, "assembleHap", "-p", "product=default", "-p", "buildMode=debug", "--no-daemon"],
+    run([env.NODE, hvigor, "assembleHap", "-p", "product=default", "-p", f"buildMode={BUILD_MODE}", "--no-daemon"],
         cwd=PROJECT,
         env_extra={
             "DEVECO_SDK_HOME": str(env.OHOS_SDK.parent),
@@ -245,7 +259,7 @@ def build_shell_only() -> None:
     if not SHELL_HAP.is_file():
         sys.exit("!! shell HAP not produced")
     OUT.mkdir(parents=True, exist_ok=True)
-    dst = OUT / "hsl-shell-unsigned.hap"
+    dst = OUT / f"hsl-shell{SUFFIX}-unsigned.hap"
     shutil.copyfile(SHELL_HAP, dst)
     print(f"  {dst} ({dst.stat().st_size/1e6:.1f} MB)")
 

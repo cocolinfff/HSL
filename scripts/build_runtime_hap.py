@@ -293,11 +293,11 @@ def stage_dotnet_payload(channel: str, libs: Path) -> None:
                  + "; re-run scripts/stage_dotnet.py")
 
 
-def build(store_dir: Path | None) -> Path:
+def build(store_dir: Path | None, mode: str = "debug") -> Path:
     hvigor = PROJECT / "node_modules" / "@ohos" / "hvigor" / "bin" / "hvigor.js"
     if not hvigor.is_file():
         sys.exit("!! node_modules missing; set HSL_HOST_TEMPLATE to an existing project")
-    cmd = ["node", hvigor, "assembleHap", "-p", "product=default", "-p", "buildMode=debug", "--no-daemon"]
+    cmd = [env.NODE, hvigor, "assembleHap", "-p", "product=default", "-p", f"buildMode={mode}", "--no-daemon"]
     if store_dir is not None:
         cmd[4:4] = ["-p", f"storeDir={store_dir}"]
     run(cmd, cwd=PROJECT, env_extra={
@@ -315,6 +315,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--channel", default="aot", choices=sorted(CHANNELS))
     ap.add_argument("--store-dir", type=Path, default=None)
+    ap.add_argument("--release", action="store_true",
+                    help="build in release mode (debug:false) for 发布证书 signing")
+    ap.add_argument("--out-dir", type=Path, default=None,
+                    help="override the output directory (default build/runtime-app)")
     args = ap.parse_args()
 
     code = bump(args.channel)
@@ -322,10 +326,11 @@ def main() -> int:
     libs = PROJECT / "entry" / "libs" / "arm64-v8a"
     stage_dotnet_payload(args.channel, libs)
     verify_native_payload(libs)
-    hap = build(args.store_dir)
-    target_dir = OUT / args.channel
+    hap = build(args.store_dir, "release" if args.release else "debug")
+    target_dir = (args.out_dir or OUT) / args.channel
     target_dir.mkdir(parents=True, exist_ok=True)
-    dst = target_dir / f"hsl-runtime-{args.channel}-unsigned.hap"
+    suffix = "-release" if args.release else ""
+    dst = target_dir / f"hsl-runtime-{args.channel}{suffix}-unsigned.hap"
     shutil.copyfile(hap, dst)
     print(f"  {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
     return 0

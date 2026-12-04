@@ -230,7 +230,7 @@ def build_hap() -> None:
     hvigor = PROJECT / "node_modules" / "@ohos" / "hvigor" / "bin" / "hvigor.js"
     if not hvigor.is_file():
         sys.exit(f"!! {hvigor} missing")
-    run(["node", hvigor, "assembleHap", "-p", "product=default", "-p", "buildMode=debug", "--no-daemon"],
+    run([env.NODE, hvigor, "assembleHap", "-p", "product=default", "-p", "buildMode=debug", "--no-daemon"],
         cwd=PROJECT,
         env_extra={
             "DEVECO_SDK_HOME": str(env.OHOS_SDK.parent),

@@ -10,7 +10,7 @@
         // takes integer SDK versions. A HarmonyOS release build needs the SDK that
         // ships inside DevEco Studio, and with it "6.1.0(23)" / runtimeOS HarmonyOS.
         "compileSdkVersion": 23,
-        "compatibleSdkVersion": 23,
+        "compatibleSdkVersion": 20,
         "runtimeOS": "OpenHarmony",
         "buildOption": {
           "strictMode": {
