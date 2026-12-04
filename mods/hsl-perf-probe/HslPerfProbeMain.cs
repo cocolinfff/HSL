@@ -180,6 +180,7 @@ public static class HslPerfProbeMain
             _tree.ProcessFrame += OnProcessFrame;
 
             HslPerfProbeTimers.Install();
+            HslPerfProbeVerbose.Install();
 
             Log.Info($"[{ModId}] armed: threshold {_thresholdMs.ToString("0.###", CultureInfo.InvariantCulture)} ms, " +
                      $"heartbeat every {HeartbeatFrames} frames, log {LogResPath} " +
@@ -257,6 +258,12 @@ public static class HslPerfProbeMain
         try
         {
             long now = Stopwatch.GetTimestamp();
+
+            // One-shot VFX instantiate benchmark once the game is up (~4 s in).
+            if (_frame == 240)
+            {
+                HslPerfProbeVerbose.MaybeRunInstantiateBench();
+            }
 
             // ProcessFrame can fire before the tree has settled; skip that frame
             // so its delta does not include init time.
@@ -378,6 +385,15 @@ public static class HslPerfProbeMain
         sb.Append(" mon_objects_frame="); AppendF(sb, Mon(Performance.Monitor.RenderTotalObjectsInFrame), 0);
         sb.Append(" mon_primitives_frame="); AppendF(sb, Mon(Performance.Monitor.RenderTotalPrimitivesInFrame), 0);
         sb.Append(" mon_mem_static_mb="); AppendF(sb, Mon(Performance.Monitor.MemoryStatic) / 1048576.0, 2);
+
+        // Aggregate Harmony method time for the frame that just ended: the only
+        // view into *managed* process time the engine tracer cannot see.
+        string methods = HslPerfProbeTimers.TakeFrameSummary(5);
+        if (methods.Length != 0)
+        {
+            sb.Append(" methods=");
+            sb.Append(methods);
+        }
         sb.Append('\n');
 
         WriteToFile(sb);

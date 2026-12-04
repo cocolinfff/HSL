@@ -160,3 +160,157 @@ export function applyConsole(enabled: boolean): ConsoleResult {
     enabled ? 'on' : 'off', files.length, changed);
   return { changed: changed, found: files.length, message: msg };
 }
+
+// --- display settings (window mode / size) --------------------------------
+//
+// The launcher's 窗口模式 / 分辨率 only reached the ArkUI window, and the game
+// then re-applied its own `settings.save` (`fullscreen: true`,
+// `window_size: 1920x1080`) on startup, so the choice looked ignored. Patch the
+// same two keys the game reads, textually, right before launch.
+//
+// Same rule as above: never JSON round-trip this file (the game renames a
+// round-tripped file to *.UNR.corrupt).
+
+export interface DisplayResult {
+  changed: number;
+  found: number;
+}
+
+function patchBool(text: string, key: string, value: boolean): string {
+  const at: number = text.indexOf(key);
+  if (at < 0) {
+    return text;
+  }
+  const colon: number = text.indexOf(':', at);
+  if (colon < 0) {
+    return text;
+  }
+  const rest: string = text.substring(colon + 1);
+  const m: RegExpMatchArray | null = rest.match(/^\s*(true|false)/);
+  if (m === null) {
+    return text;
+  }
+  const lit: string = m[1];
+  const start: number = colon + 1 + m[0].lastIndexOf(lit);
+  return text.substring(0, start) + (value ? 'true' : 'false') +
+    text.substring(start + lit.length);
+}
+
+function patchWindowSize(text: string, width: number, height: number): string {
+  const key: string = '"window_size"';
+  const at: number = text.indexOf(key);
+  if (at < 0) {
+    return text;
+  }
+  const open: number = text.indexOf('{', at);
+  if (open < 0) {
+    return text;
+  }
+  const close: number = text.indexOf('}', open);
+  if (close < 0) {
+    return text;
+  }
+  const block: string = '{\n    "X": ' + width.toString() +
+    ',\n    "Y": ' + height.toString() + '\n  }';
+  return text.substring(0, open) + block + text.substring(close + 1);
+}
+
+/**
+ * Applies the launcher's window mode / resolution to every settings.save tree.
+ * `width`/`height` of 0 keep the game's current window size.
+ */
+export function applyDisplay(fullscreen: boolean, width: number, height: number): DisplayResult {
+  const files: string[] = settingsFiles();
+  let changed: number = 0;
+  for (let i = 0; i < files.length; i++) {
+    const before: string = readText(files[i]);
+    if (before.length === 0) {
+      continue;
+    }
+    let after: string = patchBool(before, '"fullscreen"', fullscreen);
+    if (width >= 640 && height >= 360) {
+      after = patchWindowSize(after, width, height);
+    }
+    if (after !== before && writeText(files[i], after)) {
+      changed++;
+    }
+  }
+  hilog.info(DOMAIN, TAG, 'display fullscreen=%{public}s size=%{public}dx%{public}d files=%{public}d changed=%{public}d',
+    fullscreen ? 'on' : 'off', width, height, files.length, changed);
+  return { changed: changed, found: files.length };
+}
+
+// --- fast mode (the game's own animation speed setting) --------------------
+//
+// prefs.save carries `"fast_mode": "normal" | "fast" | "instant"`
+// (MegaCrit.Sts2.Core.Settings.FastModeType). Patching it is the least
+// invasive way to shorten or skip battle animations: the game itself decides
+// what to speed up, so gameplay logic stays untouched.
+
+function collectTreePrefs(tree: string, out: string[]): void {
+  for (let p = 1; p <= 3; p++) {
+    const f: string = tree + '/profile' + p.toString() + '/saves/prefs.save';
+    if (exists(f)) {
+      pushUnique(out, f);
+    }
+  }
+}
+
+export function prefsFiles(): string[] {
+  const out: string[] = [];
+  const root: string = storageRoot();
+  const userData: string = root + '/userdata';
+  collectTreePrefs(userData + '/default/1', out);
+  collectTreePrefs(userData + '/default/1/modded', out);
+  let ids: string[] = [];
+  try {
+    ids = fs.listFileSync(userData + '/steam');
+  } catch (e) {
+    ids = [];
+  }
+  for (let i = 0; i < ids.length; i++) {
+    collectTreePrefs(userData + '/steam/' + ids[i], out);
+    collectTreePrefs(userData + '/steam/' + ids[i] + '/modded', out);
+  }
+  for (let s = 1; s <= 3; s++) {
+    collectTreePrefs(root + '/saves/slot' + s.toString(), out);
+  }
+  for (let r = 0; r < ROOTS.length; r++) {
+    collectTreePrefs(FILES + '/' + ROOTS[r], out);
+  }
+  return out;
+}
+
+/** Rewrites `"fast_mode": "<value>"` textually (never JSON round-trips). */
+export function applyFastMode(mode: string): number {
+  const want: string = (mode === 'fast' || mode === 'instant') ? mode : 'normal';
+  const files: string[] = prefsFiles();
+  let changed: number = 0;
+  for (let i = 0; i < files.length; i++) {
+    const before: string = readText(files[i]);
+    if (before.length === 0) {
+      continue;
+    }
+    const key: string = '"fast_mode"';
+    const at: number = before.indexOf(key);
+    if (at < 0) {
+      continue;
+    }
+    const colon: number = before.indexOf(':', at);
+    if (colon < 0) {
+      continue;
+    }
+    const open: number = before.indexOf('"', colon);
+    const close: number = open < 0 ? -1 : before.indexOf('"', open + 1);
+    if (open < 0 || close < 0) {
+      continue;
+    }
+    const after: string = before.substring(0, open + 1) + want + before.substring(close);
+    if (after !== before && writeText(files[i], after)) {
+      changed++;
+    }
+  }
+  hilog.info(DOMAIN, TAG, 'fast_mode=%{public}s files=%{public}d changed=%{public}d',
+    want, files.length, changed);
+  return changed;
+}

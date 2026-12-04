@@ -4,7 +4,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   storageRoot, isCacheSyncedFor, copyFileWithProgress, GAME_CACHE
 } from './GameStorage';
-import { applyConsole } from './Console';
+import { applyConsole, applyDisplay, applyFastMode } from './Console';
 import {
   ensureInitialSaveMigration, reconcileActiveSlotFromUserData, mirrorActiveSlotToUserData
 } from './SaveSlots';
@@ -35,6 +35,8 @@ export interface InstanceMeta {
   windowMode: string; // 'fullscreen' | 'windowed' | 'borderless'
   resWidth: number;   // 0 = auto (follow window)
   resHeight: number;  // 0 = auto (follow window)
+  particleDensity?: string; // 'full' | 'light' | 'off' (cosmetic; default 'light')
+  fastMode?: string;       // 'normal' | 'fast' | 'instant' (game's own animation speed)
   keepScreenOn: boolean;
   mpHost: string;
   consoleUnlocked: boolean;
@@ -685,9 +687,18 @@ const CFG_CHUNK_KEY: string = 'rendering_device/pipeline_cache/save_chunk_size_m
 const CFG_CHUNK_LINE: string = CFG_CHUNK_KEY + '=0.1';
 // Older launcher builds wrote 0.25; upgrade exactly that value, never a custom one.
 const CFG_CHUNK_LEGACY: string = CFG_CHUNK_KEY + '=0.25';
+// Render scale: the engine patch (scene/main/window.cpp) allocates the root
+// viewport at screen_size * render_scale and lets the compositor upscale, so
+// the UI layout and mouse mapping stay untouched. Read once at boot from
+// `display/window/stretch/render_scale`.
+const CFG_DISPLAY: string = '[display]';
+const CFG_SCALE_KEY: string = 'window/stretch/render_scale';
 const CFG_WARMUP_KEY: string = 'HslWarmup';
 const CFG_WARMUP_LINE: string = 'HslWarmup="*user://hsl_warmup.gd"';
+const CFG_PARTICLES_KEY: string = 'HslParticles';
+const CFG_PARTICLES_LINE: string = 'HslParticles="*user://hsl_particles.gd"';
 const WARMUP_SCRIPT: string = 'hsl_warmup.gd';
+const PARTICLES_SCRIPT: string = 'hsl_particles.gd';
 
 /** Inserts `line` as the first entry of `section`, creating the section if needed. */
 function insertIntoCfg(raw: string, section: string, line: string): string {
@@ -710,7 +721,7 @@ function insertIntoCfg(raw: string, section: string, line: string): string {
  *
  * Existing sections and keys are preserved; a key is only added when missing.
  */
-export function ensurePckOverrideCfg(pckPath: string): boolean {
+export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0): boolean {
   if (pckPath.length === 0) {
     return false;
   }
@@ -734,6 +745,22 @@ export function ensurePckOverrideCfg(pckPath: string): boolean {
     if (raw.indexOf(CFG_WARMUP_KEY) < 0) {
       raw = insertIntoCfg(raw, CFG_AUTOLOAD, CFG_WARMUP_LINE);
       changed = true;
+    }
+    if (raw.indexOf(CFG_PARTICLES_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_AUTOLOAD, CFG_PARTICLES_LINE);
+      changed = true;
+    }
+    const scale: number = renderScale >= 0.1 && renderScale <= 1.0 ? renderScale : 1.0;
+    const scaleLine: string = CFG_SCALE_KEY + '=' + scale.toFixed(2);
+    if (raw.indexOf(CFG_SCALE_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_DISPLAY, scaleLine);
+      changed = true;
+    } else {
+      const next: string = raw.replace(new RegExp(CFG_SCALE_KEY + '=[^\n]*'), scaleLine);
+      if (next !== raw) {
+        raw = next;
+        changed = true;
+      }
     }
     if (!changed) {
       return false;
@@ -819,6 +846,28 @@ export function ensureWarmupScript(userDataDir: string, enableModWarmup?: boolea
   } catch (e) {
     hilog.warn(DOMAIN, TAG, 'warmup sync failed for %{public}s: %{public}s',
       userDataDir, JSON.stringify(e));
+    return false;
+  }
+}
+
+/** Copies `hsl_particles.gd` into `user://` and writes the selected mode. */
+export function ensureParticlesScript(userDataDir: string, mode: string): boolean {
+  if (userDataDir.length === 0 || RES_MGR === undefined) {
+    return false;
+  }
+  const want: string = (mode === 'full' || mode === 'off') ? mode : 'light';
+  try {
+    mkdirp(userDataDir);
+    const bytes: number = writeRawFile(RES_MGR, PARTICLES_SCRIPT, userDataDir);
+    if (bytes <= 0) {
+      return false;
+    }
+    const target: string = userDataDir + '/hsl_particles.cfg';
+    writeText(target, want + "\n");
+    hilog.info(DOMAIN, TAG, 'particles: %{public}s (%{public}d B)', want, bytes);
+    return true;
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'particles sync failed: %{public}s', JSON.stringify(e));
     return false;
   }
 }
@@ -1329,6 +1378,16 @@ export function listInstances(): InstanceMeta[] {
       if (typeof parsed.resHeight !== 'number') {
         parsed.resHeight = 0;
       }
+      if (typeof parsed.particleDensity !== 'string' ||
+          (parsed.particleDensity !== 'full' && parsed.particleDensity !== 'light' &&
+           parsed.particleDensity !== 'off')) {
+        parsed.particleDensity = 'light';
+      }
+      if (typeof parsed.fastMode !== 'string' ||
+          (parsed.fastMode !== 'normal' && parsed.fastMode !== 'fast' &&
+           parsed.fastMode !== 'instant')) {
+        parsed.fastMode = 'normal';
+      }
       if (typeof parsed.keepScreenOn !== 'boolean') {
         parsed.keepScreenOn = true;
       }
@@ -1377,6 +1436,8 @@ export function createInstance(name: string, versionId: string, renderScale: num
     windowMode: 'fullscreen',
     resWidth: 0,
     resHeight: 0,
+    particleDensity: 'light',
+    fastMode: 'normal',
     keepScreenOn: true,
     mpHost: '',
     consoleUnlocked: false,
@@ -1406,6 +1467,8 @@ export function duplicateInstance(sourceId: string): InstanceMeta | undefined {
     windowMode: src.windowMode,
     resWidth: src.resWidth,
     resHeight: src.resHeight,
+    particleDensity: src.particleDensity,
+    fastMode: src.fastMode,
     keepScreenOn: src.keepScreenOn,
     mpHost: src.mpHost,
     consoleUnlocked: src.consoleUnlocked,
@@ -1962,10 +2025,13 @@ export async function prepareLaunch(instance: InstanceMeta,
       }
     }
     ensureWarmupScript(userData, effectiveModWarmup);
-    ensurePckOverrideCfg(pckPath);
+    ensureParticlesScript(userData, instance.particleDensity ?? 'light');
+    ensurePckOverrideCfg(pckPath, instance.renderScale);
     seedVulkanPsoCache(userData);
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);
+    applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
+    applyFastMode(instance.fastMode ?? 'normal');
   };
 
   // Step 1: the shared Download/HSL copy - the only path the runtime bundle can

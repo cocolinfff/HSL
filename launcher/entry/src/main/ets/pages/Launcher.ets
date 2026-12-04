@@ -57,6 +57,18 @@ const WINDOW_MODES: SegmentedOption[] = [
   { id: 'borderless', label: '无边框' }
 ];
 
+const FAST_MODES: SegmentedOption[] = [
+  { id: 'normal', label: '正常' },
+  { id: 'fast', label: '快速' },
+  { id: 'instant', label: '瞬间' }
+];
+
+const PARTICLE_MODES: SegmentedOption[] = [
+  { id: 'full', label: '完整' },
+  { id: 'light', label: '轻量' },
+  { id: 'off', label: '关闭' }
+];
+
 const RES_OPTIONS: ResolutionOption[] = [
   { label: '跟随窗口', width: 0, height: 0, custom: false },
   { label: '1280 × 720 (HD)', width: 1280, height: 720, custom: false },
@@ -108,6 +120,8 @@ struct Launcher {
   @State editVersionId: string = '';
   @State editScale: number = 0.75;
   @State editWindowMode: string = 'fullscreen';
+  @State editParticleDensity: string = 'light';
+  @State editFastMode: string = 'normal';
   @State editResWidth: number = 0;
   @State editResHeight: number = 0;
   @State editResIndex: number = 0;
@@ -248,6 +262,8 @@ struct Launcher {
     this.editVersionId = inst.versionId;
     this.editScale = inst.renderScale;
     this.editWindowMode = inst.windowMode;
+    this.editParticleDensity = inst.particleDensity ?? 'light';
+    this.editFastMode = inst.fastMode ?? 'normal';
     this.editResWidth = inst.resWidth;
     this.editResHeight = inst.resHeight;
     this.editResWText = inst.resWidth > 0 ? inst.resWidth.toString() : '';
@@ -334,6 +350,8 @@ struct Launcher {
     inst.versionId = this.editVersionId;
     inst.renderScale = Math.round(this.editScale * 100) / 100;
     inst.windowMode = this.editWindowMode;
+    inst.particleDensity = this.editParticleDensity;
+    inst.fastMode = this.editFastMode;
     inst.resWidth = this.editResWidth;
     inst.resHeight = this.editResHeight;
     inst.keepScreenOn = this.editKeepScreenOn;
@@ -396,6 +414,26 @@ struct Launcher {
       return this.editResWidth.toString() + '×' + this.editResHeight.toString();
     }
     return '跟随窗口';
+  }
+
+  private fastModeLabel(mode: string): string {
+    if (mode === 'fast') {
+      return '快速';
+    }
+    if (mode === 'instant') {
+      return '瞬间';
+    }
+    return '正常';
+  }
+
+  private particleLabel(mode: string): string {
+    if (mode === 'full') {
+      return '完整';
+    }
+    if (mode === 'off') {
+      return '关闭';
+    }
+    return '轻量';
   }
 
   private windowModeLabel(mode: string): string {
@@ -824,6 +862,7 @@ struct Launcher {
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
           resHeight: inst.resHeight,
+          renderScale: inst.renderScale,
           keepScreenOn: inst.keepScreenOn
         }
       });
@@ -1262,6 +1301,74 @@ struct Launcher {
                   .onClick(() => {
                     this.editWindowMode = opt.id;
                     this.saveEdits('显示模式 ' + opt.label);
+                  })
+              }, (opt: SegmentedOption) => opt.id)
+            }
+            .width('100%')
+            .padding(3)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgInput)
+
+            Row() {
+              Text('动画速度')
+                .fontSize(13)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .layoutWeight(1)
+              Text(this.fastModeLabel(this.editFastMode))
+                .fontSize(12)
+                .fontColor(this.theme.accent)
+            }
+            .width('100%')
+
+            Row({ space: 4 }) {
+              ForEach(FAST_MODES, (opt: SegmentedOption) => {
+                Button(opt.label, { type: ButtonType.Normal })
+                  .height(30)
+                  .borderRadius(this.radius.btn)
+                  .fontSize(12)
+                  .fontWeight(this.editFastMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                  .layoutWeight(1)
+                  .backgroundColor(this.editFastMode === opt.id ? this.theme.accentSoft : Color.Transparent)
+                  .fontColor(this.editFastMode === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
+                  .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                  .onClick(() => {
+                    this.editFastMode = opt.id;
+                    this.saveEdits('动画速度 ' + opt.label);
+                  })
+              }, (opt: SegmentedOption) => opt.id)
+            }
+            .width('100%')
+            .padding(3)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgInput)
+
+            Row() {
+              Text('粒子效果')
+                .fontSize(13)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .layoutWeight(1)
+              Text(this.particleLabel(this.editParticleDensity))
+                .fontSize(12)
+                .fontColor(this.theme.accent)
+            }
+            .width('100%')
+
+            Row({ space: 4 }) {
+              ForEach(PARTICLE_MODES, (opt: SegmentedOption) => {
+                Button(opt.label, { type: ButtonType.Normal })
+                  .height(30)
+                  .borderRadius(this.radius.btn)
+                  .fontSize(12)
+                  .fontWeight(this.editParticleDensity === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                  .layoutWeight(1)
+                  .backgroundColor(this.editParticleDensity === opt.id ? this.theme.accentSoft : Color.Transparent)
+                  .fontColor(this.editParticleDensity === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
+                  .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                  .onClick(() => {
+                    this.editParticleDensity = opt.id;
+                    this.saveEdits('粒子效果 ' + opt.label);
                   })
               }, (opt: SegmentedOption) => opt.id)
             }

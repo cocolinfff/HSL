@@ -29,7 +29,7 @@
         "exported": true,
         "orientation": "landscape",
         "launchType": "singleton",
-        "supportWindowMode": ["fullscreen"]
+        "supportWindowMode": ["fullscreen", "split", "floating"]
       }
     ]
   }

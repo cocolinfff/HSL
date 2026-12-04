@@ -69,6 +69,13 @@ const VFX_MAX_BYTES := 256 * 1024
 const VFX_MEM_BUDGET_MB := 512
 
 # v3: Mod warmup (experimental) + texture poke
+# Part B is background work that can land *during gameplay*. Measured on the
+# shipped PCK: `scriptframe` (GDScript per-frame) hit 1772 ms and one `draw`
+# 882 ms while the player was drawing cards, because the VFX preload finalised
+# up to VFX_IN_FLIGHT scenes in a single frame. Every step is therefore
+# time-budgeted, and the whole background pass gives up after a deadline.
+const STEP_BUDGET_MS := 4
+const PARTB_DEADLINE_MS := 15000
 const MOD_WAIT_FRAMES := 240
 const MOD_WAIT_POLL := 6
 const MOD_WAIT_STABLE := 12
@@ -112,6 +119,7 @@ var _skipped_why: Array = []
 var _phase := ""
 
 # Part B state
+var _partb_started_ms := 0
 var _vfx_queue: Array = []
 var _vfx_inflight: Array = []
 var _vfx_pending: Dictionary = {}
@@ -1600,15 +1608,23 @@ func _start_vfx_preload() -> void:
 		_vfx_finished()
 
 
-func _pump_vfx() -> void:
+func _pump_vfx(t0: int) -> void:
 	# Collect finished requests first, so slots are reused in the same frame.
+	# `load_threaded_get()` *finalises* the load on this thread (texture uploads,
+	# material build, Spine atlas parse) which is where the multi-hundred-ms cost
+	# lives, so allow exactly one per frame and stop when the frame budget is gone.
 	var still: Array = []
+	var finalised := 0
 	for path in _vfx_inflight:
 		var status := ResourceLoader.load_threaded_get_status(String(path))
 		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
 			still.append(path)
 			continue
 		if status == ResourceLoader.THREAD_LOAD_LOADED:
+			if finalised >= 1 or _over_budget(t0):
+				still.append(path)
+				continue
+			finalised += 1
 			var res = ResourceLoader.load_threaded_get(String(path))
 			if res != null:
 				_preloaded_vfx.append(res)   # holds the ResourceCache entry
@@ -1661,7 +1677,7 @@ func _start_texture_poke() -> void:
 		_poke_finished()
 
 
-func _pump_poke() -> void:
+func _pump_poke(t0: int) -> void:
 	# Free the previous batch after its TTL, but keep the texture references:
 	# _preloaded_vfx pins them so ResourceCache cannot evict mid-warmup.
 	if _poke_ttl > 0:
@@ -1684,6 +1700,8 @@ func _pump_poke() -> void:
 
 	var built := 0
 	while built < POKE_PER_FRAME and _poke_queue.size() > 0:
+		if _over_budget(t0):
+			break
 		var path := String(_poke_queue.pop_front())
 		if not ResourceLoader.exists(path):
 			continue
@@ -1756,17 +1774,22 @@ func _start_mod_preload() -> void:
 		_mod_finished()
 
 
-func _pump_mod() -> void:
+func _pump_mod(t0: int) -> void:
 	# Textures first: they come straight from the ResourceCache-free path but are
 	# cheap, and poking them warms the Mod's first-draw uploads.
 	if _mod_queue.size() > 0:
 		var still: Array = []
+		var finalised := 0
 		for path in _mod_inflight:
 			var status := ResourceLoader.load_threaded_get_status(String(path))
 			if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
 				still.append(path)
 				continue
 			if status == ResourceLoader.THREAD_LOAD_LOADED:
+				if finalised >= 1 or _over_budget(t0):
+					still.append(path)
+					continue
+				finalised += 1
 				var res = ResourceLoader.load_threaded_get(String(path))
 				if res != null:
 					_preloaded_vfx.append(res)
@@ -1831,6 +1854,15 @@ func _finish_b() -> void:
 
 
 func _process(_delta: float) -> void:
+	if _stage == 0:
+		return
+	if _partb_started_ms == 0:
+		_partb_started_ms = Time.get_ticks_msec()
+	if Time.get_ticks_msec() - _partb_started_ms > PARTB_DEADLINE_MS:
+		print("[HslWarmup] background warm-up deadline (%d ms) hit at stage %d; dropping the rest " % [PARTB_DEADLINE_MS, _stage])
+		_abandon_part_b()
+		return
+	var t0 := Time.get_ticks_usec()
 	match _stage:
 		1:
 			var mem := OS.get_static_memory_usage()
@@ -1840,8 +1872,25 @@ func _process(_delta: float) -> void:
 				_vfx_inflight.clear()
 				_vfx_finished()
 				return
-			_pump_vfx()
+			_pump_vfx(t0)
 		2:
-			_pump_poke()
+			_pump_poke(t0)
 		3:
-			_pump_mod()
+			_pump_mod(t0)
+
+
+func _over_budget(t0: int) -> bool:
+	return float(Time.get_ticks_usec() - t0) / 1000.0 >= STEP_BUDGET_MS
+
+
+func _abandon_part_b() -> void:
+	_vfx_queue.clear()
+	_vfx_inflight.clear()
+	_poke_queue.clear()
+	for n in _poke_live:
+		if is_instance_valid(n):
+			n.queue_free()
+	_poke_live.clear()
+	_mod_queue.clear()
+	_mod_inflight.clear()
+	_stage = 0

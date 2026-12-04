@@ -47,10 +47,27 @@ internal static class HslPerfProbeTimers
             new[] { "_Process" }),
         ("Godot.ResourceLoader",
             new[] { "LoadThreadedGet", "LoadThreadedRequest", "Load" }),
+        // Card-play VFX path: a 1.43 s main-thread stall with no engine-side
+        // counter (no loads, no textures, no shader wait) has to be one of these.
+        ("MegaCrit.Sts2.Core.Commands.VfxCmd",
+            new[] { "PlayVfx", "PlayFullScreenInCombat", "PlayVfxOnCreature" }),
+        ("MegaCrit.Sts2.Core.Assets.PreloadManager",
+            new[] { "GetScene", "GetMaterial", "EnsureAtlasesLoaded", "LoadRoomCombatAssets", "LoadCommonAndMainMenuAssets" }),
+        ("MegaCrit.Sts2.Core.Assets.AtlasManager",
+            new[] { "LoadAllAtlases", "LoadAtlas", "EnsureAtlasLoaded" }),
+        ("MegaCrit.Sts2.Core.Bindings.MegaSpine.MegaSpineBinding",
+            new[] { "Call" }),
+        ("MegaCrit.Sts2.Core.Nodes.Combat.NCreatureVisuals",
+            new[] { "SetScaleAndHue" }),
     };
 
     private static readonly StringBuilder Scratch = new StringBuilder(256);
     private static readonly object EmitLock = new object();
+
+    /// <summary>Per-frame aggregate: method name -> ms spent in it this frame.</summary>
+    private static readonly System.Collections.Generic.Dictionary<string, double> FrameMs =
+        new System.Collections.Generic.Dictionary<string, double>(64);
+    private static readonly object FrameLock = new object();
 
     private static Harmony? _harmony;
     private static double _thresholdMs = DefaultMethodThresholdMs;
@@ -147,6 +164,45 @@ internal static class HslPerfProbeTimers
         }
     }
 
+    /// <summary>Top-N methods by aggregate time this frame ("name=ms,..."); empty when idle.</summary>
+    internal static string TakeFrameSummary(int p_top)
+    {
+        if (!_installed || _broken)
+        {
+            return string.Empty;
+        }
+
+        lock (FrameLock)
+        {
+            if (FrameMs.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            var list = new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<string, double>>(FrameMs);
+            FrameMs.Clear();
+            list.Sort((a, b) => b.Value.CompareTo(a.Value));
+
+            StringBuilder sb = new StringBuilder(192);
+            int n = System.Math.Min(p_top, list.Count);
+            for (int i = 0; i < n; i++)
+            {
+                if (list[i].Value < 0.5)
+                {
+                    break;
+                }
+                if (sb.Length != 0)
+                {
+                    sb.Append(',');
+                }
+                sb.Append(list[i].Key);
+                sb.Append('=');
+                sb.Append(list[i].Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
+            }
+            return sb.ToString();
+        }
+    }
+
     /// <summary>Runs before the patched method; `__state` carries the start tick to the postfix.</summary>
     public static void Prefix(out long __state)
     {
@@ -164,6 +220,16 @@ internal static class HslPerfProbeTimers
         long calls = System.Threading.Interlocked.Increment(ref _callCount);
         long now = Stopwatch.GetTimestamp();
         double ms = (now - __state) * HslPerfProbeMain.MsPerTickF;
+
+        string key = __originalMethod.DeclaringType != null
+            ? __originalMethod.DeclaringType!.Name + "." + __originalMethod.Name
+            : __originalMethod.Name;
+        lock (FrameLock)
+        {
+            FrameMs.TryGetValue(key, out double acc);
+            FrameMs[key] = acc + ms;
+        }
+
         if (ms < _thresholdMs)
         {
             return;
@@ -172,9 +238,7 @@ internal static class HslPerfProbeTimers
         System.Threading.Interlocked.Increment(ref _slowCount);
         try
         {
-            string name = __originalMethod.DeclaringType != null
-                ? __originalMethod.DeclaringType!.Name + "." + __originalMethod.Name
-                : __originalMethod.Name;
+            string name = key;
 
             lock (EmitLock)
             {
