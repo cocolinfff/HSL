@@ -1,4 +1,5 @@
-# hsl_warmup.gd (v3) -- first-launch shader/PSO compilation + silent VFX preload.
+# hsl_warmup.gd (v4) -- first-launch shader/PSO compilation, silent VFX preload,
+# real-scene cloning (SceneState) and Mod PCK (GDPC) warmup.
 #
 # WHY
 # ---
@@ -45,7 +46,7 @@ const PLAN_PATH := "user://hsl_warmup_plan.json"
 const PLAN_PATH_FALLBACK := "res://hsl_warmup_plan.json"
 const STAMP_PATH := "user://vulkan/hsl_warmup.stamp"
 const CACHE_DIR := "user://vulkan"
-const STAMP_VERSION := "3"
+const STAMP_VERSION := "4"
 const CFG_PATH := "user://hsl_warmup_cfg.json"
 
 const OFFSCREEN := Vector2(-8192, -8192)
@@ -72,14 +73,17 @@ const MOD_WAIT_FRAMES := 240
 const MOD_WAIT_POLL := 6
 const MOD_WAIT_STABLE := 12
 const MOD_MATERIAL_CAP := 128
-const MOD_PRELOAD_CAP := 200
+const MOD_PRELOAD_CAP := 400
 const MOD_MEM_DELTA_MB := 150
 const POKE_PER_FRAME := 12
 const POKE_TTL_FRAMES := 3
 const POKE_DRAIN_FRAMES := 4
+const SCENES_PER_FRAME := 2
+const FINAL_DRAIN_FRAMES := 15
 
-const PHASE_PPM := "粒子计算管线"
-const PHASE_CANVAS := "2D 特效与节点变体"
+const PHASE_PPM := "粒子与拖尾管线"
+const PHASE_CANVAS := "全着色器兜底网"
+const PHASE_SCENES := "真实场景管线编译"
 const PHASE_OFFSCREEN := "离屏与 3D 后处理"
 
 var _overlay_layer: CanvasLayer = null
@@ -175,7 +179,12 @@ func _ready() -> void:
 	_shaders = _scan_shaders()
 	var signature := _shader_signature(_shaders)
 	if _mod_warmup:
-		_mod_assets_sig = _mod_asset_signature()
+		_mod_pck = _scan_mod_pcks()
+		_mod_assets_sig = _combined_mod_sig()
+		print("[HslWarmup] mod pck scan: %d scenes, %d shaders, %d materials, %d textures (sig=%s)" % [
+			_mod_pck["scenes"].size(), _mod_pck["shaders"].size(),
+			_mod_pck["materials"].size(), _mod_pck["textures"].size(),
+			_mod_assets_sig.substr(0, 12)])
 
 	if _is_warm(signature):
 		# PSOs persist on disk; Godot's ResourceCache does NOT -- it is rebuilt in
@@ -294,6 +303,18 @@ func _wait_for_mods() -> void:
 		print("[HslWarmup] mod warmup on, but no mod roots mounted")
 
 
+func _combined_mod_sig() -> String:
+	# A Mod PCK can mount under vanilla top-level dirs (LexNinja2 ships
+	# res://images/... and res://scenes/...), so the res:// root scan alone can be
+	# empty. The PCK path/size/mtime signature is always non-empty when a Mod .pck
+	# is installed, and changes whenever any Mod changes.
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	ctx.update(String(_mod_pck.get("sig", "")).to_utf8_buffer())
+	ctx.update(_mod_asset_signature().to_utf8_buffer())
+	return ctx.finish().hex_encode()
+
+
 func _mod_asset_signature() -> String:
 	# HashingContext keeps this escape-free and deterministic.
 	var parts := PackedStringArray()
@@ -328,6 +349,281 @@ func _scan_tree(root: String, suffixes: Array, max_dirs: int) -> PackedStringArr
 			stack.append(dir.path_join(String(d)))
 	return found
 
+
+# ------------------------------------------------------- v4: Mod PCK scanner
+#
+# Mods can mount their files under VANILLA top-level dirs (LexNinja2 ships
+# res://images/... and res://scenes/...), so "non-vanilla res:// root" detection
+# cannot see them. A tiny GDPC reader over <HSL_MODS_DIR>/*.pck does, in ~2 ms per
+# pack, and gives us scenes/shaders/materials/textures plus a real signature.
+
+const GDPC_HEADER := 112
+const MOD_PCK_MAX_DEPTH := 2
+const MOD_TEXTURE_CAP := 400
+const CLONE_WHITELIST := ["Node2D", "Control", "Sprite2D", "TextureRect", "ColorRect",
+	"NinePatchRect", "Line2D", "Polygon2D", "MeshInstance2D", "CPUParticles2D",
+	"GPUParticles2D", "GPUParticles3D", "CanvasGroup", "BackBufferCopy",
+	"SubViewport", "SubViewportContainer"]
+const CLONE_SKIP_PROPS := ["script", "owner", "metadata/_edit_lock_", "metadata/_edit_group_"]
+
+var _mod_pck := {"scenes": [], "shaders": [], "materials": [], "textures": [], "sig": ""}
+var _prop_cache := {}
+
+
+func _scan_mod_pcks() -> Dictionary:
+	var out := {"scenes": [], "shaders": [], "materials": [], "textures": [], "sig": ""}
+	var mods_dir := OS.get_environment("HSL_MODS_DIR").strip_edges()
+	if mods_dir.is_empty():
+		return out
+	var pcks: Array = []
+	_collect_pcks(mods_dir, pcks, 0)
+	if pcks.is_empty():
+		return out
+	pcks.sort()
+	var sig_parts := PackedStringArray()
+	for p in pcks:
+		var path := String(p)
+		var f := FileAccess.open(path, FileAccess.READ)
+		if f == null:
+			continue
+		# path+size only: file mtimes are not stable across HarmonyOS media
+		# providers and an unstable signature would re-warm on every launch.
+		sig_parts.append("%s:%d" % [path, f.get_length()])
+		_parse_gdpc(f, out)
+		f.close()
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	for x in sig_parts:
+		ctx.update(x.to_utf8_buffer())
+	out["sig"] = ctx.finish().hex_encode()
+	out["scenes"] = _dedup(out["scenes"])
+	out["shaders"] = _dedup(out["shaders"])
+	out["materials"] = _dedup(out["materials"])
+	out["textures"] = _dedup(out["textures"])
+	return out
+
+
+func _dedup(a: Array) -> Array:
+	var seen := {}
+	var out: Array = []
+	for x in a:
+		var s := String(x)
+		if s.is_empty() or seen.has(s):
+			continue
+		seen[s] = true
+		out.append(s)
+	out.sort()
+	return out
+
+
+func _collect_pcks(dir_path: String, out: Array, depth: int) -> void:
+	var da := DirAccess.open(dir_path)
+	if da == null:
+		return
+	for f in da.get_files():
+		var name := String(f)
+		if name.ends_with(".pck"):
+			out.append(dir_path.path_join(name))
+	for d in da.get_directories():
+		var name := String(d)
+		if depth >= MOD_PCK_MAX_DEPTH:
+			continue
+		var low := name.to_lower()
+		if name.begins_with(".") or low.contains("disabled") or low.contains("off"):
+			continue
+		_collect_pcks(dir_path.path_join(name), out, depth + 1)
+
+
+func _parse_gdpc(f: FileAccess, out: Dictionary) -> void:
+	var total := f.get_length()
+	if total < GDPC_HEADER:
+		return
+	f.seek(0)
+	if f.get_buffer(4) != "GDPC".to_utf8_buffer():
+		return
+	f.seek(32)
+	var dir_off := f.get_64()
+	if dir_off <= 0 or dir_off >= total:
+		return
+	f.seek(dir_off)
+	var count := f.get_32()
+	if count <= 0 or count > 500000:
+		return
+	for i in count:
+		if f.get_position() + 4 > total:
+			return
+		var plen := f.get_32()
+		if plen <= 0 or plen > 8192 or f.get_position() + plen + 36 > total:
+			return
+		var raw := f.get_buffer(plen)
+		var end := raw.size()
+		while end > 0 and raw[end - 1] == 0:
+			end -= 1
+		var pname := raw.slice(0, end).get_string_from_utf8()
+		f.seek(f.get_position() + 16)   # offset + size
+		f.seek(f.get_position() + 16)   # md5
+		f.seek(f.get_position() + 4)    # flags
+		_classify_pck_entry(pname, out)
+
+
+func _classify_pck_entry(pname: String, out: Dictionary) -> void:
+	if pname.is_empty() or pname.begins_with(".godot/"):
+		return
+	var res := "res://" + pname
+	if pname.ends_with(".tscn") or pname.ends_with(".scn"):
+		out["scenes"].append(res)
+	elif pname.ends_with(".tscn.remap") or pname.ends_with(".scn.remap"):
+		out["scenes"].append("res://" + pname.trim_suffix(".remap"))
+	elif pname.ends_with(".gdshader"):
+		out["shaders"].append(res)
+	elif pname.ends_with(".tres") or pname.ends_with(".res"):
+		out["materials"].append(res)
+	elif pname.ends_with(".png.import") or pname.ends_with(".webp.import") \
+			or pname.ends_with(".jpg.import") or pname.ends_with(".jpeg.import"):
+		out["textures"].append("res://" + pname.trim_suffix(".import"))
+
+
+# ------------------------------------------------------- v4: real-scene cloner
+
+func _has_prop(node: Node, pname: String) -> bool:
+	var cls := node.get_class()
+	if not _prop_cache.has(cls):
+		var set_names := {}
+		for pl in node.get_property_list():
+			set_names[String(pl.get("name", ""))] = true
+		_prop_cache[cls] = set_names
+	return _prop_cache[cls].has(pname)
+
+
+func _clone_scene(path: String) -> Node:
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return null
+	var ps = ResourceLoader.load(path)
+	if ps == null or not (ps is PackedScene):
+		return null
+	var st: SceneState = (ps as PackedScene).get_state()
+	if st == null:
+		return null
+	var root := Node2D.new()
+	root.name = "HslWarmClone"
+	var nodes: Array = []
+	var by_path := {}
+	for i in st.get_node_count():
+		var ntype := String(st.get_node_type(i))
+		if not CLONE_WHITELIST.has(ntype):
+			nodes.append(null)
+			continue
+		var n: Node = ClassDB.instantiate(ntype)
+		if n == null:
+			nodes.append(null)
+			continue
+		# Unique names: a scene may reuse names under different parents and
+		# add_child() would rename silently, breaking get_node_path lookups.
+		n.name = "n%d" % i
+		for p in st.get_node_property_count(i):
+			var pname := String(st.get_node_property_name(i, p))
+			if CLONE_SKIP_PROPS.has(pname):
+				continue
+			if not _has_prop(n, pname):
+				continue
+			var v = st.get_node_property_value(i, p)
+			n.set(pname, v)
+			if v is Resource:
+				_keep_refs.append(v)
+			elif v is Array:
+				for el in v:
+					if el is Resource:
+						_keep_refs.append(el)
+		nodes.append(n)
+		by_path[String(st.get_node_path(i))] = n
+	# Parent by the SceneState paths.
+	var root_count := 0
+	for i in st.get_node_count():
+		if nodes[i] == null:
+			continue
+		var parent_path := String(st.get_node_path(i, true))
+		var par = by_path.get(parent_path, null)
+		if par != null and par != nodes[i] and not nodes[i].is_ancestor_of(par):
+			par.add_child(nodes[i])
+		else:
+			root.add_child(nodes[i])
+			root_count += 1
+	if root_count == 0:
+		return null
+	_force_draw(root)
+	_park(root)
+	return root
+
+
+func _force_draw(node: Node) -> void:
+	if node is GPUParticles2D:
+		var g := node as GPUParticles2D
+		g.amount = 1
+		g.lifetime = 0.2
+		g.preprocess = 0.05
+		g.fixed_fps = 0
+		g.one_shot = false
+		g.emitting = true
+		if g.texture == null:
+			g.texture = _white
+	elif node is CPUParticles2D:
+		var c := node as CPUParticles2D
+		c.amount = 1
+		c.lifetime = 0.2
+		c.preprocess = 0.05
+		c.one_shot = false
+		c.emitting = true
+		if c.texture == null:
+			c.texture = _white
+	elif node is SubViewport:
+		var vp := node as SubViewport
+		if vp.size.x < 16 or vp.size.y < 16:
+			vp.size = Vector2i(16, 16)
+		vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	elif node is SubViewportContainer:
+		var sc := node as SubViewportContainer
+		if sc.size.x < 16 or sc.size.y < 16:
+			sc.size = Vector2(16, 16)
+		sc.stretch = false
+	elif node is Camera3D:
+		(node as Camera3D).current = true
+	elif node is CanvasItem:
+		(node as CanvasItem).visible = true
+	for ch in node.get_children():
+		_force_draw(ch)
+
+
+func _make_ppm_trail_item(cfg: Dictionary) -> Node:
+	var g := GPUParticles2D.new()
+	g.texture = _white
+	g.amount = 1
+	g.lifetime = 0.2
+	g.preprocess = 0.05
+	g.fixed_fps = 0
+	g.one_shot = false
+	g.emitting = true
+	g.trail_enabled = true
+	g.trail_sections = 4
+	g.trail_section_subdivisions = 1
+	g.trail_lifetime = 0.2
+	g.process_material = _make_ppm(cfg)
+	_keep_refs.append(g.process_material)
+	_park(g)
+	return g
+
+
+func _log_pso_cache(stage: String) -> void:
+	var path := _expected_cache_path()
+	if not FileAccess.file_exists(path):
+		print("[HslWarmup] pso cache size: 0 B (%s, file absent)" % stage)
+		return
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		print("[HslWarmup] pso cache size: unreadable (%s)" % stage)
+		return
+	var n := f.get_length()
+	f.close()
+	print("[HslWarmup] pso cache size: %d B (%s)" % [n, stage])
 
 # ------------------------------------------------------------------- the plan
 
@@ -473,90 +769,72 @@ func _build_work() -> void:
 	_work.clear()
 	_total = 0
 
-	# ---- Phase 1: particle compute pipelines
-	for cfg in _plan.get("particle_materials", []):
+	# ---- Phase 1: particle compute + trail ribbons
+	var ppms: Array = _plan.get("particle_materials", [])
+	for cfg in ppms:
 		_work.append({"phase": PHASE_PPM, "kind": "ppm", "cfg": cfg})
+	# trail_enabled is a different draw (ribbon vertex format); 17 real uses.
+	var trail_n := 0
+	for cfg in ppms:
+		if trail_n >= 24:
+			break
+		_work.append({"phase": PHASE_PPM, "kind": "ppm_trail", "cfg": cfg})
+		trail_n += 1
+	_work.append({"phase": PHASE_PPM, "kind": "ppm_trail_default"})
 	for p in _plan.get("particle_shaders", []):
 		_work.append({"phase": PHASE_PPM, "kind": "particle_shader", "shader": String(p)})
 
-	# ---- Phase 2a: built-in canvas shader, all variants
-	var kinds: Array = ["sprite", "cpu_particles", "gpu_particles", "line2d",
-						"mesh", "polygon2d", "ninepatch"]
+	# ---- Phase 2: real scenes as script-stripped SceneState clones
+	for s in _plan.get("warmup_scenes", []):
+		_work.append({"phase": PHASE_SCENES, "kind": "scene_clone", "path": String(s)})
+	if _mod_warmup:
+		for s in _mod_pck.get("scenes", []):
+			_work.append({"phase": PHASE_SCENES, "kind": "scene_clone", "path": String(s)})
+
+	# ---- Phase 3: synthetic safety net
 	for blend in range(5):
-		for k in kinds:
+		for k in ["sprite", "cpu_particles", "gpu_particles", "line2d",
+				  "mesh", "polygon2d", "ninepatch"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "blend": blend})
 	_work.append({"phase": PHASE_CANVAS, "kind": "cpu_particles", "particles_anim": true})
 	_work.append({"phase": PHASE_CANVAS, "kind": "label", "lcd": true})
 	_work.append({"phase": PHASE_CANVAS, "kind": "label", "lcd": false})
-
-	# ---- Phase 2b: the plan matrix
-	var matrix: Dictionary = _plan.get("shader_matrix", {})
-	var keys: Array = matrix.keys()
-	keys.sort()
-	var planned := {}
-	for res in keys:
-		planned[String(res)] = true
-		var entry: Dictionary = matrix[res]
-		var use_kinds: Array = entry.get("k", [])
-		if use_kinds.is_empty():
-			use_kinds = ["sprite"]
-		if int(entry.get("full", 0)) == 1:
-			use_kinds = ["sprite", "cpu_particles", "gpu_particles", "mesh",
-						 "line2d", "polygon2d"]
-		for k in use_kinds:
-			# v3 re-enables GPUParticles2D x custom ShaderMaterial: the 66bafbb
-			# crash was a RID use-after-free, fixed by _keep_refs + DRAIN_FRAMES.
-			if String(k) == "gpu_particles" and not _gpu_particles_warm:
-				continue
-			_work.append({"phase": PHASE_CANVAS, "kind": String(k), "shader": String(res)})
-
-	# ---- Phase 2c: .gdshader the plan missed (Mod shaders, C#-only shaders).
-	# Routed by Shader.get_mode(), so particles modules go to process_material.
-	for p in _shaders:
-		if planned.has(String(p)):
-			continue
-		# These are the .gdshader files no .tscn/.tres references (loaded from C#),
-		# so give them the full canvas variant spread. _make_item routes by
-		# Shader.get_mode(), so a particles module still lands on process_material.
-		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d"]:
-			_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(p)})
-
-	# ---- Phase 2d: inline [sub_resource type="Shader"] blocks
 	for e in _plan.get("inline_shaders", []):
 		_work.append({"phase": PHASE_CANVAS, "kind": "inline", "entry": e})
 
-	# ---- Phase 2e: Mod materials (experimental)
-	if _mod_warmup:
-		for p in _scan_mod_materials():
-			_work.append({"phase": PHASE_CANVAS, "kind": "mod_material", "path": String(p)})
+	# Shaders no scene references (loaded from C#): full variant spread.
+	var matrix: Dictionary = _plan.get("shader_matrix", {})
+	var planned := {}
+	for res in matrix.keys():
+		planned[String(res)] = true
+	for p in _shaders:
+		if planned.has(String(p)):
+			continue
+		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d"]:
+			_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(p)})
 
-	# ---- Phase 3: offscreen framebuffers, copy/blur/blit, 3D particles
+	# Mod shaders / materials discovered by the GDPC scanner.
+	if _mod_warmup:
+		for s in _mod_pck.get("shaders", []):
+			for k in ["sprite", "cpu_particles"]:
+				_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(s)})
+		for m in _mod_pck.get("materials", []):
+			_work.append({"phase": PHASE_CANVAS, "kind": "mod_material", "path": String(m)})
+
+	# 3D + offscreen fallbacks
 	_work.append({"phase": PHASE_OFFSCREEN, "kind": "subviewport"})
 	_work.append({"phase": PHASE_OFFSCREEN, "kind": "subviewport3d"})
 	_work.append({"phase": PHASE_OFFSCREEN, "kind": "canvasgroup"})
 	_work.append({"phase": PHASE_OFFSCREEN, "kind": "backbuffer"})
 
 	_total = _work.size()
-	if _mod_warmup:
-		print("[HslWarmup] work list: %d items (mod roots=%d)" % [_total, _mod_roots.size()])
+	print("[HslWarmup] work list: %d items (%d scenes, mod scenes=%d, mod textures=%d)" % [
+		_total, _plan.get("warmup_scenes", []).size(),
+		_mod_pck.get("scenes", []).size(), _mod_pck.get("textures", []).size()])
 
 
 func _scan_mod_materials() -> Array:
-	var out: Array = []
-	var want := ["shader", "mat", "particle", "vfx"]
-	for root in _mod_roots:
-		for p in _scan_tree(String(root), [".tres", ".res"], MAX_SCAN_DIRS):
-			var low := String(p).to_lower()
-			var hit := false
-			for w in want:
-				if low.contains(w):
-					hit = true
-					break
-			if hit:
-				out.append(p)
-			if out.size() >= MOD_MATERIAL_CAP:
-				return out
-	return out
+	return _mod_pck.get("materials", [])
 
 
 func _make_white_texture() -> Texture2D:
@@ -660,6 +938,12 @@ func _make_item(item: Dictionary) -> Node:
 	match kind:
 		"ppm":
 			return _make_ppm_item(item.get("cfg", {}), null)
+		"ppm_trail":
+			return _make_ppm_trail_item(item.get("cfg", {}))
+		"ppm_trail_default":
+			return _make_ppm_trail_item({})
+		"scene_clone":
+			return _clone_scene(String(item.get("path", "")))
 		"particle_shader":
 			return _make_particle_shader_item(String(item.get("shader", "")))
 		"inline":
@@ -1136,6 +1420,7 @@ func _run_warmup() -> void:
 		var live: Array = []
 		var built := 0
 		var shader_loads := 0
+		var scenes_built := 0
 
 		while built < ITEMS_PER_FRAME and _next < _work.size():
 			var item: Dictionary = _work[_next]
@@ -1143,7 +1428,10 @@ func _run_warmup() -> void:
 			if phase != _phase:
 				_phase = phase
 			var wants_shader := item.has("shader")
+			var is_scene := String(item.get("kind", "")) == "scene_clone"
 			if wants_shader and shader_loads >= SHADER_LOADS_PER_FRAME and built > 0:
+				break
+			if is_scene and scenes_built >= SCENES_PER_FRAME and built > 0:
 				break
 			_next += 1
 			if wants_shader:
@@ -1157,6 +1445,8 @@ func _run_warmup() -> void:
 				live.append(node)
 				_drawn += 1
 				built += 1
+				if is_scene:
+					scenes_built += 1
 				if wants_shader and _name_label != null:
 					_phase_label.text = PHASE_CANVAS
 					_name_label.text = String(item.get("shader", "")).get_file()
@@ -1182,7 +1472,7 @@ func _run_warmup() -> void:
 			if is_instance_valid(n):
 				n.queue_free()
 		# Submit + let the worker pool finish compiling before the RIDs go away.
-		var drain := DRAIN_FRAMES if (batch % 6) == 0 else 0
+		var drain := DRAIN_FRAMES if (batch % 8) == 0 else 0
 		for i in drain:
 			if not is_inside_tree():
 				return
@@ -1204,7 +1494,17 @@ func _finish(shader_sig: String) -> void:
 		return
 	_finished_a = true
 
+	# Final drain: give RenderingDevice time to flush every PSO chunk to
+	# user://vulkan/pipelines.<method>.<adapter>.cache before we stamp the warm
+	# state (rendering_device.cpp:6912-6972 saves in save_chunk_size_mb chunks).
+	for i in FINAL_DRAIN_FRAMES:
+		if not is_inside_tree():
+			return
+		await get_tree().process_frame
+	_log_pso_cache("part A end")
+
 	_write_stamp(shader_sig)
+	_log_pso_cache("after stamp")
 	var elapsed := Time.get_ticks_msec() - _started_ms
 	print("[HslWarmup] complete: %d/%d drawn, %d skipped (%d ms)" % [_drawn, _total, _skipped, elapsed])
 	if _skipped_why.size() > 0:
@@ -1385,41 +1685,30 @@ func _start_mod_preload() -> void:
 	if not _mod_warmup:
 		_finish_b()
 		return
-	if _mod_roots.is_empty():
-		_mod_roots = _detect_mod_roots()
-	if _mod_roots.is_empty():
-		print("[HslWarmup] mod preload: no mod roots")
-		_finish_b()
-		return
 
-	var scene_hints := ["vfx", "effect", "particle", "card", "anim"]
-	var tex_suffix := [".png", ".webp", ".jpg", ".jpeg"]
-	for root in _mod_roots:
-		for p in _scan_tree(String(root), [".tscn", ".scn", ".tscn.remap"], MAX_SCAN_DIRS):
-			var path := String(p)
-			if path.ends_with(".remap"):
-				path = path.trim_suffix(".remap")
-			var low := path.to_lower()
-			var hit := false
-			for w in scene_hints:
-				if low.contains(w):
-					hit = true
-					break
-			if not hit:
-				continue
-			if FileAccess.get_file_as_bytes(path).size() > VFX_MAX_BYTES:
-				continue
-			_mod_queue.append(path)
-			if _mod_queue.size() >= MOD_PRELOAD_CAP:
-				break
+	# The GDPC scan is authoritative: it sees Mod files even when they mount under
+	# vanilla top-level dirs (LexNinja2 ships res://images/... and res://scenes/...).
+	if _mod_pck.get("scenes", []).is_empty() and _mod_pck.get("textures", []).is_empty():
+		_mod_pck = _scan_mod_pcks()
+
+	for s in _mod_pck.get("scenes", []):
+		_mod_queue.append(String(s))
 		if _mod_queue.size() >= MOD_PRELOAD_CAP:
 			break
-		for p in _scan_tree(String(root), tex_suffix, MAX_SCAN_DIRS):
-			_mod_textures.append(String(p))
-			if _mod_queue.size() + _mod_textures.size() >= MOD_PRELOAD_CAP:
-				break
-		if _mod_queue.size() + _mod_textures.size() >= MOD_PRELOAD_CAP:
+	var tex_left := MOD_TEXTURE_CAP
+	for t in _mod_pck.get("textures", []):
+		if tex_left <= 0:
 			break
+		_mod_textures.append(String(t))
+		tex_left -= 1
+	# Unpacked-Mod fallback (files mounted without a .pck).
+	if _mod_roots.is_empty():
+		_mod_roots = _detect_mod_roots()
+	for root in _mod_roots:
+		for p in _scan_tree(String(root), [".tscn", ".scn"], MAX_SCAN_DIRS):
+			_mod_queue.append(String(p))
+			if _mod_queue.size() >= MOD_PRELOAD_CAP:
+				break
 
 	_mod_total = _mod_queue.size() + _mod_textures.size()
 	_mod_mem0 = OS.get_static_memory_usage()

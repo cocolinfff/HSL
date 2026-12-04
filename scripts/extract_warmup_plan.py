@@ -44,7 +44,7 @@ DEFAULT_OUT = (
     / "hsl_warmup_plan.json"
 )
 
-PLAN_VERSION = 4
+PLAN_VERSION = 5
 
 # ---------------------------------------------------------------- node kinds
 # Order matters: this is the wire format of "k" in the plan.
@@ -89,6 +89,15 @@ MAX_VFX_BYTES = 256 * 1024          # matches the runtime guard in hsl_warmup.gd
 TEXTURE_EXT_RE = re.compile(
     r'\[ext_resource type="(?:Texture2D|CompressedTexture2D)"[^\]]*?path="([^"]*)"[^\]]*?id="([^"]*)"'
     r'|\[ext_resource type="(?:Texture2D|CompressedTexture2D)"[^\]]*?id="([^"]*)"[^\]]*?path="([^"]*)"')
+
+# Node types that make a scene worth cloning for PSO warm-up (must match the
+# whitelist in hsl_warmup.gd).
+VISUAL_NODE_RE = re.compile(
+    r'\[node name="[^"]*" type="(Sprite2D|TextureRect|ColorRect|NinePatchRect|Line2D|'
+    r'Polygon2D|MeshInstance2D|CPUParticles2D|GPUParticles2D|GPUParticles3D|'
+    r'CanvasGroup|BackBufferCopy|SubViewport|SubViewportContainer)"')
+
+MAX_WARMUP_SCENE_BYTES = 512 * 1024
 
 # Scenes that are pure debug/test: their inline shaders are not worth warming.
 SKIP_SCENE_DEBUG_ONLY = ("/debug/", "debug_", "test_", "_playground")
@@ -228,6 +237,9 @@ def build(pck: Path) -> dict:
         top = x["path"].split("/")[0]
         if top and not top.startswith(".") and "/" in x["path"]:
             vanilla_top_dirs.add(top)
+    warmup_scenes: list[str] = []
+    warmup_skipped_big = 0
+    warmup_skipped_debug = 0
     vfx_total = 0
     vfx_skipped_big = 0
     vfx_skipped_debug = 0
@@ -252,6 +264,14 @@ def build(pck: Path) -> dict:
                     path_g = mm.group(1) or mm.group(4)
                     if path_g:
                         vfx_textures.add(path_g)
+
+        low_path = e["path"].lower()
+        if any(m in low_path for m in SKIP_SCENE_MARKERS):
+            warmup_skipped_debug += 1
+        elif e["size"] > MAX_WARMUP_SCENE_BYTES:
+            warmup_skipped_big += 1
+        elif VISUAL_NODE_RE.search(d):
+            warmup_scenes.append(res)
 
         ext_shader: dict[str, str] = {}
         ext_material: dict[str, str] = {}
@@ -429,6 +449,7 @@ def build(pck: Path) -> dict:
         "particle_materials": [ppm_unique[k] for k in sorted(ppm_unique)],
         "shader_matrix": matrix,
         "vfx_scenes": sorted(set(vfx_scenes)),
+        "warmup_scenes": sorted(set(warmup_scenes)),
         "particle_shaders": sorted(particle_shaders),
         "inline_shaders": inline_shaders,
         "vfx_textures": sorted(vfx_textures),
@@ -444,6 +465,9 @@ def build(pck: Path) -> dict:
             "vfx_kept": len(set(vfx_scenes)),
             "vfx_skipped_debug": vfx_skipped_debug,
             "vfx_skipped_big": vfx_skipped_big,
+            "warmup_scenes": len(set(warmup_scenes)),
+            "warmup_skipped_debug": warmup_skipped_debug,
+            "warmup_skipped_big": warmup_skipped_big,
             "particle_shaders": len(particle_shaders),
             "inline_shaders": len(inline_shaders),
             "vfx_textures": len(vfx_textures),
@@ -483,6 +507,8 @@ def main() -> int:
           f"(from {st['ppm_instances']} instances)")
     print(f"  shader_matrix      : {st['materials']} resources "
           f"({st['gdshaders']} .gdshader, {st['gdshaders_unreferenced']} unreferenced->full matrix)")
+    print(f"  warmup_scenes      : {st['warmup_scenes']} "
+          f"(skip debug={st['warmup_skipped_debug']}, big={st['warmup_skipped_big']})")
     print(f"  vfx_scenes         : {st['vfx_kept']}/{st['vfx_total']} "
           f"(skip debug={st['vfx_skipped_debug']}, big={st['vfx_skipped_big']})")
     print(f"  post_process       : {plan['post_process']}")
