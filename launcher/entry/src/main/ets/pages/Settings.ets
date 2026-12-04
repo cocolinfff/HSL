@@ -1,4 +1,4 @@
-import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { common, ConfigurationConstant, bundleManager } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { picker } from '@kit.CoreFileKit';
 import {
@@ -38,15 +38,35 @@ struct SettingsPage {
   @State busy: boolean = false;
   @State tip: string = '';
   @State slots: SaveSlotInfo[] = [];
-  @State vkCache: VulkanCacheInfo = { bytes: 0, hasStamp: false };
+  @State vkCache: VulkanCacheInfo =
+    { psoBytes: 0, shaderBytes: 0, shaderFiles: 0, bytes: 0, hasStamp: false, coldOnly: false };
   @State confirmClearSlot: number = 0;
   @State slotBusy: number = 0;
+  // Shown in the About card so a freshly installed HAP is identifiable without
+  // guessing. Read from the bundle itself, so no build-time plumbing is needed.
+  @State versionText: string = '';
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     storeInit(ctx.filesDir, ctx.resourceManager);
     checkDownloadPermission(ctx);
+    this.resolveVersion();
     this.refresh();
+  }
+
+  /** versionName + versionCode of the running HAP, for the About card. */
+  private resolveVersion(): void {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      const name: string = info.versionName ?? '';
+      const code: number = info.versionCode ?? 0;
+      this.versionText = name.length > 0
+        ? (name + ' (' + code.toString() + ')')
+        : ('build ' + code.toString());
+    } catch (e) {
+      this.versionText = 'version unavailable';
+    }
   }
 
   private refresh(): void {
@@ -140,11 +160,28 @@ struct SettingsPage {
     this.toast(res.message);
   }
 
+  /**
+   * "PSO 7.2 MB · 着色器 10.7 MB（358 项）· 已预热" - both halves of the cache, so a
+   * reset can never look like it emptied everything.
+   */
+  private vkText(): string {
+    const c: VulkanCacheInfo = this.vkCache;
+    if (c.bytes <= 0) {
+      return c.coldOnly ? '已清空 · 下次启动从零编译' : '未生成';
+    }
+    const pso: string = c.psoBytes > 0 ? ('PSO ' + formatBytes(c.psoBytes)) : 'PSO 未生成';
+    const shader: string = c.shaderBytes > 0
+      ? ('着色器 ' + formatBytes(c.shaderBytes) + '（' + c.shaderFiles.toString() + ' 项）')
+      : '着色器未生成';
+    const tail: string = c.hasStamp ? ' · 已预热' : ' · 待预热';
+    return pso + ' · ' + shader + tail;
+  }
+
   private recompileShaders(): void {
     const ok: boolean = clearVulkanShaderCache();
     this.refresh();
     this.toast(ok
-      ? '已重置着色器缓存，下次启动将自动重新编译'
+      ? '已清空 PSO 与着色器缓存，下次启动将从零重新编译（不再注入旧种子）'
       : '没有可重置的着色器缓存');
   }
 
@@ -478,10 +515,9 @@ struct SettingsPage {
               Row({ space: 8 }) {
                 Column({ space: 2 }) {
                   Text('Vulkan 管线缓存').fontSize(12).fontColor(this.theme.fg)
-                  Text(this.vkCache.bytes > 0
-                    ? (formatBytes(this.vkCache.bytes) + (this.vkCache.hasStamp ? ' · 已预热' : ''))
-                    : '未生成')
+                  Text(this.vkText())
                     .fontSize(10).fontColor(this.theme.dim)
+                    .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
                 .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
@@ -601,12 +637,18 @@ struct SettingsPage {
             .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
             // About
-            Row() {
-              Text('HSL 启动器').fontSize(13).fontColor(this.theme.fgSub).fontWeight(FontWeight.Medium).layoutWeight(1)
-              Text('arm64-v8a · HarmonyOS PC').fontSize(11).fontColor(this.theme.dim)
+            Column({ space: 6 }) {
+              Row() {
+                Text('HSL 启动器').fontSize(13).fontColor(this.theme.fgSub).fontWeight(FontWeight.Medium).layoutWeight(1)
+                Text(this.versionText.length > 0 ? this.versionText : '读取版本…')
+                  .fontSize(11).fontColor(this.theme.dim).textAlign(TextAlign.End)
+              }.width('100%')
+              Row() {
+                Text('arm64-v8a · HarmonyOS PC').fontSize(11).fontColor(this.theme.dim)
+              }.width('100%')
             }
             .width('100%').padding(14).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
-            .border({ width: 1, color: this.theme.border })
+            .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)

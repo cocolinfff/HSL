@@ -675,6 +675,9 @@ const PSO_OVERRIDE_BODY: string = PSO_OVERRIDE_SECTION + '\n' + PSO_OVERRIDE_LIN
 // Godot names the cache after the GPU, so seeding this file is a no-op on any
 // other device (it is silently ignored, never an error).
 const PSO_SEED_NAME: string = 'pipelines.mobile.maleoon_935.cache';
+// Written by clearVulkanShaderCache(): a manual "重新编译着色器" is a full cold rebuild,
+// so the tiny Maleoon seed must never be re-applied on top of it.
+const PSO_NO_SEED: string = '.no_seed';
 
 const CFG_RENDERING: string = '[rendering]';
 const CFG_AUTOLOAD: string = '[autoload]';
@@ -859,6 +862,10 @@ function findLegacyPsoCache(): string {
 /** Copies the largest legacy `<instance>/save/shader_cache` when the target is empty. */
 function seedShaderCacheLegacy(userDataDir: string): boolean {
   const target: string = userDataDir + '/shader_cache';
+  // A manual reset removed shader_cache on purpose: do not resurrect an old tree.
+  if (exists(userDataDir + '/vulkan/' + PSO_NO_SEED)) {
+    return false;
+  }
   let existing: string[] = [];
   try {
     existing = fs.listFileSync(target);
@@ -931,6 +938,12 @@ export function seedVulkanPsoCache(userDataDir: string): boolean {
   const target: string = vulkanDir + '/' + PSO_SEED_NAME;
   try {
     mkdirp(vulkanDir);
+    // 「重新编译着色器」 wrote `.no_seed`: seeding an 800 KB v1 cache on top of a
+    // from-scratch compilation is exactly what made the counter look "stuck".
+    if (exists(vulkanDir + '/' + PSO_NO_SEED)) {
+      hilog.info(DOMAIN, TAG, 'PSO seed skipped (cache was reset for cold rebuild)');
+      return false;
+    }
     seedShaderCacheLegacy(userDataDir);
     if (exists(target) && fs.statSync(target).size > 0) {
       return false;
@@ -976,15 +989,58 @@ export function seedVulkanPsoCache(userDataDir: string): boolean {
 }
 
 export interface VulkanCacheInfo {
+  /** `user:///vulkan/pipelines.*.cache` bytes (the Vulkan PSO cache). */
+  psoBytes: number;
+  /** `user:///shader_cache/` bytes (Godot's shader variant cache). */
+  shaderBytes: number;
+  /** Number of files inside `user:///shader_cache/`. */
+  shaderFiles: number;
+  /** psoBytes + shaderBytes - what "运行缓存" really occupies. */
   bytes: number;
   hasStamp: boolean;
+  /** True after 「重新编译着色器」: the tiny seed must not be re-applied. */
+  coldOnly: boolean;
 }
 
-/** Size of `user:///vulkan/pipelines.*.cache` + whether the warmup stamp exists. */
-export function getVulkanCacheInfo(): VulkanCacheInfo {
-  const dir: string = globalUserDataDir() + '/vulkan';
+function dirUsage(dir: string): number[] {
+  // [files, bytes]
+  let files: number = 0;
   let bytes: number = 0;
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(dir);
+  } catch (e) {
+    return [0, 0];
+  }
+  for (let i = 0; i < names.length; i++) {
+    const abs: string = dir + '/' + names[i];
+    try {
+      const st = fs.statSync(abs);
+      if (st.isDirectory()) {
+        const sub: number[] = dirUsage(abs);
+        files += sub[0];
+        bytes += sub[1];
+      } else {
+        files += 1;
+        bytes += st.size;
+      }
+    } catch (e) {
+    }
+  }
+  return [files, bytes];
+}
+
+/**
+ * PSO cache + Godot shader cache. Both halves are reported: showing only the
+ * 800 KB seed while `shader_cache/` holds tens of MB made users think a reset had
+ * broken the warmup.
+ */
+export function getVulkanCacheInfo(): VulkanCacheInfo {
+  const userDir: string = globalUserDataDir();
+  const dir: string = userDir + '/vulkan';
+  let psoBytes: number = 0;
   let hasStamp: boolean = false;
+  let coldOnly: boolean = false;
   let names: string[] = [];
   try {
     names = fs.listFileSync(dir);
@@ -996,30 +1052,44 @@ export function getVulkanCacheInfo(): VulkanCacheInfo {
       hasStamp = true;
       continue;
     }
+    if (names[i] === PSO_NO_SEED) {
+      coldOnly = true;
+      continue;
+    }
     if (!names[i].startsWith('pipelines.') || !names[i].endsWith('.cache')) {
       continue;
     }
     try {
-      bytes += fs.statSync(dir + '/' + names[i]).size;
+      psoBytes += fs.statSync(dir + '/' + names[i]).size;
     } catch (e) {
     }
   }
-  return { bytes: bytes, hasStamp: hasStamp };
+  const shader: number[] = dirUsage(userDir + '/shader_cache');
+  return {
+    psoBytes: psoBytes,
+    shaderBytes: shader[1],
+    shaderFiles: shader[0],
+    bytes: psoBytes + shader[1],
+    hasStamp: hasStamp,
+    coldOnly: coldOnly
+  };
 }
 
 /**
- * Deletes the warmup stamp and every `pipelines.*.cache` so the next launch runs
- * the full "正在编译着色器" pass again. `shader_cache/` is left alone (it is a
- * separate pipeline).
+ * True 100% cold reset: drops the warmup stamp, every `pipelines.*.cache` AND the
+ * whole Godot `shader_cache/` tree, then leaves a `.no_seed` marker so
+ * `seedVulkanPsoCache()` never re-injects the 800 KB Maleoon 935 seed on top of
+ * the fresh multi-MB compilation.
  */
 export function clearVulkanShaderCache(): boolean {
-  const dir: string = globalUserDataDir() + '/vulkan';
+  const userDir: string = globalUserDataDir();
+  const dir: string = userDir + '/vulkan';
   let removed: boolean = false;
   let names: string[] = [];
   try {
     names = fs.listFileSync(dir);
   } catch (e) {
-    return false;
+    names = [];
   }
   for (let i = 0; i < names.length; i++) {
     const isCache: boolean = names[i].startsWith('pipelines.') && names[i].endsWith('.cache');
@@ -1032,8 +1102,28 @@ export function clearVulkanShaderCache(): boolean {
     } catch (e) {
     }
   }
+  const shaderDir: string = userDir + '/shader_cache';
+  const shaderUsage: number[] = dirUsage(shaderDir);
+  if (shaderUsage[0] > 0) {
+    removeTree(shaderDir);
+    removed = true;
+    hilog.info(DOMAIN, TAG, 'shader_cache dropped (was %{public}d B)', shaderUsage[1]);
+  }
+  // Manual reset => next launch must compile from scratch, never re-seed.
+  try {
+    mkdirp(dir);
+    const marker: fs.File = fs.openSync(dir + '/' + PSO_NO_SEED,
+      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(marker.fd, new Date().toISOString());
+    } finally {
+      fs.closeSync(marker.fd);
+    }
+    removed = true;
+  } catch (e) {
+  }
   if (removed) {
-    hilog.info(DOMAIN, TAG, 'vulkan shader cache cleared');
+    hilog.info(DOMAIN, TAG, 'vulkan + shader cache cleared (cold rebuild next launch)');
   }
   return removed;
 }

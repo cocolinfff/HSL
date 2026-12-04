@@ -18,21 +18,22 @@ import { loadLauncherSettings, saveLauncherSettings } from './Store';
  * `shader_cache/` and `vulkan/` sit at the `user://` root and are NEVER forked,
  * so this module only ever touches the four save trees.
  *
- * The launcher therefore points every instance at one shared `user://`
- * (`Download/HSL/userdata`) and keeps the player-visible "save" in
- * `Download/HSL/saves/slot<N>/`:
- *
- *   launch      reconcile (newest wins) -> mirror slot into all four trees
- *   switch slot reconcile current -> set active -> mirror new slot
- *
- * Layout inside a slot: slot.json, settings.save, profile.save, mod_data/**,
- * profile1/**, profile2/**, profile3/**.
+ * Two rules make this bullet-proof (see the v2 comment blocks below):
+ *   1. reconcile is TWO-PHASE: read every tree first, write the slot last. The
+ *      naive "copy while comparing dst mtime" version destroyed modded saves,
+ *      because `copyFileSync` stamps the destination with "now" and the next
+ *      (staler) tree then looked newer.
+ *   2. every tree write is remembered as `lastMirroredAt`, so "the player really
+ *      played here" means `activity > lastMirroredAt`, not "some file is newer".
  */
 
 const DOMAIN: number = 0x3308;
 const TAG: string = 'HSLSaveSlots';
 
 export const SLOT_COUNT: number = 3;
+// Ghost-run guard: progress.save must be at least this much newer than the run
+// file we are about to retire, otherwise we are looking at a copy artefact.
+const RUN_RETIRE_MARGIN_MS: number = 1000;
 
 export interface SaveSlotInfo {
   slot: number;
@@ -51,9 +52,30 @@ export interface SaveSlotOpResult {
 }
 
 interface SaveTree {
-  path: string;      // tree holding profile.save + profile1..3
+  path: string;       // tree holding profile.save + profile1..3
   accountDir: string; // tree holding settings.save + mod_data
   modded: boolean;
+}
+
+interface SlotMeta {
+  name: string;
+  updatedAt: number;
+  lastMirroredAt: number;
+}
+
+/** On-disk shape of `slot.json`; every field is optional (old files, hand edits). */
+interface SlotMetaDoc {
+  slot?: number;
+  name?: string;
+  updatedAt?: number;
+  lastMirroredAt?: number;
+}
+
+interface TreeFile {
+  rel: string;      // path inside the canonical slot layout
+  abs: string;
+  mtime: number;    // ms
+  treePath: string;
 }
 
 // --- small fs helpers (kept local so this module never depends on Store) ---
@@ -141,6 +163,10 @@ function readText(path: string): string {
 
 function writeText(path: string, text: string): void {
   try {
+    const parent: number = path.lastIndexOf('/');
+    if (parent > 0) {
+      mkdirp(path.substring(0, parent));
+    }
     const f: fs.File = fs.openSync(path,
       fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
     try {
@@ -241,16 +267,19 @@ export function userDataTrees(): SaveTree[] {
   return out;
 }
 
-/** The four trees the mirror writes to (creates default/1 [+ modded]). */
+/**
+ * The trees the mirror writes to. `modded/` is created for every account dir so
+ * relay + modded stays unified even before the first modded launch.
+ */
 function mirrorTargets(): SaveTree[] {
   const root: string = userDataRoot();
   const def: string = root + '/default/1';
   mkdirp(def);
-  const out: SaveTree[] = [{ path: def, accountDir: def, modded: false }];
-  // `modded/` is where the game looks when any mod is loaded; create it so the
-  // very first modded launch already sees the mirrored save.
   mkdirp(def + '/modded');
-  out.push({ path: def + '/modded', accountDir: def, modded: true });
+  const out: SaveTree[] = [
+    { path: def, accountDir: def, modded: false },
+    { path: def + '/modded', accountDir: def, modded: true }
+  ];
   const steamRoot: string = root + '/steam';
   const ids: string[] = listNames(steamRoot);
   for (let i = 0; i < ids.length; i++) {
@@ -258,24 +287,92 @@ function mirrorTargets(): SaveTree[] {
     if (!isDir(acc)) {
       continue;
     }
+    mkdirp(acc + '/modded');
     out.push({ path: acc, accountDir: acc, modded: false });
-    if (exists(acc + '/modded')) {
-      out.push({ path: acc + '/modded', accountDir: acc, modded: true });
-    }
+    out.push({ path: acc + '/modded', accountDir: acc, modded: true });
   }
   return out;
 }
 
 const PROFILE_DIRS: string[] = ['profile1', 'profile2', 'profile3'];
 
-/** Canonical save payload of one tree (settings/mod_data live at accountDir). */
-function treeSaveItems(tree: SaveTree): string[] {
-  const items: string[] = ['profile.save', 'profile1', 'profile2', 'profile3'];
-  if (!tree.modded) {
-    items.push('settings.save');
-    items.push('mod_data');
+// --- per-tree file inventory --------------------------------------------
+
+function collectFiles(root: string, relBase: string, treePath: string, out: TreeFile[]): void {
+  if (!isDir(root)) {
+    return;
   }
-  return items;
+  const names: string[] = listNames(root);
+  for (let i = 0; i < names.length; i++) {
+    const abs: string = root + '/' + names[i];
+    const rel: string = relBase.length > 0 ? relBase + '/' + names[i] : names[i];
+    if (isDir(abs)) {
+      collectFiles(abs, rel, treePath, out);
+    } else {
+      out.push({ rel: rel, abs: abs, mtime: mtimeOf(abs), treePath: treePath });
+    }
+  }
+}
+
+/**
+ * Canonical view of one tree: profile.save + profile1..3 from the tree dir,
+ * settings.save + mod_data from the account dir. `rel` always matches the slot
+ * layout, so every tree can be merged into one map.
+ */
+export function treeFiles(tree: SaveTree): TreeFile[] {
+  const out: TreeFile[] = [];
+  collectFiles(tree.path + '/profile1', 'profile1', tree.path, out);
+  collectFiles(tree.path + '/profile2', 'profile2', tree.path, out);
+  collectFiles(tree.path + '/profile3', 'profile3', tree.path, out);
+  if (exists(tree.path + '/profile.save')) {
+    out.push({ rel: 'profile.save', abs: tree.path + '/profile.save',
+      mtime: mtimeOf(tree.path + '/profile.save'), treePath: tree.path });
+  }
+  if (exists(tree.accountDir + '/settings.save')) {
+    out.push({ rel: 'settings.save', abs: tree.accountDir + '/settings.save',
+      mtime: mtimeOf(tree.accountDir + '/settings.save'), treePath: tree.path });
+  }
+  collectFiles(tree.accountDir + '/mod_data', 'mod_data', tree.path, out);
+  return out;
+}
+
+/** Max mtime (ms) of any save file in the tree. */
+export function treeMaxActivity(tree: SaveTree): number {
+  const files: TreeFile[] = treeFiles(tree);
+  let max: number = 0;
+  for (let i = 0; i < files.length; i++) {
+    if (files[i].mtime > max) {
+      max = files[i].mtime;
+    }
+  }
+  return max;
+}
+
+/** rel -> mtime of everything currently in `<slot>`. */
+function slotFileMtimes(slot: number): Map<string, number> {
+  const out: Map<string, number> = new Map<string, number>();
+  const files: TreeFile[] = [];
+  collectFiles(slotDir(slot), '', '', files);
+  for (let i = 0; i < files.length; i++) {
+    if (files[i].rel === 'slot.json') {
+      continue;
+    }
+    out.set(files[i].rel, files[i].mtime);
+  }
+  return out;
+}
+
+/** Max mtime (ms) of the slot payload - used to reset the mirror watermark. */
+function maxSlotMtime(slot: number): number {
+  let max: number = 0;
+  const files: TreeFile[] = [];
+  collectFiles(slotDir(slot), '', '', files);
+  for (let i = 0; i < files.length; i++) {
+    if (files[i].rel !== 'slot.json' && files[i].mtime > max) {
+      max = files[i].mtime;
+    }
+  }
+  return max;
 }
 
 function slotHasAnySave(slot: number): boolean {
@@ -291,30 +388,51 @@ function slotHasAnySave(slot: number): boolean {
   return false;
 }
 
-// --- copy helpers --------------------------------------------------------
+// --- slot.json -----------------------------------------------------------
 
-/** Copy `src` into `dst`, only when `src` is newer or `dst` is missing. */
-function copyIfNewer(src: string, dst: string): number {
-  let n: number = 0;
-  if (isDir(src)) {
-    mkdirp(dst);
-    const names: string[] = listNames(src);
-    for (let i = 0; i < names.length; i++) {
-      n += copyIfNewer(src + '/' + names[i], dst + '/' + names[i]);
-    }
-    return n;
-  }
-  const srcTime: number = mtimeOf(src);
-  if (exists(dst) && mtimeOf(dst) >= srcTime) {
-    return 0;
+function readSlotMeta(slot: number): SlotMeta {
+  const meta: SlotMeta = {
+    name: '槽位 ' + slot.toString(),
+    updatedAt: 0,
+    lastMirroredAt: 0
+  };
+  const raw: string = readText(slotDir(slot) + '/slot.json');
+  if (raw.length === 0) {
+    return meta;
   }
   try {
-    fs.copyFileSync(src, dst);
-    return 1;
+    const doc = JSON.parse(raw) as SlotMetaDoc;
+    if (doc.name !== undefined && doc.name.length > 0) {
+      meta.name = doc.name;
+    }
+    if (doc.updatedAt !== undefined) {
+      meta.updatedAt = doc.updatedAt;
+    }
+    if (doc.lastMirroredAt !== undefined) {
+      meta.lastMirroredAt = doc.lastMirroredAt;
+    }
   } catch (e) {
-    return 0;
+  }
+  return meta;
+}
+
+function writeSlotMeta(meta: SlotMeta, slot: number): void {
+  writeText(slotDir(slot) + '/slot.json', JSON.stringify({
+    slot: slot,
+    name: meta.name,
+    updatedAt: meta.updatedAt,
+    lastMirroredAt: meta.lastMirroredAt
+  }, null, 2));
+}
+
+function ensureSlotMeta(slot: number): void {
+  if (!exists(slotDir(slot) + '/slot.json')) {
+    mkdirp(slotDir(slot));
+    writeSlotMeta(readSlotMeta(slot), slot);
   }
 }
+
+// --- copy helpers --------------------------------------------------------
 
 /** Replace `dst` with `src` (dirs) / overwrite (files). */
 function copyForce(src: string, dst: string): number {
@@ -328,151 +446,218 @@ function copyForce(src: string, dst: string): number {
     }
     return n;
   }
+  const parent: number = dst.lastIndexOf('/');
+  if (parent > 0) {
+    mkdirp(dst.substring(0, parent));
+  }
   try {
     fs.copyFileSync(src, dst);
     return 1;
   } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'copy failed: %{public}s', src);
     return 0;
   }
 }
 
-function ensureSlotMeta(slot: number): void {
-  const dir: string = slotDir(slot);
-  mkdirp(dir);
-  if (!exists(dir + '/slot.json')) {
-    writeText(dir + '/slot.json',
-      JSON.stringify({ slot: slot, name: '槽位 ' + slot.toString(), updatedAt: Date.now() }, null, 2));
-  }
-}
-
-// --- reconcile: userdata -> slot (newest wins) ---------------------------
-
-function treeNewestProgress(tree: SaveTree): number {
-  let newest: number = 0;
-  for (let i = 0; i < PROFILE_DIRS.length; i++) {
-    const p: number = mtimeOf(tree.path + '/' + PROFILE_DIRS[i] + '/saves/progress.save');
-    if (p > newest) {
-      newest = p;
-    }
-  }
-  if (newest === 0) {
-    newest = mtimeOf(tree.path + '/profile.save');
-  }
-  return newest;
-}
+// --- reconcile: userdata -> slot (newest wins, two-phase) ---------------
 
 /**
- * Ghost-run guard: if the freshest tree finished/abandoned its run (no
- * current_run.save) while the slot still holds an older current_run.save, drop
- * the slot's copy so a dead run cannot resurrect on the next launch.
+ * Folds what the game wrote into the active slot.
+ *
+ * Phase 1 only *reads* every tree (activity + newest file per rel path) and
+ * snapshots the slot's mtimes; Phase 2 performs a single write pass. Writing
+ * while scanning is what used to wipe modded saves: `copyFileSync` stamps the
+ * destination with "now", so the next tree always looked older.
  */
-function dropStaleCurrentRun(slot: number, trees: SaveTree[]): void {
-  let winner: SaveTree | undefined = undefined;
-  let winnerTime: number = 0;
-  for (let i = 0; i < trees.length; i++) {
-    const t: number = treeNewestProgress(trees[i]);
-    if (t > winnerTime) {
-      winnerTime = t;
-      winner = trees[i];
-    }
-  }
-  if (winner === undefined || winnerTime === 0) {
-    return;
-  }
-  for (let i = 0; i < PROFILE_DIRS.length; i++) {
-    const profile: string = PROFILE_DIRS[i];
-    const progressTime: number = mtimeOf(winner.path + '/' + profile + '/saves/progress.save');
-    if (progressTime === 0) {
-      continue;
-    }
-    const liveRun: boolean = exists(winner.path + '/' + profile + '/saves/current_run.save') ||
-      exists(winner.path + '/' + profile + '/saves/current_run_mp.save');
-    if (liveRun) {
-      continue;
-    }
-    const slotRun: string = slotDir(slot) + '/' + profile + '/saves/current_run.save';
-    const slotRunMp: string = slotDir(slot) + '/' + profile + '/saves/current_run_mp.save';
-    if (exists(slotRun) && progressTime > mtimeOf(slotRun)) {
-      try {
-        fs.unlinkSync(slotRun);
-      } catch (e) {
-      }
-    }
-    if (exists(slotRunMp) && progressTime > mtimeOf(slotRunMp)) {
-      try {
-        fs.unlinkSync(slotRunMp);
-      } catch (e) {
-      }
-    }
-  }
-}
-
 export function reconcileActiveSlotFromUserData(): number {
   const slot: number = activeSaveSlot();
   const trees: SaveTree[] = userDataTrees();
   if (trees.length === 0) {
     return 0;
   }
-  ensureSlotMeta(slot);
-  let copied: number = 0;
+  const meta: SlotMeta = readSlotMeta(slot);
+  const lastMirror: number = meta.lastMirroredAt;
+
+  // ---- Phase 1: read-only -------------------------------------------------
+  const preSlot: Map<string, number> = slotFileMtimes(slot);
+  let activeTree: SaveTree | undefined = undefined;
+  let activeActivity: number = 0;
+  for (let i = 0; i < trees.length; i++) {
+    const activity: number = treeMaxActivity(trees[i]);
+    if (activity > lastMirror && activity > activeActivity) {
+      activeActivity = activity;
+      activeTree = trees[i];
+    }
+  }
+  const newest: Map<string, TreeFile> = new Map<string, TreeFile>();
   for (let i = 0; i < trees.length; i++) {
     const tree: SaveTree = trees[i];
-    for (let j = 0; j < PROFILE_DIRS.length; j++) {
-      copied += copyIfNewer(tree.path + '/' + PROFILE_DIRS[j], slotDir(slot) + '/' + PROFILE_DIRS[j]);
+    const files: TreeFile[] = treeFiles(tree);
+    for (let j = 0; j < files.length; j++) {
+      const f: TreeFile = files[j];
+      const cur: TreeFile | undefined = newest.get(f.rel);
+      if (cur === undefined || f.mtime > cur.mtime) {
+        newest.set(f.rel, f);
+      } else if (f.mtime === cur.mtime && activeTree !== undefined &&
+        tree.path === activeTree.path) {
+        // Ties go to the tree the player actually used.
+        newest.set(f.rel, f);
+      }
     }
-    copied += copyIfNewer(tree.path + '/profile.save', slotDir(slot) + '/profile.save');
-    copied += copyIfNewer(tree.accountDir + '/settings.save', slotDir(slot) + '/settings.save');
-    copied += copyIfNewer(tree.accountDir + '/mod_data', slotDir(slot) + '/mod_data');
   }
-  dropStaleCurrentRun(slot, trees);
+
+  // ---- Phase 2: one deterministic write pass -----------------------------
+  ensureSlotMeta(slot);
+  let copied: number = 0;
+  newest.forEach((f: TreeFile, rel: string) => {
+    const dst: string = slotDir(slot) + '/' + rel;
+    const base: number = preSlot.has(rel) ? (preSlot.get(rel) as number) : 0;
+    const fromActive: boolean = activeTree !== undefined &&
+      f.treePath === activeTree.path && f.mtime > lastMirror;
+    // history/ and mod_data/ are union-merged: never delete, only add/refresh.
+    // A slot that has a watermark only accepts files from the tree the player just
+    // used - otherwise switching to an empty slot would adopt the slot we left.
+    const adoptable: boolean = lastMirror === 0 || fromActive;
+    if (fromActive || (adoptable && (base === 0 || f.mtime > base))) {
+      copied += copyForce(f.abs, dst);
+    }
+  });
+  if (dropStaleCurrentRun(slot, trees, activeTree, lastMirror, preSlot)) {
+    copied++;
+  }
   if (copied > 0) {
-    hilog.info(DOMAIN, TAG, 'slot %{public}d reconciled (%{public}d files)', slot, copied);
+    meta.updatedAt = Date.now();
+    meta.lastMirroredAt = Math.max(lastMirror, activeActivity);
+    writeSlotMeta(meta, slot);
   }
+  hilog.info(DOMAIN, TAG,
+    'reconcile slot=%{public}d activeTree=%{public}s lastMirror=%{public}d copied=%{public}d',
+    slot, activeTree !== undefined ? activeTree.path : '-', lastMirror, copied);
   return copied;
+}
+
+/**
+ * Retires a finished/abandoned run - but ONLY when the evidence is unambiguous.
+ * An Alt+F4 leaves `current_run.save` in the tree the player used, so the guard
+ * can never fire on it.
+ */
+function dropStaleCurrentRun(slot: number, trees: SaveTree[], activeTree: SaveTree | undefined,
+  lastMirror: number, preSlot: Map<string, number>): boolean {
+  if (activeTree === undefined) {
+    return false;
+  }
+  let removed: boolean = false;
+  for (let i = 0; i < PROFILE_DIRS.length; i++) {
+    const profile: string = PROFILE_DIRS[i];
+    const liveRun: string = activeTree.path + '/' + profile + '/saves/current_run.save';
+    const liveRunMp: string = activeTree.path + '/' + profile + '/saves/current_run_mp.save';
+    // (2) the tree the player used has no live run any more
+    if (exists(liveRun) || exists(liveRunMp)) {
+      continue;
+    }
+    const progress: string = activeTree.path + '/' + profile + '/saves/progress.save';
+    const progressTime: number = mtimeOf(progress);
+    // (3) STS2 finalised progress AFTER the run existed
+    if (progressTime <= lastMirror) {
+      continue;
+    }
+    const relRun: string = profile + '/saves/current_run.save';
+    const relRunMp: string = profile + '/saves/current_run_mp.save';
+    const preRun: number = preSlot.has(relRun) ? (preSlot.get(relRun) as number) : 0;
+    if (progressTime <= preRun + RUN_RETIRE_MARGIN_MS) {
+      continue;
+    }
+    // (4) no other tree is holding a live run we would be destroying
+    let otherLive: boolean = false;
+    for (let t = 0; t < trees.length; t++) {
+      if (trees[t].path === activeTree.path) {
+        continue;
+      }
+      const m1: number = mtimeOf(trees[t].path + '/' + profile + '/saves/current_run.save');
+      const m2: number = mtimeOf(trees[t].path + '/' + profile + '/saves/current_run_mp.save');
+      if (m1 > lastMirror || m2 > lastMirror) {
+        otherLive = true;
+      }
+    }
+    if (otherLive) {
+      continue;
+    }
+    // Alt+F4 with only a `.backup` left: keep everything as it is.
+    const backupTime: number = mtimeOf(activeTree.path + '/' + profile + '/saves/current_run.save.backup');
+    if (backupTime > lastMirror && progressTime <= backupTime) {
+      continue;
+    }
+    const dstRun: string = slotDir(slot) + '/' + relRun;
+    const dstRunMp: string = slotDir(slot) + '/' + relRunMp;
+    try {
+      if (exists(dstRun)) {
+        fs.unlinkSync(dstRun);
+        removed = true;
+      }
+    } catch (e) {
+    }
+    try {
+      if (exists(dstRunMp)) {
+        fs.unlinkSync(dstRunMp);
+        removed = true;
+      }
+    } catch (e) {
+    }
+  }
+  return removed;
 }
 
 // --- mirror: slot -> all four trees -------------------------------------
 
+/**
+ * Copies the active slot back into every existing account tree (creating
+ * `default/1` and every `modded/` sibling). Only profiles that exist in the slot
+ * are touched, so a retired profile is never resurrected; replacing a profile
+ * wholesale is what retires `current_run.save` when the slot no longer has it.
+ */
 export function mirrorActiveSlotToUserData(): number {
   const slot: number = activeSaveSlot();
-  const dir: string = slotDir(slot);
   if (!slotHasAnySave(slot)) {
     return 0;
   }
+  const meta: SlotMeta = readSlotMeta(slot);
   const targets: SaveTree[] = mirrorTargets();
+  const dir: string = slotDir(slot);
   let copied: number = 0;
   for (let i = 0; i < targets.length; i++) {
     const tree: SaveTree = targets[i];
-    // Clear the stale save payload of this tree, but never touch
-    // userdata/shader_cache, userdata/vulkan or userdata/hsl_warmup.gd.
-    for (let j = 0; j < PROFILE_DIRS.length; j++) {
-      removeTree(tree.path + '/' + PROFILE_DIRS[j]);
+    for (let p = 0; p < PROFILE_DIRS.length; p++) {
+      const src: string = dir + '/' + PROFILE_DIRS[p];
+      if (exists(src)) {
+        copied += copyForce(src, tree.path + '/' + PROFILE_DIRS[p]);
+      }
     }
-    try {
-      fs.unlinkSync(tree.path + '/profile.save');
-    } catch (e) {
+    if (exists(dir + '/profile.save')) {
+      copied += copyForce(dir + '/profile.save', tree.path + '/profile.save');
     }
-    // settings.save / mod_data are account-level: mirror them for every tree's
-    // account dir (vanilla + modded share it, so this is idempotent).
+    // settings.save / mod_data are account-level (vanilla + modded share them).
     if (exists(dir + '/settings.save')) {
       copied += copyForce(dir + '/settings.save', tree.accountDir + '/settings.save');
     }
     if (exists(dir + '/mod_data')) {
       copied += copyForce(dir + '/mod_data', tree.accountDir + '/mod_data');
     }
-    if (exists(dir + '/profile.save')) {
-      copied += copyForce(dir + '/profile.save', tree.path + '/profile.save');
-    }
-    for (let j = 0; j < PROFILE_DIRS.length; j++) {
-      const src: string = dir + '/' + PROFILE_DIRS[j];
-      if (exists(src)) {
-        copied += copyForce(src, tree.path + '/' + PROFILE_DIRS[j]);
+  }
+  // Watermark: what we just wrote is our baseline for "the player played after".
+  let maxMtime: number = meta.lastMirroredAt;
+  for (let i = 0; i < targets.length; i++) {
+    const files: TreeFile[] = treeFiles(targets[i]);
+    for (let j = 0; j < files.length; j++) {
+      if (files[j].mtime > maxMtime) {
+        maxMtime = files[j].mtime;
       }
     }
   }
-  if (copied > 0) {
-    hilog.info(DOMAIN, TAG, 'slot %{public}d mirrored to %{public}d tree(s)', slot, targets.length);
-  }
+  meta.updatedAt = Date.now();
+  meta.lastMirroredAt = maxMtime;
+  writeSlotMeta(meta, slot);
+  hilog.info(DOMAIN, TAG, 'mirror slot=%{public}d trees=%{public}d copied=%{public}d watermark=%{public}d',
+    slot, targets.length, copied, maxMtime);
   return copied;
 }
 
@@ -493,16 +678,18 @@ function legacySaveSources(): LegacySource[] {
     if (!isDir(save)) {
       continue;
     }
-    // Oldest layout: settings.save / profile*.save directly in <instance>/save.
     if (exists(save + '/profile.save') || exists(save + '/settings.save') ||
       exists(save + '/profile1')) {
-      out.push({ path: save, accountDir: save, newest: treeNewestProgress({ path: save, accountDir: save, modded: false }) });
+      const t: SaveTree = { path: save, accountDir: save, modded: false };
+      out.push({ path: save, accountDir: save, newest: treeMaxActivity(t) });
     }
     const def: string = save + '/default/1';
     if (exists(def)) {
-      out.push({ path: def, accountDir: def, newest: treeNewestProgress({ path: def, accountDir: def, modded: false }) });
+      const t: SaveTree = { path: def, accountDir: def, modded: false };
+      out.push({ path: def, accountDir: def, newest: treeMaxActivity(t) });
       if (exists(def + '/modded')) {
-        out.push({ path: def + '/modded', accountDir: def, newest: treeNewestProgress({ path: def + '/modded', accountDir: def, modded: true }) });
+        const tm: SaveTree = { path: def + '/modded', accountDir: def, modded: true };
+        out.push({ path: def + '/modded', accountDir: def, newest: treeMaxActivity(tm) });
       }
     }
     const steamRoot: string = save + '/steam';
@@ -512,9 +699,11 @@ function legacySaveSources(): LegacySource[] {
       if (!isDir(acc)) {
         continue;
       }
-      out.push({ path: acc, accountDir: acc, newest: treeNewestProgress({ path: acc, accountDir: acc, modded: false }) });
+      const t: SaveTree = { path: acc, accountDir: acc, modded: false };
+      out.push({ path: acc, accountDir: acc, newest: treeMaxActivity(t) });
       if (exists(acc + '/modded')) {
-        out.push({ path: acc + '/modded', accountDir: acc, newest: treeNewestProgress({ path: acc + '/modded', accountDir: acc, modded: true }) });
+        const tm: SaveTree = { path: acc + '/modded', accountDir: acc, modded: true };
+        out.push({ path: acc + '/modded', accountDir: acc, newest: treeMaxActivity(tm) });
       }
     }
   }
@@ -538,11 +727,25 @@ export function ensureInitialSaveMigration(): boolean {
   ensureSlotMeta(1);
   let copied: number = 0;
   for (let j = 0; j < PROFILE_DIRS.length; j++) {
-    copied += copyIfNewer(winner.path + '/' + PROFILE_DIRS[j], target + '/' + PROFILE_DIRS[j]);
+    if (exists(winner.path + '/' + PROFILE_DIRS[j])) {
+      copied += copyForce(winner.path + '/' + PROFILE_DIRS[j], target + '/' + PROFILE_DIRS[j]);
+    }
   }
-  copied += copyIfNewer(winner.path + '/profile.save', target + '/profile.save');
-  copied += copyIfNewer(winner.accountDir + '/settings.save', target + '/settings.save');
-  copied += copyIfNewer(winner.accountDir + '/mod_data', target + '/mod_data');
+  if (exists(winner.path + '/profile.save')) {
+    copied += copyForce(winner.path + '/profile.save', target + '/profile.save');
+  }
+  if (exists(winner.accountDir + '/settings.save')) {
+    copied += copyForce(winner.accountDir + '/settings.save', target + '/settings.save');
+  }
+  if (exists(winner.accountDir + '/mod_data')) {
+    copied += copyForce(winner.accountDir + '/mod_data', target + '/mod_data');
+  }
+  const meta: SlotMeta = readSlotMeta(1);
+  writeSlotMeta({
+    name: meta.name,
+    updatedAt: Date.now(),
+    lastMirroredAt: Math.max(meta.lastMirroredAt, winner.newest)
+  }, 1);
   hilog.info(DOMAIN, TAG, 'migrated legacy saves from %{public}s (%{public}d files)',
     winner.path, copied);
   return copied > 0;
@@ -557,23 +760,8 @@ export function listSaveSlots(): SaveSlotInfo[] {
   for (let slot = 1; slot <= SLOT_COUNT; slot++) {
     const dir: string = slotDir(slot);
     const counts: number[] = countTree(dir);
-    let name: string = '槽位 ' + slot.toString();
-    let updatedAt: number = 0;
-    const meta: string = readText(dir + '/slot.json');
-    if (meta.length > 0) {
-      try {
-        const doc = JSON.parse(meta) as Record<string, Object>;
-        const n = doc['name'];
-        if (typeof n === 'string' && (n as string).length > 0) {
-          name = n as string;
-        }
-        const u = doc['updatedAt'];
-        if (typeof u === 'number') {
-          updatedAt = u as number;
-        }
-      } catch (e) {
-      }
-    }
+    const meta: SlotMeta = readSlotMeta(slot);
+    let updatedAt: number = meta.updatedAt;
     if (updatedAt === 0) {
       updatedAt = mtimeOf(dir);
     }
@@ -586,7 +774,7 @@ export function listSaveSlots(): SaveSlotInfo[] {
     }
     out.push({
       slot: slot,
-      name: name,
+      name: meta.name,
       active: slot === active,
       hasProgress: counts[0] > 0,
       hasCurrentRun: hasCurrentRun,
@@ -598,6 +786,19 @@ export function listSaveSlots(): SaveSlotInfo[] {
   return out;
 }
 
+/** Highest activity across every tree, i.e. "what currently sits in userdata". */
+function maxTreeActivity(): number {
+  const trees: SaveTree[] = userDataTrees();
+  let max: number = 0;
+  for (let i = 0; i < trees.length; i++) {
+    const a: number = treeMaxActivity(trees[i]);
+    if (a > max) {
+      max = a;
+    }
+  }
+  return max;
+}
+
 export function switchSaveSlot(targetSlot: number): SaveSlotOpResult {
   const target: number = clampSlot(targetSlot);
   const current: number = activeSaveSlot();
@@ -607,6 +808,16 @@ export function switchSaveSlot(targetSlot: number): SaveSlotOpResult {
   reconcileActiveSlotFromUserData();
   setActiveSaveSlot(target);
   const mirrored: number = mirrorActiveSlotToUserData();
+  if (mirrored === 0) {
+    // Empty target: whatever is in userdata belongs to the slot we just left, so
+    // claim it as "already mirrored" and never adopt it into the new slot.
+    const meta: SlotMeta = readSlotMeta(target);
+    writeSlotMeta({
+      name: meta.name,
+      updatedAt: meta.updatedAt,
+      lastMirroredAt: maxTreeActivity()
+    }, target);
+  }
   return {
     ok: true,
     message: '已切换到槽位 ' + target.toString() +
@@ -731,8 +942,11 @@ export async function importSaveSlotZip(slot: number, uri: string): Promise<Save
     if (copied === 0) {
       return { ok: false, message: '压缩包里没有找到存档文件' };
     }
-    writeText(target + '/slot.json',
-      JSON.stringify({ slot: n, name: '槽位 ' + n.toString(), updatedAt: Date.now() }, null, 2));
+    writeSlotMeta({
+      name: readSlotMeta(n).name,
+      updatedAt: Date.now(),
+      lastMirroredAt: maxSlotMtime(n)
+    }, n);
     if (n === activeSaveSlot()) {
       mirrorActiveSlotToUserData();
     }
@@ -783,16 +997,27 @@ export function importLegacyInstanceSaves(slot: number): SaveSlotOpResult {
   ensureSlotMeta(n);
   let copied: number = 0;
   for (let j = 0; j < PROFILE_DIRS.length; j++) {
-    copied += copyIfNewer(winner.path + '/' + PROFILE_DIRS[j], target + '/' + PROFILE_DIRS[j]);
+    if (exists(winner.path + '/' + PROFILE_DIRS[j])) {
+      copied += copyForce(winner.path + '/' + PROFILE_DIRS[j], target + '/' + PROFILE_DIRS[j]);
+    }
   }
-  copied += copyIfNewer(winner.path + '/profile.save', target + '/profile.save');
-  copied += copyIfNewer(winner.accountDir + '/settings.save', target + '/settings.save');
-  copied += copyIfNewer(winner.accountDir + '/mod_data', target + '/mod_data');
+  if (exists(winner.path + '/profile.save')) {
+    copied += copyForce(winner.path + '/profile.save', target + '/profile.save');
+  }
+  if (exists(winner.accountDir + '/settings.save')) {
+    copied += copyForce(winner.accountDir + '/settings.save', target + '/settings.save');
+  }
+  if (exists(winner.accountDir + '/mod_data')) {
+    copied += copyForce(winner.accountDir + '/mod_data', target + '/mod_data');
+  }
   if (copied === 0) {
     return { ok: false, message: '旧实例存档已经是槽位 ' + n.toString() + ' 的内容' };
   }
-  writeText(target + '/slot.json',
-    JSON.stringify({ slot: n, name: '槽位 ' + n.toString(), updatedAt: Date.now() }, null, 2));
+  writeSlotMeta({
+    name: readSlotMeta(n).name,
+    updatedAt: Date.now(),
+    lastMirroredAt: maxSlotMtime(n)
+  }, n);
   if (n === activeSaveSlot()) {
     mirrorActiveSlotToUserData();
   }
