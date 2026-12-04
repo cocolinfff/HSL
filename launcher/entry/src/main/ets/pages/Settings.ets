@@ -5,7 +5,8 @@ import {
   VersionMeta, LauncherSettings,
   storeInit, listVersions, deleteVersion,
   loadLauncherSettings, saveLauncherSettings,
-  getVulkanCacheInfo, clearVulkanShaderCache, VulkanCacheInfo
+  getVulkanCacheInfo, clearVulkanShaderCache, VulkanCacheInfo,
+  writeWarmupConfig, globalUserDataDir
 } from '../common/Store';
 import {
   SaveSlotInfo, SaveSlotOpResult, listSaveSlots, switchSaveSlot,
@@ -490,6 +491,33 @@ struct SettingsPage {
                   .fontColor(this.theme.fg).backgroundColor(this.theme.btnSec)
                   .padding({ left: 10, right: 10 })
                   .onClick(() => { this.recompileShaders(); })
+              }
+              .width('100%')
+              .padding({ top: 6 })
+              .alignItems(VerticalAlign.Center)
+
+              // Experimental: also warm MOD shaders (CoreCLR + enabled mods only).
+              Row({ space: 10 }) {
+                Column({ space: 2 }) {
+                  Text('实验性：预编译与预载 Mod 特效')
+                    .fontSize(12).fontColor(this.theme.fg).width('100%')
+                  Text('CoreCLR 开启 Mod 时同步编译 Mod 着色器并后台预载特效（含内存上限保护）')
+                    .fontSize(10).fontColor(this.theme.dim).width('100%')
+                    .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.settings.modWarmupEnabled })
+                  .selectedColor(this.theme.accent)
+                  .onChange((on: boolean) => {
+                    this.settings.modWarmupEnabled = on;
+                    saveLauncherSettings(this.settings);
+                    writeWarmupConfig(globalUserDataDir(), on);
+                    this.toast(on
+                      ? '已开启实验性 Mod 预编译（下次启动 CoreCLR 生效）'
+                      : '已关闭实验性 Mod 预编译');
+                  })
               }
               .width('100%')
               .padding({ top: 6 })

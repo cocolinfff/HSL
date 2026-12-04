@@ -1,4 +1,4 @@
-# hsl_warmup.gd (v2) -- first-launch shader/PSO compilation + silent VFX preload.
+# hsl_warmup.gd (v3) -- first-launch shader/PSO compilation + silent VFX preload.
 #
 # WHY
 # ---
@@ -24,6 +24,12 @@
 # TWO PARTS
 # ---------
 #  Part A (foreground, cold only): compile every PSO, behind a progress overlay.
+# v3 closes the four remaining vanilla GPU gaps (particles process shaders,
+# inline .tscn shaders, GPUParticles2D x custom canvas shader, 3D particle
+# pipelines), adds a texture-bind poke pass, and - behind user://hsl_warmup_cfg.json
+# {"mod_warmup": true} or HSL_MOD_WARMUP=1 - scans non-vanilla res:// roots for
+# Mod shaders/materials/VFX too.
+#
 #  Part B (background, EVERY launch): thread-load the combat VFX .tscn files so
 #         Godot's C++ ResourceCache is warm. The Vulkan PSO cache persists on
 #         disk; ResourceCache lives in RAM and resets every launch, so Part B has
@@ -39,7 +45,8 @@ const PLAN_PATH := "user://hsl_warmup_plan.json"
 const PLAN_PATH_FALLBACK := "res://hsl_warmup_plan.json"
 const STAMP_PATH := "user://vulkan/hsl_warmup.stamp"
 const CACHE_DIR := "user://vulkan"
-const STAMP_VERSION := "2"
+const STAMP_VERSION := "3"
+const CFG_PATH := "user://hsl_warmup_cfg.json"
 
 const OFFSCREEN := Vector2(-8192, -8192)
 const ITEMS_PER_FRAME := 3
@@ -60,9 +67,20 @@ const VFX_IN_FLIGHT := 4
 const VFX_MAX_BYTES := 256 * 1024
 const VFX_MEM_BUDGET_MB := 512
 
+# v3: Mod warmup (experimental) + texture poke
+const MOD_WAIT_FRAMES := 240
+const MOD_WAIT_POLL := 6
+const MOD_WAIT_STABLE := 12
+const MOD_MATERIAL_CAP := 128
+const MOD_PRELOAD_CAP := 200
+const MOD_MEM_DELTA_MB := 150
+const POKE_PER_FRAME := 12
+const POKE_TTL_FRAMES := 3
+const POKE_DRAIN_FRAMES := 4
+
 const PHASE_PPM := "粒子计算管线"
 const PHASE_CANVAS := "2D 特效与节点变体"
-const PHASE_OFFSCREEN := "离屏与后处理"
+const PHASE_OFFSCREEN := "离屏与 3D 后处理"
 
 var _overlay_layer: CanvasLayer = null
 var _overlay_root: Control = null
@@ -105,6 +123,33 @@ var _vfx_mem0 := 0
 var _vfx_started_ms := 0
 var _vfx_busy := false
 
+# v3 state
+var _mod_warmup := false
+var _gpu_particles_warm := true
+var _vanilla_dirs := {}
+var _mod_roots: Array = []
+var _mod_assets_sig := ""
+var _stage := 0
+
+var _poke_queue: Array = []
+var _poke_layer: CanvasLayer = null
+var _poke_live: Array = []
+var _poke_ttl := 0
+var _poke_drain := 0
+var _poke_total := 0
+var _poke_done := 0
+var _poke_started_ms := 0
+var _poke_sprites: Array = []
+
+var _mod_queue: Array = []
+var _mod_inflight: Array = []
+var _mod_total := 0
+var _mod_done := 0
+var _mod_skipped := 0
+var _mod_started_ms := 0
+var _mod_mem0 := 0
+var _mod_textures: Array = []
+
 
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -120,16 +165,17 @@ func _ready() -> void:
 
 	_plan = _load_plan()
 	_plan_hash = _hash_plan()
+	_load_cfg()
+	_vanilla_dirs = _vanilla_dir_map()
 
 	# On CoreCLR the game mounts third-party Mod .pck files during
 	# NGame.GameStartup() -> ModManager.Initialize(), after the autoload phase.
-	for i in DEFER_FRAMES:
-		if not is_inside_tree():
-			return
-		await get_tree().process_frame
+	await _wait_for_mods()
 
 	_shaders = _scan_shaders()
 	var signature := _shader_signature(_shaders)
+	if _mod_warmup:
+		_mod_assets_sig = _mod_asset_signature()
 
 	if _is_warm(signature):
 		# PSOs persist on disk; Godot's ResourceCache does NOT -- it is rebuilt in
@@ -157,6 +203,130 @@ func _ready() -> void:
 func _is_disabled(env_name: String) -> bool:
 	var v := OS.get_environment(env_name).strip_edges().to_lower()
 	return v == "0" or v == "off" or v == "false"
+
+
+# ------------------------------------------------------------------- v3 config
+
+func _load_cfg() -> void:
+	var enabled := false
+	if FileAccess.file_exists(CFG_PATH):
+		var f := FileAccess.open(CFG_PATH, FileAccess.READ)
+		if f != null:
+			var txt := f.get_as_text()
+			f.close()
+			var o = JSON.parse_string(txt)
+			if typeof(o) == TYPE_DICTIONARY and bool(o.get("mod_warmup", false)):
+				enabled = true
+	var env := OS.get_environment("HSL_MOD_WARMUP").strip_edges().to_lower()
+	if env == "1" or env == "true":
+		enabled = true
+	elif env == "0" or env == "false" or env == "off":
+		enabled = false
+	_mod_warmup = enabled
+	var gp := OS.get_environment("HSL_WARMUP_GPU_PARTICLES").strip_edges().to_lower()
+	_gpu_particles_warm = not (gp == "0" or gp == "false" or gp == "off")
+	print("[HslWarmup] config: mod_warmup=%s gpu_particles_custom_shader=%s" % [
+		str(_mod_warmup), str(_gpu_particles_warm)])
+
+
+func _vanilla_dir_map() -> Dictionary:
+	var d := {}
+	for n in _plan.get("vanilla_top_dirs", []):
+		d[String(n)] = true
+	return d
+
+
+func _detect_mod_roots() -> Array:
+	# A Mod .pck mounts its files under its own res:// root (see
+	# engine/patches/mod_loader.py + scripts/build_mod_pck.py -> res://mods/<id>/).
+	# Anything top-level that vanilla does not ship is a Mod root.
+	var out: Array = []
+	var da := DirAccess.open("res://")
+	if da == null:
+		return out
+	for d in da.get_directories():
+		var name := String(d)
+		if name.begins_with(".") or _vanilla_dirs.has(name):
+			continue
+		out.append("res://" + name)
+	out.sort()
+	return out
+
+
+func _needs_mod_wait() -> bool:
+	return _mod_warmup and OS.get_environment("HSL_FORCE_DOTNET").strip_edges() == "1"
+
+
+func _wait_for_mods() -> void:
+	# Fast path: 12 frames (~0.2 s). AOT never mounts mod .pck files, and CoreCLR
+	# with mod warmup disabled does not need them.
+	if not _needs_mod_wait():
+		for i in DEFER_FRAMES:
+			if not is_inside_tree():
+				return
+			await get_tree().process_frame
+		return
+
+	# CoreCLR + mod warmup: poll until the Mod roots appear and stop growing.
+	var waited := 0
+	var stable := 0
+	var last := -1
+	while waited < MOD_WAIT_FRAMES and is_inside_tree():
+		await get_tree().process_frame
+		waited += 1
+		if waited % MOD_WAIT_POLL != 0:
+			continue
+		_mod_roots = _detect_mod_roots()
+		var n := _mod_roots.size()
+		if n > 0:
+			if n == last:
+				stable += MOD_WAIT_POLL
+			else:
+				stable = 0
+			last = n
+			if stable >= MOD_WAIT_STABLE:
+				break
+	if _mod_roots.is_empty():
+		_mod_roots = _detect_mod_roots()
+	if _mod_roots.size() > 0:
+		print("[HslWarmup] mod roots detected: %s" % str(_mod_roots))
+	else:
+		print("[HslWarmup] mod warmup on, but no mod roots mounted")
+
+
+func _mod_asset_signature() -> String:
+	# HashingContext keeps this escape-free and deterministic.
+	var parts := PackedStringArray()
+	for root in _mod_roots:
+		for p in _scan_tree(String(root), [".gdshader", ".tres", ".res"], MAX_SCAN_DIRS):
+			parts.append(p)
+	parts.sort()
+	var ctx := HashingContext.new()
+	ctx.start(HashingContext.HASH_SHA256)
+	for p in parts:
+		ctx.update(p.to_utf8_buffer())
+	return ctx.finish().hex_encode()
+
+
+func _scan_tree(root: String, suffixes: Array, max_dirs: int) -> PackedStringArray:
+	var found := PackedStringArray()
+	var stack: Array = [root]
+	var visited := 0
+	while stack.size() > 0 and visited < max_dirs:
+		var dir := String(stack.pop_back())
+		visited += 1
+		var da := DirAccess.open(dir)
+		if da == null:
+			continue
+		for f in da.get_files():
+			var name := String(f)
+			for suf in suffixes:
+				if name.ends_with(String(suf)):
+					found.append(dir.path_join(name))
+					break
+		for d in da.get_directories():
+			stack.append(dir.path_join(String(d)))
+	return found
 
 
 # ------------------------------------------------------------------- the plan
@@ -204,6 +374,8 @@ func _stamp_dict(shader_sig: String) -> Dictionary:
 		"driver": "|".join(OS.get_video_adapter_driver_info()),
 		"shaders": shader_sig,
 		"plan": _plan_hash,
+		"mod_warmup": "1" if _mod_warmup else "0",
+		"mod_assets": _mod_assets_sig,
 	}
 
 
@@ -301,60 +473,90 @@ func _build_work() -> void:
 	_work.clear()
 	_total = 0
 
-	# ---- Phase 1: one GPUParticles2D per unique ParticleProcessMaterial key
-	var ppms: Array = _plan.get("particle_materials", [])
-	for cfg in ppms:
+	# ---- Phase 1: particle compute pipelines
+	for cfg in _plan.get("particle_materials", []):
 		_work.append({"phase": PHASE_PPM, "kind": "ppm", "cfg": cfg})
+	for p in _plan.get("particle_shaders", []):
+		_work.append({"phase": PHASE_PPM, "kind": "particle_shader", "shader": String(p)})
 
-	# ---- Phase 2a: built-in canvas shader across blend modes x node variants
+	# ---- Phase 2a: built-in canvas shader, all variants
 	var kinds: Array = ["sprite", "cpu_particles", "gpu_particles", "line2d",
 						"mesh", "polygon2d", "ninepatch"]
 	for blend in range(5):
 		for k in kinds:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "blend": blend})
-	# particles_animation flips the UV maths for CPUParticles2D sprite sheets.
 	_work.append({"phase": PHASE_CANVAS, "kind": "cpu_particles", "particles_anim": true})
-	# LCD subpixel text has its own lcd_blend pipeline bit.
 	_work.append({"phase": PHASE_CANVAS, "kind": "label", "lcd": true})
 	_work.append({"phase": PHASE_CANVAS, "kind": "label", "lcd": false})
 
-	# ---- Phase 2b: every material/shader from the plan x the kinds that use it
+	# ---- Phase 2b: the plan matrix
 	var matrix: Dictionary = _plan.get("shader_matrix", {})
 	var keys: Array = matrix.keys()
 	keys.sort()
+	var planned := {}
 	for res in keys:
+		planned[String(res)] = true
 		var entry: Dictionary = matrix[res]
 		var use_kinds: Array = entry.get("k", [])
 		if use_kinds.is_empty():
 			use_kinds = ["sprite"]
-		var full: bool = int(entry.get("full", 0)) == 1
-		if full:
+		if int(entry.get("full", 0)) == 1:
 			use_kinds = ["sprite", "cpu_particles", "gpu_particles", "mesh",
 						 "line2d", "polygon2d"]
 		for k in use_kinds:
-			# GPUParticles2D + custom ShaderMaterial null-derefs on Maleoon 935
-			# (addr=0x28); plain blend variants and all PPM items still cover the
-			# particle pipelines.
-			if String(k) == "gpu_particles":
+			# v3 re-enables GPUParticles2D x custom ShaderMaterial: the 66bafbb
+			# crash was a RID use-after-free, fixed by _keep_refs + DRAIN_FRAMES.
+			if String(k) == "gpu_particles" and not _gpu_particles_warm:
 				continue
 			_work.append({"phase": PHASE_CANVAS, "kind": String(k), "shader": String(res)})
 
-	# ---- Phase 2c: any .gdshader the plan missed (Mod shaders, C#-only shaders)
-	var planned := {}
-	for res in keys:
-		planned[String(res)] = true
+	# ---- Phase 2c: .gdshader the plan missed (Mod shaders, C#-only shaders).
+	# Routed by Shader.get_mode(), so particles modules go to process_material.
 	for p in _shaders:
 		if planned.has(String(p)):
 			continue
+		# These are the .gdshader files no .tscn/.tres references (loaded from C#),
+		# so give them the full canvas variant spread. _make_item routes by
+		# Shader.get_mode(), so a particles module still lands on process_material.
 		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(p)})
 
-	# ---- Phase 3: offscreen framebuffer + copy/blur/blit families
+	# ---- Phase 2d: inline [sub_resource type="Shader"] blocks
+	for e in _plan.get("inline_shaders", []):
+		_work.append({"phase": PHASE_CANVAS, "kind": "inline", "entry": e})
+
+	# ---- Phase 2e: Mod materials (experimental)
+	if _mod_warmup:
+		for p in _scan_mod_materials():
+			_work.append({"phase": PHASE_CANVAS, "kind": "mod_material", "path": String(p)})
+
+	# ---- Phase 3: offscreen framebuffers, copy/blur/blit, 3D particles
 	_work.append({"phase": PHASE_OFFSCREEN, "kind": "subviewport"})
+	_work.append({"phase": PHASE_OFFSCREEN, "kind": "subviewport3d"})
 	_work.append({"phase": PHASE_OFFSCREEN, "kind": "canvasgroup"})
 	_work.append({"phase": PHASE_OFFSCREEN, "kind": "backbuffer"})
 
 	_total = _work.size()
+	if _mod_warmup:
+		print("[HslWarmup] work list: %d items (mod roots=%d)" % [_total, _mod_roots.size()])
+
+
+func _scan_mod_materials() -> Array:
+	var out: Array = []
+	var want := ["shader", "mat", "particle", "vfx"]
+	for root in _mod_roots:
+		for p in _scan_tree(String(root), [".tres", ".res"], MAX_SCAN_DIRS):
+			var low := String(p).to_lower()
+			var hit := false
+			for w in want:
+				if low.contains(w):
+					hit = true
+					break
+			if hit:
+				out.append(p)
+			if out.size() >= MOD_MATERIAL_CAP:
+				return out
+	return out
 
 
 func _make_white_texture() -> Texture2D:
@@ -455,80 +657,223 @@ void fragment() {
 
 func _make_item(item: Dictionary) -> Node:
 	var kind := String(item.get("kind", ""))
-	var shader_res: Shader = null
-
-	if item.has("shader"):
-		var path := String(item["shader"])
-		if path.ends_with(".gdshader"):
-			if not ResourceLoader.exists(path):
-				return null
-			var res = ResourceLoader.load(path)
-			if res == null or not (res is Shader):
-				return null
-			if (res as Shader).get_mode() != Shader.MODE_CANVAS_ITEM:
-				return null
-			shader_res = res
-			_keep_refs.append(shader_res)
-		else:
-			# A .tres: some are Material resources, some are bare Shader resources
-			# saved as .tres (STS2 ships both kinds in images/vfx and shaders/).
-			if not ResourceLoader.exists(path):
-				return null
-			var mres = ResourceLoader.load(path)
-			if mres == null:
-				return null
-			var node := _make_empty(kind)
-			if node == null:
-				return null
-			if mres is Shader:
-				if (mres as Shader).get_mode() != Shader.MODE_CANVAS_ITEM:
-					return null
-				var sm2 := ShaderMaterial.new()
-				sm2.shader = mres
-				node.set("material", sm2)
-				_keep_refs.append(sm2)
-				_keep_refs.append(mres)
-			elif mres is Material:
-				if mres is ShaderMaterial and (mres as ShaderMaterial).shader != null 						and (mres as ShaderMaterial).shader.get_mode() != Shader.MODE_CANVAS_ITEM:
-					return null
-				node.set("material", mres)
-				_keep_refs.append(mres)
-				if mres is ShaderMaterial and (mres as ShaderMaterial).shader != null:
-					_keep_refs.append((mres as ShaderMaterial).shader)
-			else:
-				return null
-			_park(node)
-			return node
-
 	match kind:
 		"ppm":
-			return _make_ppm_item(item.get("cfg", {}), shader_res)
+			return _make_ppm_item(item.get("cfg", {}), null)
+		"particle_shader":
+			return _make_particle_shader_item(String(item.get("shader", "")))
+		"inline":
+			return _make_inline_item(item.get("entry", {}))
+		"mod_material":
+			return _make_mod_material_item(String(item.get("path", "")))
 		"subviewport":
 			return _make_subviewport_item()
+		"subviewport3d":
+			return _make_3d_particles_item()
 		"canvasgroup", "backbuffer":
 			return _make_offscreen_item(kind)
 		_:
-			var n := _make_empty(kind)
-			if n == null:
-				return null
-			var mat: Material = null
-			if shader_res != null:
-				var sm := ShaderMaterial.new()
-				sm.shader = shader_res
-				mat = sm
-				_keep_refs.append(sm)
-			elif item.has("blend"):
-				var cim := CanvasItemMaterial.new()
-				cim.blend_mode = int(item["blend"])
-				mat = cim
-			elif item.has("particles_anim"):
-				var cim2 := CanvasItemMaterial.new()
-				cim2.particles_animation = true
-				mat = cim2
-			if mat != null:
-				n.set("material", mat)
-			_park(n)
-			return n
+			pass
+
+	var shader_res: Shader = null
+	if item.has("shader"):
+		var path := String(item["shader"])
+		if not path.ends_with(".gdshader"):
+			return _make_tres_material_item(path, kind)
+		if not ResourceLoader.exists(path):
+			return null
+		var res = ResourceLoader.load(path)
+		if res == null or not (res is Shader):
+			return null
+		shader_res = res
+		_keep_refs.append(shader_res)
+		if shader_res.get_mode() == Shader.MODE_PARTICLES:
+			return _make_particle_shader_item_from(shader_res)
+		if shader_res.get_mode() != Shader.MODE_CANVAS_ITEM:
+			return null
+
+	var n := _make_empty(kind)
+	if n == null:
+		return null
+	var mat: Material = null
+	if shader_res != null:
+		var sm := ShaderMaterial.new()
+		sm.shader = shader_res
+		_keep_refs.append(sm)
+		mat = sm
+	elif item.has("blend"):
+		var cim := CanvasItemMaterial.new()
+		cim.blend_mode = int(item["blend"])
+		_keep_refs.append(cim)
+		mat = cim
+	elif item.has("particles_anim"):
+		var cim2 := CanvasItemMaterial.new()
+		cim2.particles_animation = true
+		_keep_refs.append(cim2)
+		mat = cim2
+	if mat != null:
+		n.set("material", mat)
+	_park(n)
+	return n
+
+
+func _make_tres_material_item(path: String, kind: String) -> Node:
+	if not ResourceLoader.exists(path):
+		return null
+	var mres = ResourceLoader.load(path)
+	if mres == null:
+		return null
+	_keep_refs.append(mres)
+	if mres is Shader:
+		var sh := mres as Shader
+		if sh.get_mode() == Shader.MODE_PARTICLES:
+			return _make_particle_shader_item_from(sh)
+		if sh.get_mode() != Shader.MODE_CANVAS_ITEM:
+			return null
+		var sm2 := ShaderMaterial.new()
+		sm2.shader = sh
+		_keep_refs.append(sm2)
+		return _apply_and_park(_make_empty(kind), sm2)
+	if mres is ShaderMaterial:
+		var smm := mres as ShaderMaterial
+		if smm.shader != null and smm.shader.get_mode() == Shader.MODE_PARTICLES:
+			return _make_particle_shader_item_from(smm.shader)
+		return _apply_and_park(_make_empty(kind), mres)
+	if mres is ParticleProcessMaterial:
+		return _make_gpu_with_process_material(mres)
+	if mres is Material:
+		return _apply_and_park(_make_empty(kind), mres)
+	return null
+
+
+func _apply_and_park(node: Node, mat: Material) -> Node:
+	if node == null:
+		return null
+	node.set("material", mat)
+	_park(node)
+	return node
+
+
+func _make_gpu_with_process_material(pm: Material) -> Node:
+	var g := GPUParticles2D.new()
+	g.texture = _white
+	g.amount = 1
+	g.lifetime = 0.2
+	g.one_shot = false
+	g.emitting = true
+	g.process_material = pm
+	_keep_refs.append(pm)
+	_park(g)
+	return g
+
+
+func _make_particle_shader_item(path: String) -> Node:
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return null
+	var res = ResourceLoader.load(path)
+	if res == null or not (res is Shader):
+		return null
+	_keep_refs.append(res)
+	return _make_particle_shader_item_from(res)
+
+
+func _make_particle_shader_item_from(shader_res: Shader) -> Node:
+	if shader_res == null or shader_res.get_mode() != Shader.MODE_PARTICLES:
+		return null
+	var sm := ShaderMaterial.new()
+	sm.shader = shader_res
+	_keep_refs.append(sm)
+	return _make_gpu_with_process_material(sm)
+
+
+func _make_inline_item(entry: Dictionary) -> Node:
+	var code := String(entry.get("code", ""))
+	if code.is_empty():
+		return null
+	var sh := Shader.new()
+	sh.code = code
+	_keep_refs.append(sh)
+	match sh.get_mode():
+		Shader.MODE_CANVAS_ITEM:
+			var sm := ShaderMaterial.new()
+			sm.shader = sh
+			_keep_refs.append(sm)
+			var s := Sprite2D.new()
+			s.texture = _white
+			s.material = sm
+			_park(s)
+			return s
+		Shader.MODE_PARTICLES:
+			return _make_particle_shader_item_from(sh)
+		_:
+			return null
+
+
+func _make_mod_material_item(path: String) -> Node:
+	if path.is_empty() or not ResourceLoader.exists(path):
+		return null
+	var res = ResourceLoader.load(path)
+	if res == null:
+		return null
+	_keep_refs.append(res)
+	if res is ShaderMaterial:
+		var sm := res as ShaderMaterial
+		if sm.shader != null and sm.shader.get_mode() == Shader.MODE_PARTICLES:
+			return _make_particle_shader_item_from(sm.shader)
+		return _apply_and_park(_make_empty("sprite"), sm)
+	if res is ParticleProcessMaterial:
+		return _make_gpu_with_process_material(res)
+	if res is Material:
+		return _apply_and_park(_make_empty("sprite"), res)
+	if res is Shader:
+		var sh := res as Shader
+		if sh.get_mode() == Shader.MODE_PARTICLES:
+			return _make_particle_shader_item_from(sh)
+		if sh.get_mode() != Shader.MODE_CANVAS_ITEM:
+			return null
+		var sm2 := ShaderMaterial.new()
+		sm2.shader = sh
+		_keep_refs.append(sm2)
+		return _apply_and_park(_make_empty("sprite"), sm2)
+	return null
+
+
+func _make_3d_particles_item() -> Node:
+	# A 16x16 own-world SubViewport with a Camera3D + GPUParticles3D warms the
+	# SceneForwardMobileShaderRD 3D particle pipeline (the pack has two such
+	# scenes: vfx_power_up_3d_back / vfx_ghostly_power_up_3d_back).
+	var vp := SubViewport.new()
+	vp.size = Vector2i(16, 16)
+	vp.own_world_3d = true
+	vp.render_target_update_mode = SubViewport.UPDATE_ONCE
+	vp.transparent_bg = false
+	var cam := Camera3D.new()
+	cam.position = Vector3(0, 0, 4)
+	cam.current = true
+	vp.add_child(cam)
+	var p3 := GPUParticles3D.new()
+	p3.amount = 1
+	p3.lifetime = 0.2
+	p3.one_shot = false
+	p3.emitting = true
+	p3.process_material = ParticleProcessMaterial.new()
+	var qm := QuadMesh.new()
+	qm.size = Vector2(1, 1)
+	var std := StandardMaterial3D.new()
+	std.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	std.albedo_color = Color.WHITE
+	qm.material = std
+	p3.draw_pass_1 = qm
+	_keep_refs.append(p3.process_material)
+	_keep_refs.append(qm)
+	_keep_refs.append(std)
+	vp.add_child(p3)
+	var holder := SubViewportContainer.new()
+	holder.stretch = false
+	holder.size = Vector2(16, 16)
+	holder.add_child(vp)
+	_park(holder)
+	return holder
 
 
 func _make_empty(kind: String) -> Node:
@@ -554,6 +899,7 @@ func _make_empty(kind: String) -> Node:
 			g.emitting = true
 			g.texture = _white
 			g.process_material = ParticleProcessMaterial.new()
+			_keep_refs.append(g.process_material)
 			return g
 		"mesh":
 			var m := MeshInstance2D.new()
@@ -583,20 +929,11 @@ func _make_empty(kind: String) -> Node:
 			n.patch_margin_bottom = 1
 			return n
 		"label":
-			var lbl: Label = null
-			if _last_item_lcd:
-				lbl = Label.new()
-				lbl.add_theme_font_override("font", ThemeDB.fallback_font)
-				lbl.text = "Warm"
-			else:
-				lbl = Label.new()
-				lbl.add_theme_font_override("font", ThemeDB.fallback_font)
-				lbl.text = "Warm"
+			var lbl := Label.new()
+			lbl.add_theme_font_override("font", ThemeDB.fallback_font)
+			lbl.text = "Warm"
 			return lbl
 	return null
-
-
-var _last_item_lcd := false
 
 
 func _make_ppm_item(cfg: Dictionary, shader_res: Shader) -> Node:
@@ -788,7 +1125,14 @@ func _run_warmup() -> void:
 	_warmup_layer.layer = WARMUP_LAYER
 	add_child(_warmup_layer)
 
+	# DRAIN_FRAMES is amortised: every RID we hand to the GPU is pinned in
+	# _keep_refs forever, so the UAF the drain guards against cannot happen; the
+	# drain is only rate-limiting worker-pool compiles. Draining every batch cost
+	# 14 frames per batch (~90 s on device); every 6th batch keeps the same safety
+	# with ~1/6 of the wall time.
+	var batch := 0
 	while _next < _work.size() and is_inside_tree():
+		batch += 1
 		var live: Array = []
 		var built := 0
 		var shader_loads := 0
@@ -804,7 +1148,6 @@ func _run_warmup() -> void:
 			_next += 1
 			if wants_shader:
 				shader_loads += 1
-			_last_item_lcd = bool(item.get("lcd", false))
 
 			var node: Node = null
 			# A broken Mod shader must never take the game down.
@@ -839,7 +1182,8 @@ func _run_warmup() -> void:
 			if is_instance_valid(n):
 				n.queue_free()
 		# Submit + let the worker pool finish compiling before the RIDs go away.
-		for i in DRAIN_FRAMES:
+		var drain := DRAIN_FRAMES if (batch % 6) == 0 else 0
+		for i in drain:
 			if not is_inside_tree():
 				return
 			await get_tree().process_frame
@@ -890,6 +1234,13 @@ func _finish(shader_sig: String) -> void:
 
 
 # --------------------------------------------------------------------- Part B
+#
+# B1  thread-load the 369 vanilla combat VFX .tscn (ResourceCache is RAM-only and
+#     resets every launch, so this runs on EVERY launch, warm or cold).
+# B2  bind-poke the 430 VFX textures: they are already hot in ResourceCache from
+#     B1, so this is pure CPU->GPU upload + BC/BPTC -> RGBA8 transcode on Maleoon,
+#     which is the actual first-play hitch for card-exclusive art.
+# B3  experimental: Mod .tscn/.scn + Mod textures, behind {"mod_warmup": true}.
 
 func _start_vfx_preload() -> void:
 	if _is_disabled("HSL_VFX_PRELOAD"):
@@ -897,29 +1248,20 @@ func _start_vfx_preload() -> void:
 		queue_free()
 		return
 
-	var scenes: Array = _plan.get("vfx_scenes", [])
-	if scenes.is_empty():
-		print("[HslWarmup] vfx preload: no scenes in plan")
-		queue_free()
-		return
-
-	for p in scenes:
+	for p in _plan.get("vfx_scenes", []):
 		var path := String(p)
-		if not ResourceLoader.exists(path):
-			continue
-		_vfx_queue.append(path)
+		if ResourceLoader.exists(path):
+			_vfx_queue.append(path)
 
 	_vfx_total = _vfx_queue.size()
-	if _vfx_total == 0:
-		queue_free()
-		return
-
 	_vfx_mem0 = OS.get_static_memory_usage()
 	_vfx_started_ms = Time.get_ticks_msec()
-	_vfx_busy = true
-	set_process(true)
 	print("[HslWarmup] vfx preload start: %d scenes, %d in flight, static_mem=%d MB" % [
 		_vfx_total, VFX_IN_FLIGHT, _vfx_mem0 / (1024 * 1024)])
+	_stage = 1
+	set_process(true)
+	if _vfx_total == 0:
+		_vfx_finished()
 
 
 func _pump_vfx() -> void:
@@ -941,8 +1283,8 @@ func _pump_vfx() -> void:
 			_vfx_failed += 1
 	_vfx_inflight = still
 
-	# Fill free slots. use_sub_threads stays false: Spine's GDExtension loaders are
-	# not documented as re-entrant, and the 4-deep pipelining already saturates.
+	# use_sub_threads stays false: Spine's GDExtension loaders are not documented
+	# as re-entrant, and 4-deep pipelining already saturates the loader.
 	while _vfx_inflight.size() < VFX_IN_FLIGHT and _vfx_queue.size() > 0:
 		var path := String(_vfx_queue.pop_front())
 		var err := ResourceLoader.load_threaded_request(path, "", false,
@@ -957,26 +1299,224 @@ func _pump_vfx() -> void:
 
 
 func _vfx_finished() -> void:
-	if not _vfx_busy:
-		return
-	_vfx_busy = false
-	set_process(false)
 	var elapsed := Time.get_ticks_msec() - _vfx_started_ms
 	var mem := OS.get_static_memory_usage()
 	print("[HslWarmup] vfx preload complete: %d/%d scenes cached in %d ms, failed=%d, static_mem=%d MB" % [
 		_vfx_done, _vfx_total, elapsed, _vfx_failed, mem / (1024 * 1024)])
 	_vfx_queue.clear()
 	_vfx_inflight.clear()
+	_start_texture_poke()
+
+
+# --------------------------------------------------------------- B2: texture poke
+
+func _start_texture_poke() -> void:
+	for t in _plan.get("vfx_textures", []):
+		_poke_queue.append(String(t))
+	_poke_total = _poke_queue.size()
+	_poke_started_ms = Time.get_ticks_msec()
+	_poke_layer = CanvasLayer.new()
+	_poke_layer.name = "HslWarmupPoke"
+	_poke_layer.layer = WARMUP_LAYER
+	add_child(_poke_layer)
+	_stage = 2
+	print("[HslWarmup] vfx texture poke start: %d textures" % _poke_total)
+	if _poke_total == 0:
+		_poke_finished()
+
+
+func _pump_poke() -> void:
+	# Free the previous batch after its TTL, but keep the texture references:
+	# _preloaded_vfx pins them so ResourceCache cannot evict mid-warmup.
+	if _poke_ttl > 0:
+		_poke_ttl -= 1
+		if _poke_ttl == 0:
+			for n in _poke_live:
+				if is_instance_valid(n):
+					n.queue_free()
+			_poke_live.clear()
+
+	if _poke_queue.is_empty():
+		if _poke_live.is_empty():
+			_poke_drain += 1
+			if _poke_drain >= POKE_DRAIN_FRAMES:
+				_poke_finished()
+		return
+
+	if _poke_ttl > 0:
+		return
+
+	var built := 0
+	while built < POKE_PER_FRAME and _poke_queue.size() > 0:
+		var path := String(_poke_queue.pop_front())
+		if not ResourceLoader.exists(path):
+			continue
+		var res = ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REUSE)
+		if res == null or not (res is Texture2D):
+			continue
+		_preloaded_vfx.append(res)
+		var sp := Sprite2D.new()
+		sp.texture = res
+		sp.centered = false
+		_park(sp)
+		_poke_layer.add_child(sp)
+		_poke_live.append(sp)
+		_poke_done += 1
+		built += 1
+	if _poke_live.size() > 0:
+		_poke_ttl = POKE_TTL_FRAMES
+
+
+func _poke_finished() -> void:
+	var elapsed := Time.get_ticks_msec() - _poke_started_ms
+	print("[HslWarmup] vfx texture poke complete: %d/%d bound in %d ms" % [
+		_poke_done, _poke_total, elapsed])
+	_poke_queue.clear()
+	if _poke_layer != null and is_instance_valid(_poke_layer):
+		_poke_layer.queue_free()
+	_poke_layer = null
+	_poke_live.clear()
+	_start_mod_preload()
+
+
+# ------------------------------------------------------- B3: experimental mods
+
+func _start_mod_preload() -> void:
+	if not _mod_warmup:
+		_finish_b()
+		return
+	if _mod_roots.is_empty():
+		_mod_roots = _detect_mod_roots()
+	if _mod_roots.is_empty():
+		print("[HslWarmup] mod preload: no mod roots")
+		_finish_b()
+		return
+
+	var scene_hints := ["vfx", "effect", "particle", "card", "anim"]
+	var tex_suffix := [".png", ".webp", ".jpg", ".jpeg"]
+	for root in _mod_roots:
+		for p in _scan_tree(String(root), [".tscn", ".scn", ".tscn.remap"], MAX_SCAN_DIRS):
+			var path := String(p)
+			if path.ends_with(".remap"):
+				path = path.trim_suffix(".remap")
+			var low := path.to_lower()
+			var hit := false
+			for w in scene_hints:
+				if low.contains(w):
+					hit = true
+					break
+			if not hit:
+				continue
+			if FileAccess.get_file_as_bytes(path).size() > VFX_MAX_BYTES:
+				continue
+			_mod_queue.append(path)
+			if _mod_queue.size() >= MOD_PRELOAD_CAP:
+				break
+		if _mod_queue.size() >= MOD_PRELOAD_CAP:
+			break
+		for p in _scan_tree(String(root), tex_suffix, MAX_SCAN_DIRS):
+			_mod_textures.append(String(p))
+			if _mod_queue.size() + _mod_textures.size() >= MOD_PRELOAD_CAP:
+				break
+		if _mod_queue.size() + _mod_textures.size() >= MOD_PRELOAD_CAP:
+			break
+
+	_mod_total = _mod_queue.size() + _mod_textures.size()
+	_mod_mem0 = OS.get_static_memory_usage()
+	_mod_started_ms = Time.get_ticks_msec()
+	print("[HslWarmup] mod preload start: %d scenes + %d textures (%d roots)" % [
+		_mod_queue.size(), _mod_textures.size(), _mod_roots.size()])
+	_stage = 3
+	if _mod_total == 0:
+		_mod_finished()
+
+
+func _pump_mod() -> void:
+	# Textures first: they come straight from the ResourceCache-free path but are
+	# cheap, and poking them warms the Mod's first-draw uploads.
+	if _mod_queue.size() > 0:
+		var still: Array = []
+		for path in _mod_inflight:
+			var status := ResourceLoader.load_threaded_get_status(String(path))
+			if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+				still.append(path)
+				continue
+			if status == ResourceLoader.THREAD_LOAD_LOADED:
+				var res = ResourceLoader.load_threaded_get(String(path))
+				if res != null:
+					_preloaded_vfx.append(res)
+					_mod_done += 1
+				else:
+					_mod_skipped += 1
+			else:
+				_mod_skipped += 1
+		_mod_inflight = still
+
+		while _mod_inflight.size() < VFX_IN_FLIGHT and _mod_queue.size() > 0:
+			var path := String(_mod_queue.pop_front())
+			var err := ResourceLoader.load_threaded_request(path, "", false,
+					ResourceLoader.CACHE_MODE_REUSE)
+			if err == OK:
+				_mod_inflight.append(path)
+			else:
+				_mod_skipped += 1
+
+		# Hard circuit breaker: static memory delta, and total ceiling. On release
+		# builds get_static_memory_usage() can return 0; the MOD_PRELOAD_CAP of 200
+		# resources and the 256 KB scene cap still bound memory strictly.
+		var mem := OS.get_static_memory_usage()
+		if mem > 0:
+			if mem - _mod_mem0 > MOD_MEM_DELTA_MB * 1024 * 1024 or mem > VFX_MEM_BUDGET_MB * 1024 * 1024:
+				print("[HslWarmup] mod preload stopped at memory budget (%d MB)" % (mem / (1024 * 1024)))
+				_mod_queue.clear()
+				_mod_inflight.clear()
+		return
+
+	# Then textures: bind-poke them offscreen, 12/frame.
+	if _mod_textures.size() > 0:
+		var built := 0
+		while built < POKE_PER_FRAME and _mod_textures.size() > 0:
+			var path := String(_mod_textures.pop_front())
+			var res = ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REUSE)
+			if res == null or not (res is Texture2D):
+				_mod_skipped += 1
+				continue
+			_preloaded_vfx.append(res)
+			_mod_done += 1
+			built += 1
+		return
+
+	_mod_finished()
+
+
+func _mod_finished() -> void:
+	var elapsed := Time.get_ticks_msec() - _mod_started_ms
+	print("[HslWarmup] mod preload complete: %d/%d cached in %d ms, skipped=%d" % [
+		_mod_done, _mod_total, elapsed, _mod_skipped])
+	_mod_queue.clear()
+	_mod_inflight.clear()
+	_mod_textures.clear()
+	_finish_b()
+
+
+func _finish_b() -> void:
+	_stage = 0
+	set_process(false)
+	print("[HslWarmup] part B done; node idle (holds %d resource refs)" % _preloaded_vfx.size())
 
 
 func _process(_delta: float) -> void:
-	if not _vfx_busy:
-		return
-	# Memory discipline: bail out cleanly rather than push the process into swap.
-	var mem := OS.get_static_memory_usage()
-	if mem - _vfx_mem0 > VFX_MEM_BUDGET_MB * 1024 * 1024:
-		print("[HslWarmup] vfx preload stopped at memory budget (%d MB > +%d MB)" % [
-			mem / (1024 * 1024), VFX_MEM_BUDGET_MB])
-		_vfx_finished()
-		return
-	_pump_vfx()
+	match _stage:
+		1:
+			var mem := OS.get_static_memory_usage()
+			if mem > 0 and mem - _vfx_mem0 > VFX_MEM_BUDGET_MB * 1024 * 1024:
+				print("[HslWarmup] vfx preload stopped at memory budget (%d MB)" % (mem / (1024 * 1024)))
+				_vfx_queue.clear()
+				_vfx_inflight.clear()
+				_vfx_finished()
+				return
+			_pump_vfx()
+		2:
+			_pump_poke()
+		3:
+			_pump_mod()

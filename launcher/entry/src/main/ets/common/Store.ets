@@ -86,6 +86,9 @@ export interface LauncherSettings {
   uiAnimations: boolean;
   runtimeChannel: string; // 'aot' | 'coreclr' | 'beta'
   activeSaveSlot: number; // global 1..3 (see SaveSlots.ets)
+  // Experimental: also warm MOD shaders by mounting mods during the overlay.
+  // Honoured only on CoreCLR with at least one enabled mod (see prepareLaunch).
+  modWarmupEnabled: boolean;
 }
 
 const TAG: string = 'HSLStore';
@@ -501,7 +504,8 @@ export function defaultLauncherSettings(): LauncherSettings {
     uiRadius: 'sharp',
     uiAnimations: true,
     runtimeChannel: 'aot',
-    activeSaveSlot: 1
+    activeSaveSlot: 1,
+    modWarmupEnabled: false
   };
 }
 
@@ -528,7 +532,10 @@ export function loadLauncherSettings(): LauncherSettings {
       uiRadius: typeof parsed.uiRadius === 'string' ? parsed.uiRadius : def.uiRadius,
       uiAnimations: typeof parsed.uiAnimations === 'boolean' ? parsed.uiAnimations : def.uiAnimations,
       runtimeChannel: typeof parsed.runtimeChannel === 'string' ? parsed.runtimeChannel : def.runtimeChannel,
-      activeSaveSlot: typeof parsed.activeSaveSlot === 'number' ? parsed.activeSaveSlot : def.activeSaveSlot
+      activeSaveSlot: typeof parsed.activeSaveSlot === 'number' ? parsed.activeSaveSlot : def.activeSaveSlot,
+      modWarmupEnabled: typeof parsed.modWarmupEnabled === 'boolean'
+        ? parsed.modWarmupEnabled
+        : def.modWarmupEnabled
     };
   } catch (e) {
     return def;
@@ -763,14 +770,35 @@ function writeRawFile(resMgr: resourceManager.ResourceManager, name: string,
   return content.length;
 }
 
+const WARMUP_CFG: string = 'hsl_warmup_cfg.json';
+
 /**
- * Copies the warmup script **and** its plan file into `user://`.
- *
- * Both are always rewritten (~108 KB together, well under 2 ms on this device):
- * always copying means a v1 -> v2 upgrade can never be blocked by a stale file
- * that happens to have the same length.
+ * Writes `<user://>/hsl_warmup_cfg.json`, which hsl_warmup.gd reads to decide
+ * whether it also mounts the enabled mods to warm their shaders/effects.
  */
-export function ensureWarmupScript(userDataDir: string): boolean {
+export function writeWarmupConfig(userDataDir: string, enabled: boolean): void {
+  if (userDataDir.length === 0) {
+    return;
+  }
+  try {
+    mkdirp(userDataDir);
+    writeText(userDataDir + '/' + WARMUP_CFG,
+      JSON.stringify({ mod_warmup: enabled === true }));
+    hilog.info(DOMAIN, TAG, 'warmup cfg: mod_warmup=%{public}s', enabled ? 'true' : 'false');
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'warmup cfg failed: %{public}s', JSON.stringify(e));
+  }
+}
+
+/**
+ * Copies the warmup script **and** its plan file into `user://`, plus the config
+ * file that tells the script whether mod shaders should be warmed as well.
+ *
+ * Both assets are always rewritten (~160 KB together, well under 2 ms on this
+ * device): always copying means a v2 -> v3 upgrade can never be blocked by a
+ * stale file that happens to have the same length.
+ */
+export function ensureWarmupScript(userDataDir: string, enableModWarmup?: boolean): boolean {
   if (userDataDir.length === 0 || RES_MGR === undefined) {
     return false;
   }
@@ -778,6 +806,7 @@ export function ensureWarmupScript(userDataDir: string): boolean {
     mkdirp(userDataDir);
     const scriptBytes: number = writeRawFile(RES_MGR, WARMUP_SCRIPT, userDataDir);
     const planBytes: number = writeRawFile(RES_MGR, WARMUP_PLAN, userDataDir);
+    writeWarmupConfig(userDataDir, enableModWarmup === true);
     if (scriptBytes <= 0) {
       return false;
     }
@@ -1829,7 +1858,20 @@ export async function prepareLaunch(instance: InstanceMeta,
     ensureInitialSaveMigration();
     reconcileActiveSlotFromUserData();
     mirrorActiveSlotToUserData();
-    ensureWarmupScript(userData);
+    // Mod warmup costs a mod-mount poll (~4 s), so it is opt-in AND only pays off
+    // on CoreCLR with at least one enabled mod; AOT and 0-mod launches never wait.
+    const settings: LauncherSettings = loadLauncherSettings();
+    let effectiveModWarmup: boolean = false;
+    if (settings.modWarmupEnabled === true && settings.runtimeChannel === 'coreclr') {
+      const entries: ModEntry[] = listInstanceMods(instance);
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i].enabled) {
+          effectiveModWarmup = true;
+          break;
+        }
+      }
+    }
+    ensureWarmupScript(userData, effectiveModWarmup);
     ensurePckOverrideCfg(pckPath);
     seedVulkanPsoCache(userData);
     writeMpHost(instance.mpHost.trim());
