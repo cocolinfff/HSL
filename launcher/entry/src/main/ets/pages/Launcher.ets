@@ -18,7 +18,7 @@ import {
   saveInstance, createInstance, touchInstance, prepareLaunch,
   listInstanceMods, setModEnabled, deleteModEntry, ensureInstanceDirs,
   isVersionReady, isInstanceCacheSynced, filesDir,
-  ensureVersionTextureFormat, textureFormatHint,
+  ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
   instanceDir, inboxDir,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
@@ -815,7 +815,9 @@ struct Launcher {
           // Exactly the path prepareLaunch() validated (public Download/HSL copy).
           pckPath: res.pckPath,
           modsDir: instanceRoot + '/mods',
-          saveDir: instanceRoot + '/save',
+          // One shared user:// for every instance/channel/mod set; SaveSlots folds
+          // the four STS2 save trees in and out of the active global slot.
+          saveDir: globalUserDataDir(),
           logDir: instanceRoot + '/logs',
           channel: runtimeChannel,
           mpHost: inst.mpHost.trim(),
@@ -1788,7 +1790,8 @@ struct Launcher {
               ' · ' + this.windowModeLabel(this.editWindowMode) +
               (this.editResWidth > 0 ? (' ' + this.currentResolutionSummary()) : '') +
               ' · ' + this.editScale.toFixed(2) + 'x' +
-              (this.modEnabledCount > 0 ? (' · ' + this.modEnabledCount.toString() + ' Mod') : ''))
+              (this.modEnabledCount > 0 ? (' · ' + this.modEnabledCount.toString() + ' Mod') : '') +
+              (' · 槽位 ' + this.settings.activeSaveSlot.toString()))
               .fontSize(11)
               .fontColor(this.theme.dim)
               .maxLines(1)

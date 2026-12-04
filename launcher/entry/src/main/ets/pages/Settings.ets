@@ -8,6 +8,10 @@ import {
   getVulkanCacheInfo, clearVulkanShaderCache, VulkanCacheInfo
 } from '../common/Store';
 import {
+  SaveSlotInfo, SaveSlotOpResult, listSaveSlots, switchSaveSlot,
+  exportSaveSlotZip, importSaveSlotZip, clearSaveSlot, importLegacyInstanceSaves
+} from '../common/SaveSlots';
+import {
   storageRoot, isPublic, hasDownloadPermission, checkDownloadPermission,
   requestDownloadPermission, initStorage, getCacheStatus, clearGameCache,
   ensureGameCache, CacheStatus
@@ -32,7 +36,10 @@ struct SettingsPage {
   @State confirmDeleteVersionId: string = '';
   @State busy: boolean = false;
   @State tip: string = '';
+  @State slots: SaveSlotInfo[] = [];
   @State vkCache: VulkanCacheInfo = { bytes: 0, hasStamp: false };
+  @State confirmClearSlot: number = 0;
+  @State slotBusy: number = 0;
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -50,12 +57,86 @@ struct SettingsPage {
     this.permOk = hasDownloadPermission();
     this.cache = getCacheStatus();
     this.versions = listVersions();
+    this.slots = listSaveSlots();
     this.vkCache = getVulkanCacheInfo();
   }
+
+  // --- global save slots ------------------------------------------------
 
   private toast(msg: string): void {
     this.tip = msg;
     this.getUIContext().getPromptAction().showToast({ message: msg });
+  }
+
+  private useSlot(slot: number): void {
+    if (this.slotBusy !== 0) {
+      return;
+    }
+    const res: SaveSlotOpResult = switchSaveSlot(slot);
+    this.refresh();
+    this.toast(res.message);
+  }
+
+  private async exportSlot(slot: number): Promise<void> {
+    if (this.slotBusy !== 0) {
+      return;
+    }
+    this.slotBusy = slot;
+    const res: SaveSlotOpResult = await exportSaveSlotZip(slot);
+    this.slotBusy = 0;
+    this.refresh();
+    this.toast(res.message);
+  }
+
+  private async importSlot(slot: number): Promise<void> {
+    if (this.slotBusy !== 0) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let uri: string = '';
+    try {
+      const p = new picker.DocumentViewPicker(ctx);
+      const opt = new picker.DocumentSelectOptions();
+      opt.maxSelectNumber = 1;
+      opt.selectMode = picker.DocumentSelectMode.FILE;
+      opt.fileSuffixFilters = ['.zip'];
+      const uris: string[] = await p.select(opt);
+      if (uris.length === 0) {
+        return;
+      }
+      uri = uris[0];
+    } catch (e) {
+      this.toast('选择存档失败');
+      return;
+    }
+    this.slotBusy = slot;
+    const res: SaveSlotOpResult = await importSaveSlotZip(slot, uri);
+    this.slotBusy = 0;
+    this.refresh();
+    this.toast(res.message);
+  }
+
+  private clearSlot(slot: number): void {
+    if (this.slotBusy !== 0) {
+      return;
+    }
+    if (this.confirmClearSlot !== slot) {
+      this.confirmClearSlot = slot;
+      return;
+    }
+    this.confirmClearSlot = 0;
+    const res: SaveSlotOpResult = clearSaveSlot(slot);
+    this.refresh();
+    this.toast(res.message);
+  }
+
+  private importLegacy(): void {
+    if (this.slotBusy !== 0) {
+      return;
+    }
+    const res: SaveSlotOpResult = importLegacyInstanceSaves(this.settings.activeSaveSlot);
+    this.refresh();
+    this.toast(res.message);
   }
 
   private recompileShaders(): void {
@@ -133,6 +214,74 @@ struct SettingsPage {
       .padding({ left: 7, right: 7, top: 2, bottom: 2 })
       .borderRadius(this.radius.chip)
       .backgroundColor(bg)
+  }
+
+  @Builder
+  slotRow(info: SaveSlotInfo) {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        Circle({ width: 7, height: 7 })
+          .fill(info.active ? this.theme.accent : (info.hasProgress ? this.theme.ok : this.theme.dim))
+        Text(info.name)
+          .fontSize(12)
+          .fontColor(info.active ? this.theme.onAccentSoft : this.theme.fg)
+          .fontWeight(FontWeight.Medium)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        if (info.active) {
+          this.pill('使用中', this.theme.accent, this.theme.accentSoft)
+        }
+        if (info.hasCurrentRun) {
+          this.pill('对局中', this.theme.info, this.theme.infoSoft)
+        } else if (info.hasProgress) {
+          this.pill('有进度', this.theme.ok, this.theme.okSoft)
+        } else {
+          this.pill('空槽位', this.theme.dim, this.theme.bgInput)
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => { this.useSlot(info.slot); })
+
+      Row({ space: 6 }) {
+        Text(info.fileCount > 0
+          ? (formatBytes(info.totalBytes) + ' · ' + formatDateTime(info.updatedAt))
+          : '暂无存档')
+          .fontSize(10)
+          .fontColor(this.theme.dim)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        Button('导出', { type: ButtonType.Normal })
+          .height(24).borderRadius(this.radius.btn).fontSize(10)
+          .fontColor(this.theme.fg).backgroundColor(this.theme.btnSec)
+          .padding({ left: 8, right: 8 })
+          .enabled(info.hasProgress && this.slotBusy === 0)
+          .onClick(() => { this.exportSlot(info.slot); })
+
+        Button('导入', { type: ButtonType.Normal })
+          .height(24).borderRadius(this.radius.btn).fontSize(10)
+          .fontColor(this.theme.fg).backgroundColor(this.theme.btnSec)
+          .padding({ left: 8, right: 8 })
+          .enabled(this.slotBusy === 0)
+          .onClick(() => { this.importSlot(info.slot); })
+
+        Button(this.confirmClearSlot === info.slot ? '确认' : '清空', { type: ButtonType.Normal })
+          .height(24).borderRadius(this.radius.btn).fontSize(10)
+          .fontColor(this.theme.err).backgroundColor(this.theme.errSoft)
+          .padding({ left: 8, right: 8 })
+          .enabled(info.hasProgress && this.slotBusy === 0)
+          .onClick(() => { this.clearSlot(info.slot); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    .borderRadius(this.radius.item)
+    .backgroundColor(info.active ? this.theme.accentSoft : this.theme.bgCardAlt)
   }
 
   build() {
@@ -269,6 +418,31 @@ struct SettingsPage {
             .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
             .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
+            // Global 3-slot saves (shared by every version / runtime / mod set)
+            Column({ space: 10 }) {
+              Row({ space: 8 }) {
+                Text('全局存档管理')
+                  .fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+                Button('导入旧存档', { type: ButtonType.Normal })
+                  .height(26).borderRadius(this.radius.btn).fontSize(10)
+                  .fontColor(this.theme.fgSub).backgroundColor(this.theme.btnSec)
+                  .padding({ left: 10, right: 10 })
+                  .enabled(this.slotBusy === 0)
+                  .onClick(() => { this.importLegacy(); })
+              }.width('100%')
+
+              Text('跨游戏版本、AOT / CoreCLR 运行时、有无 Mod 及联机/离线自动共用')
+                .fontSize(10).fontColor(this.theme.dim).width('100%')
+
+              Column({ space: 6 }) {
+                ForEach(this.slots, (info: SaveSlotInfo) => {
+                  this.slotRow(info)
+                }, (info: SaveSlotInfo) => info.slot + '_' + (info.active ? '1' : '0') + '_' +
+                  (info.hasCurrentRun ? 'r' : 'n') + '_' + info.fileCount.toString())
+              }.width('100%')
+            }
+            .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
           }
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)

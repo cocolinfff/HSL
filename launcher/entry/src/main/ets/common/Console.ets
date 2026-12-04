@@ -1,5 +1,6 @@
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { storageRoot } from './GameStorage';
 
 // The game gates its developer console on `full_console` in settings.save
 // (normally %APPDATA%/SlayTheSpire2/steam/settings.save on desktop). On
@@ -71,37 +72,70 @@ function disable(text: string): string {
   return text.replace(re, '');
 }
 
+function pushUnique(out: string[], path: string): void {
+  if (!out.includes(path)) {
+    out.push(path);
+  }
+}
+
+/** settings.save of one account/modded tree (plus the older nested profile shape). */
+function collectTreeSettings(dir: string, out: string[]): void {
+  const direct: string = dir + '/settings.save';
+  if (exists(direct)) {
+    pushUnique(out, direct);
+  }
+  let names: string[] = [];
+  try {
+    names = fs.listFileSync(dir);
+  } catch (e) {
+    return;
+  }
+  for (let i = 0; i < names.length; i++) {
+    const nested: string = dir + '/' + names[i] + '/settings.save';
+    if (exists(nested)) {
+      pushUnique(out, nested);
+    }
+  }
+}
+
+/**
+ * Every `settings.save` the game may consult.
+ *
+ * Since the global-save change the game runs on one shared `user://`
+ * (Download/HSL/userdata) that STS2 forks into default/1, default/1/modded,
+ * steam/<id> and steam/<id>/modded; the launcher additionally keeps the same file
+ * in each global save slot. The old sandbox roots stay as a legacy fallback.
+ * `applyConsole()` therefore patches userdata *and* the active slot, so unlocking
+ * the console survives every channel/mod combination.
+ */
 export function settingsFiles(): string[] {
   const out: string[] = [];
+  const root: string = storageRoot();
+
+  const userData: string = root + '/userdata';
+  collectTreeSettings(userData + '/default/1', out);
+  collectTreeSettings(userData + '/default/1/modded', out);
+  const steamRoot: string = userData + '/steam';
+  let ids: string[] = [];
+  try {
+    ids = fs.listFileSync(steamRoot);
+  } catch (e) {
+    ids = [];
+  }
+  for (let i = 0; i < ids.length; i++) {
+    collectTreeSettings(steamRoot + '/' + ids[i], out);
+    collectTreeSettings(steamRoot + '/' + ids[i] + '/modded', out);
+  }
+
+  for (let s = 1; s <= 3; s++) {
+    const slot: string = root + '/saves/slot' + s.toString() + '/settings.save';
+    if (exists(slot)) {
+      pushUnique(out, slot);
+    }
+  }
+
   for (let r = 0; r < ROOTS.length; r++) {
-    const root: string = FILES + '/' + ROOTS[r];
-    let names: string[] = [];
-    try {
-      names = fs.listFileSync(root);
-    } catch (e) {
-      continue;
-    }
-    for (let i = 0; i < names.length; i++) {
-      const profile: string = root + '/' + names[i];
-      const direct: string = profile + '/settings.save';
-      if (exists(direct)) {
-        out.push(direct);
-        continue;
-      }
-      // steam/<steamid>/profile1/settings.save
-      let sub: string[] = [];
-      try {
-        sub = fs.listFileSync(profile);
-      } catch (e) {
-        continue;
-      }
-      for (let j = 0; j < sub.length; j++) {
-        const nested: string = profile + '/' + sub[j] + '/settings.save';
-        if (exists(nested)) {
-          out.push(nested);
-        }
-      }
-    }
+    collectTreeSettings(FILES + '/' + ROOTS[r], out);
   }
   return out;
 }

@@ -5,6 +5,9 @@ import {
   storageRoot, isCacheSyncedFor, copyFileWithProgress, GAME_CACHE
 } from './GameStorage';
 import { applyConsole } from './Console';
+import {
+  ensureInitialSaveMigration, reconcileActiveSlotFromUserData, mirrorActiveSlotToUserData
+} from './SaveSlots';
 import entry from 'libentry.so';
 import { ProgressCallback, formatBytes } from './Theme';
 
@@ -82,6 +85,7 @@ export interface LauncherSettings {
   uiRadius: string;      // 'sharp' | 'compact' | 'rounded'
   uiAnimations: boolean;
   runtimeChannel: string; // 'aot' | 'coreclr' | 'beta'
+  activeSaveSlot: number; // global 1..3 (see SaveSlots.ets)
 }
 
 const TAG: string = 'HSLStore';
@@ -496,7 +500,8 @@ export function defaultLauncherSettings(): LauncherSettings {
     uiTheme: 'blue',
     uiRadius: 'sharp',
     uiAnimations: true,
-    runtimeChannel: 'aot'
+    runtimeChannel: 'aot',
+    activeSaveSlot: 1
   };
 }
 
@@ -522,7 +527,8 @@ export function loadLauncherSettings(): LauncherSettings {
       uiTheme: typeof parsed.uiTheme === 'string' ? parsed.uiTheme : def.uiTheme,
       uiRadius: typeof parsed.uiRadius === 'string' ? parsed.uiRadius : def.uiRadius,
       uiAnimations: typeof parsed.uiAnimations === 'boolean' ? parsed.uiAnimations : def.uiAnimations,
-      runtimeChannel: typeof parsed.runtimeChannel === 'string' ? parsed.runtimeChannel : def.runtimeChannel
+      runtimeChannel: typeof parsed.runtimeChannel === 'string' ? parsed.runtimeChannel : def.runtimeChannel,
+      activeSaveSlot: typeof parsed.activeSaveSlot === 'number' ? parsed.activeSaveSlot : def.activeSaveSlot
     };
   } catch (e) {
     return def;
@@ -1797,6 +1803,12 @@ export async function prepareLaunch(instance: InstanceMeta,
     syncReleaseInfo(instance.versionId, instance.id);
     const userData: string = globalUserDataDir();
     mkdirp(userData);
+    // Global 3-slot saves: fold whatever the game wrote last session back into the
+    // active slot (newest wins), then mirror it into all four account/mod trees so
+    // this launch - offline or relay, vanilla or modded - starts from the same save.
+    ensureInitialSaveMigration();
+    reconcileActiveSlotFromUserData();
+    mirrorActiveSlotToUserData();
     ensureWarmupScript(userData);
     ensurePckOverrideCfg(pckPath);
     seedVulkanPsoCache(userData);
