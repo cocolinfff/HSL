@@ -57,6 +57,10 @@ const WINDOW_MODES: SegmentedOption[] = [
   { id: 'borderless', label: '无边框' }
 ];
 
+// StS2 downgrades FastModeType.Instant to Fast at startup in a release build
+// (NGame.Init, NGame.cs:461) and its settings UI only offers Normal/Fast, so
+// "瞬间" is restored at runtime by the HslFastMode mod when the launcher writes
+// user://hsl_fast_instant.on.
 const FAST_MODES: SegmentedOption[] = [
   { id: 'normal', label: '正常' },
   { id: 'fast', label: '快速' },

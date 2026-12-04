@@ -685,6 +685,13 @@ const CFG_RENDERING: string = '[rendering]';
 const CFG_AUTOLOAD: string = '[autoload]';
 const CFG_CHUNK_KEY: string = 'rendering_device/pipeline_cache/save_chunk_size_mb';
 const CFG_CHUNK_LINE: string = CFG_CHUNK_KEY + '=0.1';
+// Turbulence is 291 of the 1424 shipped particle materials, and on Maleoon 935
+// every one of those shaders costs vkCreateComputePipelines 1.09 s (50 of them
+// in a cold sweep = 56 s of stutter). The generated 4D gradient noise inlines
+// ~288 gradient evaluations; a scalar-hash value noise with the same lattice,
+// rotation, curl construction and range costs about half. So the light preset
+// trades the exact noise pattern for a cheaper compile; "完整" keeps upstream.
+const CFG_CHEAP_NOISE_KEY: string = 'particles/cheap_turbulence_noise';
 // Older launcher builds wrote 0.25; upgrade exactly that value, never a custom one.
 const CFG_CHUNK_LEGACY: string = CFG_CHUNK_KEY + '=0.25';
 // Render scale: the engine patch (scene/main/window.cpp) allocates the root
@@ -721,7 +728,7 @@ function insertIntoCfg(raw: string, section: string, line: string): string {
  *
  * Existing sections and keys are preserved; a key is only added when missing.
  */
-export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0): boolean {
+export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0, cheapNoise: boolean = false): boolean {
   if (pckPath.length === 0) {
     return false;
   }
@@ -749,6 +756,17 @@ export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0)
     if (raw.indexOf(CFG_PARTICLES_KEY) < 0) {
       raw = insertIntoCfg(raw, CFG_AUTOLOAD, CFG_PARTICLES_LINE);
       changed = true;
+    }
+    const cheapLine: string = CFG_CHEAP_NOISE_KEY + '=' + (cheapNoise ? 'true' : 'false');
+    if (raw.indexOf(CFG_CHEAP_NOISE_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_RENDERING, cheapLine);
+      changed = true;
+    } else {
+      const next: string = raw.replace(new RegExp(CFG_CHEAP_NOISE_KEY + '=[^\n]*'), cheapLine);
+      if (next !== raw) {
+        raw = next;
+        changed = true;
+      }
     }
     const scale: number = renderScale >= 0.1 && renderScale <= 1.0 ? renderScale : 1.0;
     const scaleLine: string = CFG_SCALE_KEY + '=' + scale.toFixed(2);
@@ -847,6 +865,27 @@ export function ensureWarmupScript(userDataDir: string, enableModWarmup?: boolea
     hilog.warn(DOMAIN, TAG, 'warmup sync failed for %{public}s: %{public}s',
       userDataDir, JSON.stringify(e));
     return false;
+  }
+}
+
+/**
+ * FastModeType.Instant is unreachable in a release build: NGame.Init rewrites it
+ * to Fast at startup (NGame.cs:461) and the settings UI only offers Normal/Fast.
+ * The HSL mod `HslFastMode` puts it back on the first frames, and only when this
+ * marker exists, so the choice stays under the user's control.
+ */
+function ensureFastInstantMarker(userDataDir: string, wantInstant: boolean): void {
+  const target: string = userDataDir + '/hsl_fast_instant.on';
+  try {
+    if (wantInstant) {
+      if (!exists(target)) {
+        writeText(target, '1');
+      }
+    } else if (exists(target)) {
+      fs.unlinkSync(target);
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'fast-instant marker failed: %{public}s', JSON.stringify(e));
   }
 }
 
@@ -2026,12 +2065,13 @@ export async function prepareLaunch(instance: InstanceMeta,
     }
     ensureWarmupScript(userData, effectiveModWarmup);
     ensureParticlesScript(userData, instance.particleDensity ?? 'light');
-    ensurePckOverrideCfg(pckPath, instance.renderScale);
+    ensurePckOverrideCfg(pckPath, instance.renderScale, (instance.particleDensity ?? 'light') === 'light');
     seedVulkanPsoCache(userData);
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);
     applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
     applyFastMode(instance.fastMode ?? 'normal');
+    ensureFastInstantMarker(userData, (instance.fastMode ?? 'normal') === 'instant');
   };
 
   // Step 1: the shared Download/HSL copy - the only path the runtime bundle can

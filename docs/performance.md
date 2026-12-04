@@ -124,3 +124,47 @@ GPUParticlesAttractor* 节点 = 0，GPUParticlesCollision* 节点 = 0
    渲染倍率/粒子档位换余量。
 3. `HslWarmup` 的定位需要重定：粒子 trim 之后它的收益变小，而它自己的
    `load_threaded_get` 落地（`scriptframe` 曾有 1.7 s）仍是隐患。
+
+---
+
+## 8. 已修：粒子管线移到专用线程（帧内 0.5–1.1 s → 0）
+
+`vkCreateComputePipelines` 在 `ParticlesShaderData::set_code` 里同步调用，落在"首次给
+`GPUParticles2D` 赋 `process_material`"的那一帧。把它写小不管用（见第 9 节），所以改成
+**专用一条线程编译 + 未就绪跳过绘制**：
+
+- 线程只做 `compute_pipeline_create`，队列按 ShaderRD 的 **version RID** 去重（同一份生成代码
+  的多个材质共享一条管线）；
+- 未就绪时 `_particles_process` 直接跳过该系统的 compute pass（不画，而不是画旧缓冲）；
+- 编译中的 ShaderData 被销毁时，version 交给 drain 延后释放，绝不在析构里 `version_free`
+  （否则线程读已释放内存）；
+- 关闭开关：`rendering/particles/async_pipeline_compile=false`。
+
+实测（同一设备，autoprobe 冷扫 319 个 VFX + 144 个 screen）：
+
+```
+                      同步编译      专用线程
+冷扫 vfx 总耗时        75499.7 ms   5829.3 ms
+> 100 ms 的步数            92           7
+最慢单步               2719.8 ms     144.5 ms
+整场 > 250 ms 的帧         31           7    （其中 6 帧是菜单/scriptframe，不是粒子）
+```
+
+教训（两次失败换来的）：
+- **不要用 WorkerThreadPool**：加载任务会被饿死（第一次尝试就是这么坏的）。
+- **必须同时跳过绘制**：只跳过 compute pass 会留下残影（第二次尝试）。
+- 主线程仍会做 `vkCreateGraphicsPipelines`，与编译线程在驱动里可能互相排队；所以这轮只做粒子，
+  canvas 侧要先补全"空管线保护"。
+
+## 9. 已测但不采用：把 turbulence 噪声写小
+
+turbulence 有 291/1424 个材质在用（strength 5–20），而**所有 50 条慢管线的 shader 都含
+turbulence，不含的一条都不慢**。它生成的是 4D 梯度噪声，`curl_3d` 调用 18 次，等于每份
+shader 内联 ~288 次梯度求值。
+
+- 重命名 `noise/grad/...` → `hsl_*`（怀疑撞 GLSL 内建名）：**无变化**，仍 1085–1137 ms。
+- 换成标量 hash 值噪声（同 lattice/旋转/curl/值域，指令数约 1/2）：**1.09 s → 0.53–0.62 s**。
+  驱动这一项与指令数近似线性，斜率却很差，砍到毫秒级不可能，还要改外观。
+
+所以保留原外观，把变体放在 `rendering/particles/cheap_turbulence_noise`（默认 false，轻量档由启动器
+写入 true）。脚本：`engine/patches/cheap_turbulence_noise.py`。

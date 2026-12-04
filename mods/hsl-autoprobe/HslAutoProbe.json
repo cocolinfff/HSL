@@ -1,0 +1,11 @@
+{
+  "id": "HslAutoProbe",
+  "name": "HSL Auto Probe",
+  "author": "HSL",
+  "description": "Diagnostic-only unattended repro harness. Walks every res://scenes/screens and res://scenes/vfx scene on a timer, instantiates it, optionally adds it to the live tree for a few frames, and logs per-step wall-clock cost (load/instantiate/add/free + frame dt around the step) to user://hsl_autoprobe.log with engine frame numbers, so hitches can be reproduced with nobody at the keyboard. Instantiate only; changes no gameplay state. Must not ship in a release.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}

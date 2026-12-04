@@ -1,0 +1,11 @@
+{
+  "id": "HslFastMode",
+  "name": "HSL Fast Mode",
+  "author": "HSL",
+  "description": "Diagnostic-only: restores FastModeType.Instant, which a release build downgrades to Fast at startup (NGame.Init). Arms only when user://hsl_fast_instant.on exists, which the HSL launcher writes when the user picks the Instant animation speed. Touches one save property; changes no gameplay.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}
