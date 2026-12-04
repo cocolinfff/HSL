@@ -42,10 +42,12 @@ const CACHE_DIR := "user://vulkan"
 const STAMP_VERSION := "2"
 
 const OFFSCREEN := Vector2(-8192, -8192)
-const ITEMS_PER_FRAME := 6
+const ITEMS_PER_FRAME := 3
 const SHADER_LOADS_PER_FRAME := 2
-const BATCH_FRAMES := 2
+const BATCH_FRAMES := 4
 const DEFER_FRAMES := 12
+# Extra frames so Maleoon/Vulkan can drain in-flight work before RIDs vanish.
+const DRAIN_FRAMES := 10
 const MAX_SHADERS := 4096
 const MAX_SCAN_DIRS := 4096
 const MIN_CACHE_BYTES := 200000
@@ -93,6 +95,10 @@ var _vfx_inflight: Array = []
 var _vfx_pending: Dictionary = {}
 var _preloaded_vfx: Array = []
 var _vfx_total := 0
+# Pin every Material/Shader/Mesh handed to the GPU: Godot keeps 3 frames of
+# Vulkan work in flight and the worker pool may still be compiling for these
+# RIDs after the node is freed (use-after-free -> SIGTRAP / SIGSEGV addr=0x28).
+var _keep_refs: Array = []
 var _vfx_done := 0
 var _vfx_failed := 0
 var _vfx_mem0 := 0
@@ -326,6 +332,11 @@ func _build_work() -> void:
 			use_kinds = ["sprite", "cpu_particles", "gpu_particles", "mesh",
 						 "line2d", "polygon2d"]
 		for k in use_kinds:
+			# GPUParticles2D + custom ShaderMaterial null-derefs on Maleoon 935
+			# (addr=0x28); plain blend variants and all PPM items still cover the
+			# particle pipelines.
+			if String(k) == "gpu_particles":
+				continue
 			_work.append({"phase": PHASE_CANVAS, "kind": String(k), "shader": String(res)})
 
 	# ---- Phase 2c: any .gdshader the plan missed (Mod shaders, C#-only shaders)
@@ -335,8 +346,7 @@ func _build_work() -> void:
 	for p in _shaders:
 		if planned.has(String(p)):
 			continue
-		for k in ["sprite", "cpu_particles", "gpu_particles", "mesh",
-				  "line2d", "polygon2d"]:
+		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(p)})
 
 	# ---- Phase 3: offscreen framebuffer + copy/blur/blit families
@@ -455,7 +465,10 @@ func _make_item(item: Dictionary) -> Node:
 			var res = ResourceLoader.load(path)
 			if res == null or not (res is Shader):
 				return null
+			if (res as Shader).get_mode() != Shader.MODE_CANVAS_ITEM:
+				return null
 			shader_res = res
+			_keep_refs.append(shader_res)
 		else:
 			# A .tres: some are Material resources, some are bare Shader resources
 			# saved as .tres (STS2 ships both kinds in images/vfx and shaders/).
@@ -468,11 +481,20 @@ func _make_item(item: Dictionary) -> Node:
 			if node == null:
 				return null
 			if mres is Shader:
+				if (mres as Shader).get_mode() != Shader.MODE_CANVAS_ITEM:
+					return null
 				var sm2 := ShaderMaterial.new()
 				sm2.shader = mres
 				node.set("material", sm2)
+				_keep_refs.append(sm2)
+				_keep_refs.append(mres)
 			elif mres is Material:
+				if mres is ShaderMaterial and (mres as ShaderMaterial).shader != null 						and (mres as ShaderMaterial).shader.get_mode() != Shader.MODE_CANVAS_ITEM:
+					return null
 				node.set("material", mres)
+				_keep_refs.append(mres)
+				if mres is ShaderMaterial and (mres as ShaderMaterial).shader != null:
+					_keep_refs.append((mres as ShaderMaterial).shader)
 			else:
 				return null
 			_park(node)
@@ -494,6 +516,7 @@ func _make_item(item: Dictionary) -> Node:
 				var sm := ShaderMaterial.new()
 				sm.shader = shader_res
 				mat = sm
+				_keep_refs.append(sm)
 			elif item.has("blend"):
 				var cim := CanvasItemMaterial.new()
 				cim.blend_mode = int(item["blend"])
@@ -521,6 +544,7 @@ func _make_empty(kind: String) -> Node:
 			c.lifetime = 0.2
 			c.one_shot = false
 			c.emitting = true
+			c.texture = _white
 			return c
 		"gpu_particles":
 			var g := GPUParticles2D.new()
@@ -528,6 +552,7 @@ func _make_empty(kind: String) -> Node:
 			g.lifetime = 0.2
 			g.one_shot = false
 			g.emitting = true
+			g.texture = _white
 			g.process_material = ParticleProcessMaterial.new()
 			return g
 		"mesh":
@@ -535,6 +560,7 @@ func _make_empty(kind: String) -> Node:
 			var q := QuadMesh.new()
 			q.size = Vector2(4, 4)
 			m.mesh = q
+			_keep_refs.append(q)
 			return m
 		"line2d":
 			var l := Line2D.new()
@@ -579,11 +605,16 @@ func _make_ppm_item(cfg: Dictionary, shader_res: Shader) -> Node:
 	g.lifetime = 0.2
 	g.one_shot = false
 	g.emitting = true
-	g.process_material = _make_ppm(cfg)
+	g.texture = _white
+	var ppm := _make_ppm(cfg)
+	g.process_material = ppm
+	_keep_refs.append(ppm)
 	if shader_res != null:
 		var sm := ShaderMaterial.new()
 		sm.shader = shader_res
 		g.material = sm
+		_keep_refs.append(sm)
+		_keep_refs.append(shader_res)
 	_park(g)
 	return g
 
@@ -600,7 +631,10 @@ func _make_subviewport_item() -> Node:
 			child.set("scale", Vector2(0.01, 0.01))
 			vp.add_child(child)
 	var holder := SubViewportContainer.new()
-	holder.stretch = true
+	# stretch + size(0,0) collapses the SubViewport to 0x0, which the Maleoon
+	# driver rejects while building the framebuffer pipeline.
+	holder.stretch = false
+	holder.size = Vector2(16, 16)
 	holder.add_child(vp)
 	_park(holder)
 	return holder
@@ -804,6 +838,11 @@ func _run_warmup() -> void:
 		for n in live:
 			if is_instance_valid(n):
 				n.queue_free()
+		# Submit + let the worker pool finish compiling before the RIDs go away.
+		for i in DRAIN_FRAMES:
+			if not is_inside_tree():
+				return
+			await get_tree().process_frame
 
 
 func _write_stamp(shader_sig: String) -> void:
@@ -834,8 +873,14 @@ func _finish(shader_sig: String) -> void:
 			tw.tween_property(_overlay_root, "modulate:a", 0.0, 0.25)
 			await tw.finished
 
+	for i in DRAIN_FRAMES:
+		if not is_inside_tree():
+			return
+		await get_tree().process_frame
 	if _warmup_layer != null and is_instance_valid(_warmup_layer):
 		_warmup_layer.queue_free()
+	# Safe now: every batch was submitted and its pipelines are cached.
+	_keep_refs.clear()
 	if _overlay_layer != null and is_instance_valid(_overlay_layer):
 		_overlay_layer.queue_free()
 
