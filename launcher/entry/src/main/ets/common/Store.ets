@@ -672,7 +672,9 @@ const PSO_SEED_NAME: string = 'pipelines.mobile.maleoon_935.cache';
 const CFG_RENDERING: string = '[rendering]';
 const CFG_AUTOLOAD: string = '[autoload]';
 const CFG_CHUNK_KEY: string = 'rendering_device/pipeline_cache/save_chunk_size_mb';
-const CFG_CHUNK_LINE: string = CFG_CHUNK_KEY + '=0.25';
+const CFG_CHUNK_LINE: string = CFG_CHUNK_KEY + '=0.1';
+// Older launcher builds wrote 0.25; upgrade exactly that value, never a custom one.
+const CFG_CHUNK_LEGACY: string = CFG_CHUNK_KEY + '=0.25';
 const CFG_WARMUP_KEY: string = 'HslWarmup';
 const CFG_WARMUP_LINE: string = 'HslWarmup="*user://hsl_warmup.gd"';
 const WARMUP_SCRIPT: string = 'hsl_warmup.gd';
@@ -691,7 +693,7 @@ function insertIntoCfg(raw: string, section: string, line: string): string {
 /**
  * Writes/patches `<pck_dir>/override.cfg`.
  *
- *   [rendering]  save_chunk_size_mb=0.25  -> Godot flushes the PSO cache
+ *   [rendering]  save_chunk_size_mb=0.1   -> Godot flushes the PSO cache
  *                                            asynchronously mid-session
  *   [autoload]   HslWarmup="*user://hsl_warmup.gd" -> the first-launch shader
  *                                            compilation overlay
@@ -712,6 +714,11 @@ export function ensurePckOverrideCfg(pckPath: string): boolean {
     let changed: boolean = false;
     if (raw.indexOf(CFG_CHUNK_KEY) < 0) {
       raw = insertIntoCfg(raw, CFG_RENDERING, CFG_CHUNK_LINE);
+      changed = true;
+    } else if (raw.indexOf(CFG_CHUNK_LEGACY) >= 0) {
+      // Devices provisioned by an older launcher still carry 0.25: bump it to
+      // 0.1, which flushes even more often. Any other user value is left alone.
+      raw = raw.replace(CFG_CHUNK_LEGACY, CFG_CHUNK_LINE);
       changed = true;
     }
     if (raw.indexOf(CFG_WARMUP_KEY) < 0) {
@@ -734,39 +741,52 @@ export function ensurePckOverrideCfg(pckPath: string): boolean {
   }
 }
 
-/** Copies `<user://>/hsl_warmup.gd` out of the launcher's rawfiles. */
+const WARMUP_PLAN: string = 'hsl_warmup_plan.json';
+
+/** Copies one packaged rawfile into `user://` and returns its byte length. */
+function writeRawFile(resMgr: resourceManager.ResourceManager, name: string,
+  userDataDir: string): number {
+  const content: Uint8Array = resMgr.getRawFileContentSync(name);
+  if (content === undefined || content.length === 0) {
+    hilog.warn(DOMAIN, TAG, 'rawfile missing: %{public}s', name);
+    return -1;
+  }
+  const buf: ArrayBuffer = new ArrayBuffer(content.length);
+  new Uint8Array(buf).set(content);
+  const f: fs.File = fs.openSync(userDataDir + '/' + name,
+    fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+  try {
+    fs.writeSync(f.fd, buf);
+  } finally {
+    fs.closeSync(f.fd);
+  }
+  return content.length;
+}
+
+/**
+ * Copies the warmup script **and** its plan file into `user://`.
+ *
+ * Both are always rewritten (~108 KB together, well under 2 ms on this device):
+ * always copying means a v1 -> v2 upgrade can never be blocked by a stale file
+ * that happens to have the same length.
+ */
 export function ensureWarmupScript(userDataDir: string): boolean {
   if (userDataDir.length === 0 || RES_MGR === undefined) {
     return false;
   }
-  const target: string = userDataDir + '/' + WARMUP_SCRIPT;
   try {
     mkdirp(userDataDir);
-    const content: Uint8Array = RES_MGR.getRawFileContentSync(WARMUP_SCRIPT);
-    if (content === undefined || content.length === 0) {
-      hilog.warn(DOMAIN, TAG, 'hsl_warmup.gd rawfile missing');
+    const scriptBytes: number = writeRawFile(RES_MGR, WARMUP_SCRIPT, userDataDir);
+    const planBytes: number = writeRawFile(RES_MGR, WARMUP_PLAN, userDataDir);
+    if (scriptBytes <= 0) {
       return false;
     }
-    if (exists(target)) {
-      const st = fs.statSync(target);
-      if (st.size === content.length) {
-        return false;
-      }
-    }
-    const buf: ArrayBuffer = new ArrayBuffer(content.length);
-    new Uint8Array(buf).set(content);
-    const f: fs.File = fs.openSync(target,
-      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    try {
-      fs.writeSync(f.fd, buf);
-    } finally {
-      fs.closeSync(f.fd);
-    }
-    hilog.info(DOMAIN, TAG, 'wrote %{public}s (%{public}d B)', target, content.length);
+    hilog.info(DOMAIN, TAG, 'warmup assets synced: %{public}s=%{public}d B, %{public}s=%{public}d B',
+      WARMUP_SCRIPT, scriptBytes, WARMUP_PLAN, planBytes > 0 ? planBytes : 0);
     return true;
   } catch (e) {
-    hilog.warn(DOMAIN, TAG, 'warmup script failed for %{public}s: %{public}s',
-      target, JSON.stringify(e));
+    hilog.warn(DOMAIN, TAG, 'warmup sync failed for %{public}s: %{public}s',
+      userDataDir, JSON.stringify(e));
     return false;
   }
 }
