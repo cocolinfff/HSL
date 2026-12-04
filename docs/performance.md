@@ -127,34 +127,41 @@ GPUParticlesAttractor* 节点 = 0，GPUParticlesCollision* 节点 = 0
 
 ---
 
-## 8. 已修：粒子管线移到专用线程（帧内 0.5–1.1 s → 0）
+## 8. 已否决：粒子管线移出渲染线程（收益很大，但会崩）
 
-`vkCreateComputePipelines` 在 `ParticlesShaderData::set_code` 里同步调用，落在"首次给
-`GPUParticles2D` 赋 `process_material`"的那一帧。把它写小不管用（见第 9 节），所以改成
-**专用一条线程编译 + 未就绪跳过绘制**：
-
-- 线程只做 `compute_pipeline_create`，队列按 ShaderRD 的 **version RID** 去重（同一份生成代码
-  的多个材质共享一条管线）；
-- 未就绪时 `_particles_process` 直接跳过该系统的 compute pass（不画，而不是画旧缓冲）；
-- 编译中的 ShaderData 被销毁时，version 交给 drain 延后释放，绝不在析构里 `version_free`
-  （否则线程读已释放内存）；
-- 关闭开关：`rendering/particles/async_pipeline_compile=false`。
-
-实测（同一设备，autoprobe 冷扫 319 个 VFX + 144 个 screen）：
+对着"帧内 0.5–1.1 s"最直接的办法是把 `compute_pipeline_create` 挪到别的线程。实测收益：
 
 ```
                       同步编译      专用线程
-冷扫 vfx 总耗时        75499.7 ms   5829.3 ms
-> 100 ms 的步数            92           7
-最慢单步               2719.8 ms     144.5 ms
-整场 > 250 ms 的帧         31           7    （其中 6 帧是菜单/scriptframe，不是粒子）
+冷扫 vfx 总耗时        32254.3 ms   5829.3 ms
+> 100 ms 的步数            79           7
+最慢单步               1346.1 ms     144.5 ms
+整场 dt > 250 ms 的帧      50           7
 ```
 
-教训（两次失败换来的）：
-- **不要用 WorkerThreadPool**：加载任务会被饿死（第一次尝试就是这么坏的）。
-- **必须同时跳过绘制**：只跳过 compute pass 会留下残影（第二次尝试）。
-- 主线程仍会做 `vkCreateGraphicsPipelines`，与编译线程在驱动里可能互相排队；所以这轮只做粒子，
-  canvas 侧要先补全"空管线保护"。
+**但第三次尝试依然崩，而且这次坐实了根因**：
+
+```
+*** FATAL SIGNAL 11 (addr=0xfffffffffffff008)  thread=WorkerThread 1 / 2
+pc in libgodot.so + 0x45849ac  ->  Callable::Callable(Callable const&)
+崩溃前最后一行: [psocache] CREATE compute 664.79ms   （来自编译线程）
+```
+
+两个 WorkerThread 同时死在**无关的** `Callable` 拷贝，地址是 `0 - 0xff8` —— 典型的堆被写坏、
+在别处显形。原因是 `RenderingDevice::compute_pipeline_create` **不在**那 39 个
+`_THREAD_SAFE_METHOD_` 里，RD 的 RID owner / 依赖记账不是线程安全的；在工作线程上调它会破坏
+RD 内部结构，之后再随机崩在别处。这不是加锁能解决的（RD 的锁是私有的、粒度也不对），
+除非给 RD 加一条专门的"管线创建"线程安全入口。
+
+已回滚，代码里保留注释说明原因。**结论：这条路要么改 RD（上游级改动），要么别走。**
+
+## 8.1 仍然可用的相关结论
+
+- 轻量档的 `cheap_turbulence_noise` 把单条编译从 1.09 s 降到 0.53–0.62 s（见第 9 节），
+  这是目前唯一能减轻这类卡顿又不动 RD 的手段。
+- 一次完整冷扫（319 个 VFX）在关掉 async 后仍有 32 s 花在编译上，也就是说：
+  **只要还在渲染线程同步建管线，首次使用某个 VFX 就一定会各卡一次**，只能靠"提前用掉"
+  （加载期预热 / 出牌前预热）来规避，而不是靠线程。
 
 ## 9. 已测但不采用：把 turbulence 噪声写小
 
