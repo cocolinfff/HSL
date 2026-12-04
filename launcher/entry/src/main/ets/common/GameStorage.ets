@@ -74,10 +74,23 @@ export async function requestDownloadPermission(ctx: common.UIAbilityContext): P
       HAS_PERMISSION = true;
       return true;
     }
+    hilog.info(DOMAIN, TAG, 'READ_WRITE_DOWNLOAD_DIRECTORY not granted yet, asking');
     const res = await at.requestPermissionsFromUser(ctx, [DOWNLOAD_PERM]);
-    const ok = res.authResults.length > 0 && res.authResults[0] === 0;
-    HAS_PERMISSION = ok;
+    let ok = res.authResults.length > 0 && res.authResults[0] === 0;
     hilog.info(DOMAIN, TAG, 'READ_WRITE_DOWNLOAD_DIRECTORY granted=%{public}s', ok ? 'yes' : 'no');
+    if (!ok) {
+      // A second refusal is permanent on OHOS: the dialog will not show again,
+      // so send the user to the per-app permission page instead of silently
+      // ending up with an empty game list.
+      try {
+        const setting = await at.requestPermissionOnSetting(ctx, [DOWNLOAD_PERM]);
+        ok = setting.length > 0 && setting[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+        hilog.info(DOMAIN, TAG, 'READ_WRITE_DOWNLOAD_DIRECTORY granted=%{public}s (settings)', ok ? 'yes' : 'no');
+      } catch (e) {
+        hilog.error(DOMAIN, TAG, 'requestPermissionOnSetting failed: %{public}s', JSON.stringify(e));
+      }
+    }
+    HAS_PERMISSION = ok;
     return ok;
   } catch (e) {
     hilog.error(DOMAIN, TAG, 'permission request failed: %{public}s', JSON.stringify(e));

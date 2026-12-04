@@ -215,11 +215,14 @@ struct Launcher {
     this.animOn = this.settings.uiAnimations;
 
     this.versions = listVersions();
+    hilog.info(DOMAIN, TAG, 'refresh versions=%{public}d', this.versions.length);
     // Plan D: packs imported by older builds have no textureFormat yet. The
     // native probe is a few milliseconds, so fill them in lazily and persist.
     let probed: boolean = false;
     for (let i = 0; i < this.versions.length; i++) {
       const v: VersionMeta = this.versions[i];
+      hilog.info(DOMAIN, TAG, 'refresh version id=%{public}s fmt=%{public}s ready=%{public}s',
+        v.id, String(v.textureFormat), isVersionReady(v.id) ? 'yes' : 'no');
       if (v.textureFormat === undefined || v.textureFormat.length === 0) {
         if (isVersionReady(v.id)) {
           ensureVersionTextureFormat(v.id);

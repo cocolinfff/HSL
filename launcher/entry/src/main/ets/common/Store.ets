@@ -744,12 +744,17 @@ export function seedVulkanPsoCache(saveDir: string): boolean {
 
 export function inspectPckTextureFormat(path: string): string {
   if (path.length === 0) {
+    hilog.warn(DOMAIN, TAG, 'inspectPckTextureFormat: empty path');
     return 'unknown';
   }
   try {
+    hilog.info(DOMAIN, TAG, 'inspectPckTextureFormat fn=%{public}s path=%{public}s',
+      typeof entry.hslInspectPckTextureFormat, path);
     const verdict: string = entry.hslInspectPckTextureFormat(path);
+    hilog.info(DOMAIN, TAG, 'inspectPckTextureFormat verdict=%{public}s', String(verdict));
     return (verdict === 'astc' || verdict === 'desktop') ? verdict : 'unknown';
   } catch (e) {
+    hilog.error(DOMAIN, TAG, 'inspectPckTextureFormat threw: %{public}s', String(e));
     return 'unknown';
   }
 }
@@ -780,6 +785,8 @@ export function ensureVersionTextureFormat(versionId: string): string {
   }
   const pck: string = resolvePublicVersionPck(versionId);
   const path: string = pck.length > 0 ? pck : resolveVersionPck(versionId);
+  hilog.info(DOMAIN, TAG, 'ensureVersionTextureFormat id=%{public}s public=%{public}s path=%{public}s',
+    versionId, pck, path);
   if (path.length === 0) {
     return 'unknown';
   }
@@ -788,6 +795,7 @@ export function ensureVersionTextureFormat(versionId: string): string {
     v.textureFormat = fmt;
     try {
       writeText(versionDir(versionId) + '/meta.json', JSON.stringify(v, null, 2));
+      hilog.info(DOMAIN, TAG, 'meta.json written textureFormat=%{public}s id=%{public}s', fmt, versionId);
     } catch (e) {
       console.error(TAG, 'persist textureFormat failed');
     }
