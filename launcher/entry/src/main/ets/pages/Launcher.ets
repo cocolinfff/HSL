@@ -70,6 +70,7 @@ const FAST_MODES: SegmentedOption[] = [
 const PARTICLE_MODES: SegmentedOption[] = [
   { id: 'full', label: '完整' },
   { id: 'light', label: '轻量' },
+  { id: 'minimal', label: '极简' },
   { id: 'off', label: '关闭' }
 ];
 
@@ -436,6 +437,9 @@ struct Launcher {
     }
     if (mode === 'off') {
       return '关闭';
+    }
+    if (mode === 'minimal') {
+      return '极简';
     }
     return '轻量';
   }

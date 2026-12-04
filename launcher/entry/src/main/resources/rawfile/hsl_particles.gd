@@ -23,6 +23,8 @@ const LIGHT_RATIO := 0.35
 # Particle simulation is fixed-step; 30 Hz halves the per-frame compute while the
 # rendered result stays visually identical at 60 fps (interpolation is on).
 const LIGHT_FIXED_FPS := 30
+const MINIMAL_RATIO := 0.15
+const MINIMAL_FIXED_FPS := 20
 # Scenes that exist to decorate (menus, backgrounds, ambient event loops). Their
 # emitters are hidden in "light": they never carry gameplay information, and a
 # hidden emitter never triggers its own vkCreateComputePipelines (~0.5-1.1 s on
@@ -57,7 +59,7 @@ func _read_mode() -> String:
 		return "light"
 	var v := f.get_as_text().strip_edges().to_lower()
 	f.close()
-	if v == "full" or v == "light" or v == "off":
+	if v == "full" or v == "light" or v == "minimal" or v == "off":
 		return v
 	return "light"
 
@@ -90,6 +92,14 @@ func _apply(p: GPUParticles2D) -> void:
 				_apply_state(p, 0.0, LIGHT_FIXED_FPS, false, false)
 			else:
 				_apply_state(p, LIGHT_RATIO, LIGHT_FIXED_FPS, true, true)
+		"minimal":
+			# "极简" also switches rendering/particles/disable_turbulence, which is
+			# what actually removes the 0.5-1.1 s compiles; here we only thin out
+			# what is still drawn.
+			if _is_decorative(p):
+				_apply_state(p, 0.0, MINIMAL_FIXED_FPS, false, false)
+			else:
+				_apply_state(p, MINIMAL_RATIO, MINIMAL_FIXED_FPS, true, true)
 		_:
 			_apply_state(p, 0.0, LIGHT_FIXED_FPS, false, false)
 

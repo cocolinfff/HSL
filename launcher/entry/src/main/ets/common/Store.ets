@@ -35,7 +35,7 @@ export interface InstanceMeta {
   windowMode: string; // 'fullscreen' | 'windowed' | 'borderless'
   resWidth: number;   // 0 = auto (follow window)
   resHeight: number;  // 0 = auto (follow window)
-  particleDensity?: string; // 'full' | 'light' | 'off' (cosmetic; default 'light')
+  particleDensity?: string; // 'full' | 'light' | 'minimal' | 'off' (cosmetic; default 'light')
   fastMode?: string;       // 'normal' | 'fast' | 'instant' (game's own animation speed)
   keepScreenOn: boolean;
   mpHost: string;
@@ -692,6 +692,11 @@ const CFG_CHUNK_LINE: string = CFG_CHUNK_KEY + '=0.1';
 // rotation, curl construction and range costs about half. So the light preset
 // trades the exact noise pattern for a cheaper compile; "完整" keeps upstream.
 const CFG_CHEAP_NOISE_KEY: string = 'particles/cheap_turbulence_noise';
+// "极简": do not generate the turbulence code at all. It is the only thing that
+// makes a particle shader cost 0.5-1.1 s to compile here (50/50 of the slow
+// pipelines had it, 0 of the fast ones did), and skipping the block at generation
+// time takes them to 0.5-7 ms. The particles stop swirling; everything else stays.
+const CFG_NO_TURB_KEY: string = 'particles/disable_turbulence';
 // Older launcher builds wrote 0.25; upgrade exactly that value, never a custom one.
 const CFG_CHUNK_LEGACY: string = CFG_CHUNK_KEY + '=0.25';
 // Render scale: the engine patch (scene/main/window.cpp) allocates the root
@@ -728,7 +733,7 @@ function insertIntoCfg(raw: string, section: string, line: string): string {
  *
  * Existing sections and keys are preserved; a key is only added when missing.
  */
-export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0, cheapNoise: boolean = false): boolean {
+export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0, cheapNoise: boolean = false, noTurbulence: boolean = false): boolean {
   if (pckPath.length === 0) {
     return false;
   }
@@ -756,6 +761,17 @@ export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0,
     if (raw.indexOf(CFG_PARTICLES_KEY) < 0) {
       raw = insertIntoCfg(raw, CFG_AUTOLOAD, CFG_PARTICLES_LINE);
       changed = true;
+    }
+    const turbLine: string = CFG_NO_TURB_KEY + '=' + (noTurbulence ? 'true' : 'false');
+    if (raw.indexOf(CFG_NO_TURB_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_RENDERING, turbLine);
+      changed = true;
+    } else {
+      const nextT: string = raw.replace(new RegExp(CFG_NO_TURB_KEY + '=[^\n]*'), turbLine);
+      if (nextT !== raw) {
+        raw = nextT;
+        changed = true;
+      }
     }
     const cheapLine: string = CFG_CHEAP_NOISE_KEY + '=' + (cheapNoise ? 'true' : 'false');
     if (raw.indexOf(CFG_CHEAP_NOISE_KEY) < 0) {
@@ -1419,7 +1435,7 @@ export function listInstances(): InstanceMeta[] {
       }
       if (typeof parsed.particleDensity !== 'string' ||
           (parsed.particleDensity !== 'full' && parsed.particleDensity !== 'light' &&
-           parsed.particleDensity !== 'off')) {
+           parsed.particleDensity !== 'minimal' && parsed.particleDensity !== 'off')) {
         parsed.particleDensity = 'light';
       }
       if (typeof parsed.fastMode !== 'string' ||
@@ -2065,7 +2081,8 @@ export async function prepareLaunch(instance: InstanceMeta,
     }
     ensureWarmupScript(userData, effectiveModWarmup);
     ensureParticlesScript(userData, instance.particleDensity ?? 'light');
-    ensurePckOverrideCfg(pckPath, instance.renderScale, (instance.particleDensity ?? 'light') === 'light');
+    const particleMode: string = instance.particleDensity ?? 'light';
+    ensurePckOverrideCfg(pckPath, instance.renderScale, particleMode === 'light', particleMode === 'minimal');
     seedVulkanPsoCache(userData);
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);

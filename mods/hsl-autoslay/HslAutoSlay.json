@@ -1,0 +1,11 @@
+{
+  "id": "HslAutoSlay",
+  "name": "HSL Auto Slay",
+  "author": "HSL",
+  "description": "Diagnostic-only: starts the game's own AutoSlayer bot after the main menu, so a full run (maps, combats, cards, shops) can be played unattended for hitch measurement. The bot's command-line entry is gated by NGame.IsReleaseGame() which is hardcoded true in this build; this calls AutoSlayer.Start() directly. Arms only when user://hsl_autoslay.on exists. No patches, no gameplay changes of its own.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}
