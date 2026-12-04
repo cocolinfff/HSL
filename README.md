@@ -6,9 +6,9 @@
 
 **《杀戮尖塔 2》（Slay the Spire 2）HarmonyOS 原生启动器与运行时**
 
-[GitHub](https://github.com/cocolinfff/HSL)
-[GitHub Release](https://github.com/cocolinfff/HSL/releases)
-[License: MIT](LICENSE)
+[![HarmonyOS ARM64](https://img.shields.io/badge/HarmonyOS-ARM64%20%7C%20API%2020%2B-0A59F7?style=flat-square)](https://github.com/cocolinfff/HSL)
+[![GitHub Release](https://img.shields.io/github/v/release/cocolinfff/HSL?include_prereleases&style=flat-square&label=Releases)](https://github.com/cocolinfff/HSL/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)](LICENSE)
 
 在 HarmonyOS（ARM64：PC、平板、手机）上原生运行《杀戮尖塔 2》，无需模拟器或串流，支持 Spine 动画、FMOD 音频、C# / Harmony Mod 与 Steam 好友联机。
 
