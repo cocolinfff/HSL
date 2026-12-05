@@ -84,3 +84,31 @@ KPI 与判据（都用自动化探针，无人值守）：
 4. **B-2**（战斗开场预热）与 A 并行推进，判据同上。
 
 每一步都必须给出：改动点、开关、`perf_hitches.py` 前后对比、以及"是否能一键回退"。
+
+## 4. 已落地：空闲帧 VFX 预热（B-2）
+
+`mods/hsl-vfxprewarm` + 启动器默认启用（`user://hsl_vfxprewarm.on`，`budget_ms=8`）。
+
+做法：在**上一帧 `TIME_PROCESS` ≤ 8 ms** 的帧里（这台机器每帧有 ~7 ms vsyncwait 空闲），
+逐条 `ResourceLoader.Load` + `Instantiate` 再 `Free`，不进场景树（所以不跑 `_Ready`，无副作用），
+顺序按"战斗反馈优先"（`/vfx/` 根目录 → orbs → ui → events → backgrounds）。
+
+实测（AutoSlayer 自动对局，`perf_hitches.py 250`）：
+
+| 轮次 | ≥250ms 帧 | VFX 实例化类 | 该类 max | 稳态 avg |
+|---|---|---|---|---|
+| 基线（无预热） | 20 | 10 帧 / 4612 ms | 818 ms | 25.8 ms |
+| 预热 v1（按墙钟判据，几乎不跑） | 13 | 5 帧 / 1473 ms | 336 ms | 26.0 ms |
+| 预热 v2（TIME_PROCESS 判据 + 战斗优先 + 8 ms） | **7** | **1 帧 / 285 ms** | **285 ms** | 26.6 ms |
+
+结论：这一类（玩家出牌时最明显的那类）基本消除，且不增加稳态开销。
+剩下的 ≥250 ms 只剩 **转场（3 帧，max 1005 ms）** 与 **启动（3 帧，max 3119 ms）**。
+
+## 5. 下一步
+
+1. **转场**（A-2）：`scriptframe` 1000 ms 级，需要给 C# 续体泵限流；`FrameCallback` 是
+   `[UnmanagedCallersOnly]` 不能 Harmony，必须找到它 drain 的托管队列（`GodotSynchronizationContext`
+   一类）后小步改，且必须能一键关。风险最高，放最后。
+2. 预热覆盖面继续扩：把常用**界面**也纳入（需确认 `Instantiate` 不开树对 Screen 无副作用），
+   观察转场 `scriptframe` 是否下降。
+3. 验收：`over_max`（autoprobe）+ `perf_hitches.py 250`（真实对局）双判据，目标对局内 0 帧 ≥250 ms。

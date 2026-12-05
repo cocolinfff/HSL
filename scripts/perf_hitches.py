@@ -25,6 +25,11 @@ def classify(r: dict) -> str:
     props = [v for n, _, v in r["marks"] if n == "PROPSET"]
     pso = [v for n, _, v in r["marks"] if n == "PSO"]
     inst = [v for n, _, v in r["marks"] if n == "INSTANTIATE"]
+    # A heavy INSTANTIATE usually *is* the managed work: the game instantiates the
+    # VFX/screen inside a continuation, so scriptframe and this overlap. Name it by
+    # the thing the player waits for.
+    if any(v >= 0.3 * dt for v in inst):
+        return "VFX/scene instantiate"
     if sec.get("scriptframe", 0) >= 0.4 * dt:
         return "transition/C# continuations"
     if any(v >= 100 for v in props):

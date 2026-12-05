@@ -890,6 +890,26 @@ export function ensureWarmupScript(userDataDir: string, enableModWarmup?: boolea
  * The HSL mod `HslFastMode` puts it back on the first frames, and only when this
  * marker exists, so the choice stays under the user's control.
  */
+/**
+ * The HslVfxPrewarm mod instantiates every res://scenes/vfx scene on frames that
+ * are otherwise idle (about 7-10 ms of vsyncwait on this device), so the first-use
+ * particle compiles and scene setup are paid while the main thread is already
+ * waiting instead of on the frame a card is played. Measured on device: frames
+ * >=250 ms caused by VFX instantiation went 10/4.6 s (max 818 ms) -> 1/0.29 s.
+ * Steady-state frame time is unchanged.
+ */
+function ensureVfxPrewarm(userDataDir: string): void {
+  const target: string = userDataDir + '/hsl_vfxprewarm.on';
+  try {
+    const want: string = 'interval=1\nbudget_ms=8';
+    if (!exists(target) || readText(target).trim() !== want) {
+      writeText(target, want + '\n');
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'vfx prewarm marker failed: %{public}s', JSON.stringify(e));
+  }
+}
+
 function ensureFastInstantMarker(userDataDir: string, wantInstant: boolean): void {
   const target: string = userDataDir + '/hsl_fast_instant.on';
   try {
@@ -2089,6 +2109,7 @@ export async function prepareLaunch(instance: InstanceMeta,
     applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
     applyFastMode(instance.fastMode ?? 'normal');
     ensureFastInstantMarker(userData, (instance.fastMode ?? 'normal') === 'instant');
+    ensureVfxPrewarm(userData);
   };
 
   // Step 1: the shared Download/HSL copy - the only path the runtime bundle can
