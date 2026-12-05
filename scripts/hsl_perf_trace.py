@@ -133,9 +133,12 @@ struct State {
 	uint64_t win_shw_us = 0;
 	uint64_t win_ld = 0;
 	uint64_t win_ld_us = 0;
+	uint64_t win_proc_us = 0;
+	uint64_t win_phys_us = 0;
 	int win_o16 = 0;
 	int win_o33 = 0;
 	int win_o50 = 0;
+	uint64_t last_end_us = 0;
 	std::map<std::string, uint64_t> cur_sec;
 	std::map<std::string, uint64_t> win_sec;
 };
@@ -242,6 +245,11 @@ void frame_begin() {
 		return;
 	}
 	s.frame_index++;
+	// Time between the end of frame_end and the start of this frame: the tail of
+	// the loop that no other section covers (MessageQueue, OS::run bookkeeping).
+	if (s.last_end_us != 0) {
+		s.cur_sec["tail"] += now_us() - s.last_end_us;
+	}
 	// Sections are recorded all over the frame, including after frame_end
 	// (vsyncwait, extframe, scriptframe, audio), so the window fold is here.
 	for (const auto &kv : s.cur_sec) {
@@ -353,6 +361,8 @@ void frame_end(uint64_t p_delta_us, uint64_t p_frame_us, uint64_t p_process_us,
 	s.win_shw_us += s.shader_wait_us;
 	s.win_ld += (uint64_t)s.loads;
 	s.win_ld_us += s.load_us;
+	s.win_proc_us += p_process_us;
+	s.win_phys_us += p_physics_us;
 	if (p_delta_us > 16000) {
 		s.win_o16++;
 	}
@@ -370,7 +380,7 @@ void frame_end(uint64_t p_delta_us, uint64_t p_frame_us, uint64_t p_process_us,
 			char head[320];
 			snprintf(head, sizeof(head),
 					"WINDOW f=%llu..%llu n=%llu avg=%.2fms max=%.1fms o16=%d o33=%d o50=%d spikes=%llu "
-					"prt=%llu/%.1fms shw=%llu/%.1fms ld=%llu/%.1fms pso=%llu tex=%lluB",
+					"prt=%llu/%.1fms shw=%llu/%.1fms ld=%llu/%.1fms pso=%llu tex=%lluB proc=%.1fms phys=%.1fms",
 					(unsigned long long)(s.frame_index - s.win_frames + 1),
 					(unsigned long long)s.frame_index, (unsigned long long)s.win_frames,
 					avg, double(s.win_max_us) / 1000.0, s.win_o16, s.win_o33, s.win_o50,
@@ -378,10 +388,11 @@ void frame_end(uint64_t p_delta_us, uint64_t p_frame_us, uint64_t p_process_us,
 					(unsigned long long)s.win_prt, double(s.win_prt_us) / 1000.0,
 					(unsigned long long)s.win_shw, double(s.win_shw_us) / 1000.0,
 					(unsigned long long)s.win_ld, double(s.win_ld_us) / 1000.0,
-					(unsigned long long)s.win_pso, (unsigned long long)s.win_tex);
+					(unsigned long long)s.win_pso, (unsigned long long)s.win_tex,
+					double(s.win_proc_us) / 1000.0, double(s.win_phys_us) / 1000.0);
 			line = head;
 		}
-		for (const char *name : { "sync", "draw", "vsyncwait", "events", "extframe", "scriptframe", "audioupdate" }) {
+		for (const char *name : { "sync", "draw", "present", "vsyncwait", "events", "extframe", "scriptframe", "audioupdate", "tail" }) {
 			std::map<std::string, uint64_t>::const_iterator E = s.win_sec.find(name);
 			if (E == s.win_sec.end()) {
 				continue;
@@ -405,9 +416,12 @@ void frame_end(uint64_t p_delta_us, uint64_t p_frame_us, uint64_t p_process_us,
 		s.win_shw_us = 0;
 		s.win_ld = 0;
 		s.win_ld_us = 0;
+		s.win_proc_us = 0;
+		s.win_phys_us = 0;
 		s.win_o16 = s.win_o33 = s.win_o50 = 0;
 		s.win_sec.clear();
 	}
+	s.last_end_us = now_us();
 }
 
 void section(const char *p_name, uint64_t p_us) {

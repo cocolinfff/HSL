@@ -24,7 +24,7 @@ SPIKE = re.compile(r"^SPIKE f=(\d+) dt=([0-9.]+) work=([0-9.]+)")
 WINDOW = re.compile(
     r"^WINDOW f=(\d+)\.\.(\d+) n=(\d+) avg=([0-9.]+)ms max=([0-9.]+)ms "
     r"o16=(\d+) o33=(\d+) o50=(\d+) spikes=(\d+) "
-    r"prt=(\d+)/([0-9.]+)ms shw=(\d+)/([0-9.]+)ms ld=(\d+)/([0-9.]+)ms pso=(\d+) tex=(\d+)B(.*)$"
+    r"prt=(\d+)/([0-9.]+)ms shw=(\d+)/([0-9.]+)ms ld=(\d+)/([0-9.]+)ms pso=(\d+) tex=(\d+)B proc=([0-9.]+)ms phys=([0-9.]+)ms(.*)$"
 )
 WINSEC = re.compile(r"(\w+)=([0-9.]+)ms")
 SECTION = re.compile(r"^§([a-z]+) ([0-9.]+)ms")
@@ -57,6 +57,12 @@ def steady(windows: list[dict], top_n: int) -> None:
         for k in names:
             print(f"   {k:<16} {sums[k]:10.0f}   {100 * sums[k] / (wall or 1):8.1f}%   {sums[k] / n:8.3f}")
 
+    print(f"   {'process':<16} {sum(w['proc'] for w in windows):10.0f}   "
+          f"{100 * sum(w['proc'] for w in windows) / (wall or 1):8.1f}%   "
+          f"{sum(w['proc'] for w in windows) / n:8.3f}")
+    print(f"   {'physics':<16} {sum(w['phys'] for w in windows):10.0f}   "
+          f"{100 * sum(w['phys'] for w in windows) / (wall or 1):8.1f}%   "
+          f"{sum(w['phys'] for w in windows) / n:8.3f}")
     for label, key in (("particle pipe", "prt"), ("glslang wait", "shw"), ("load", "ld")):
         c = sum(w[key][0] for w in windows)
         ms = sum(w[key][1] for w in windows)
@@ -127,7 +133,8 @@ def main() -> int:
                 "shw": (int(m.group(12)), float(m.group(13))),
                 "ld": (int(m.group(14)), float(m.group(15))),
                 "pso": int(m.group(16)), "tex": int(m.group(17)),
-                "sec": {k: float(v) for k, v in WINSEC.findall(m.group(18))},
+                "proc": float(m.group(18)), "phys": float(m.group(19)),
+                "sec": {k: float(v) for k, v in WINSEC.findall(m.group(20))},
             })
             continue
 
