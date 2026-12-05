@@ -112,3 +112,31 @@ KPI 与判据（都用自动化探针，无人值守）：
 2. 预热覆盖面继续扩：把常用**界面**也纳入（需确认 `Instantiate` 不开树对 Screen 无副作用），
    观察转场 `scriptframe` 是否下降。
 3. 验收：`over_max`（autoprobe）+ `perf_hitches.py 250`（真实对局）双判据，目标对局内 0 帧 ≥250 ms。
+
+## 6. 按专家意见补的测量（已落地）
+
+1. **墙钟 vs 线程 CPU 时间二分**（`SPIKE`/`WINDOW` 新增 `cpu=`，用 `CLOCK_THREAD_CPUTIME_ID`）。
+   第一次实测就能直接判"阻塞 vs 计算"：
+   ```
+   f=242  dt=907.9  cpu=903.4   → CPU 计算
+   f=883  dt=934.6  cpu=490.5   → 阻塞（I/O / futex / fence / 调度）
+   ```
+2. **修掉 `mqflush` 埋点不可达的 bug**（子代理发现：`section()` 写在了 `return OK;` 之后）。
+   修好后它立刻成为**每帧 3.9 ms 的第三条 CPU 开销**（600 帧共 2346 ms），此前完全不可见。
+3. **存档 fsync 计时**（`MegaCrit.Sts2.Core.Saves.GodotFileIo.FsyncFile`，最终走
+   `FileStream.Flush(flushToDisk: true)`）：实测单次 31 ms，是长帧的贡献者之一但不足以解释 450 ms。
+
+当前 600 帧窗口（快速动画 + 极简粒子 + VFX 预热，对局中段）：
+
+```
+avg 16.46 ms   >16ms 29%   >33ms 7%   >50ms 3.5%
+proc 13.8 = scene 7.8 + mqflush 3.9 + draw 5.9（含 present 2.8）
+tail  7.8 = vsyncwait 7.7 + scriptframe 2.2（两者部分重叠）
+cpu  14.8 ms/帧（= 墙钟的 90%，说明主要瓶颈是 CPU 而不是等待）
+```
+
+下一步（按收益）：
+- `scene 7.8` + `mqflush 3.9` 是最大的两块 CPU，合计 11.7 ms/帧；
+- 长帧里"cpu≈dt"的那一类，需要在 `mqflush` 之外再补 `RenderingServer::sync`、
+  `WorkerThreadPool` 等待、`PhysicsServer` 的埋点，才能定位剩余 400 ms 级 CPU 黑洞；
+- 按专家建议的 `/proc/<tid>/syscall` 看门狗（不用信号）可一次性抓出"阻塞型"长帧的落点。
