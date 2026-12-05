@@ -19,7 +19,7 @@ import {
   listInstanceMods, setModEnabled, deleteModEntry, ensureInstanceDirs,
   isVersionReady, isInstanceCacheSynced, filesDir,
   ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
-  instanceDir, inboxDir,
+  instanceDir, inboxDir, instanceModsDir, modsOffDirFor, publicPckSize,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
 import { settingsFiles } from '../common/Console';
@@ -37,6 +37,10 @@ import {
 
 const DOMAIN: number = 0x3300;
 const TAG: string = 'HSLLauncher';
+// One background tick per second. Every probe in pollExternalState() re-uses
+// the helper refresh() already calls, and only published @State values that
+// really changed, so an idle window does not re-render at all.
+const POLL_INTERVAL_MS: number = 1000;
 const SCALE_PRESETS: number[] = [0.5, 0.75, 1.0, 1.25];
 
 interface SegmentedOption {
@@ -172,17 +176,218 @@ struct Launcher {
   private ready: boolean = false;
   private cancelToken: DownloadCancelToken | undefined = undefined;
 
+  // Auto refresh bookkeeping. `refreshTimerId === -1` means "stopped".
+  private refreshTimerId: number = -1;
+  private pageVisible: boolean = false;
+  private polling: boolean = false;
+  // Last published snapshot per list. A tick that computes the same key writes
+  // nothing, which is what keeps ForEach rows (and their scroll offset and
+  // switch state) alive.
+  private versionsKey: string = '';
+  private channelsKey: string = '';
+  private modsSig: string = '';
+  // Instance values the edit* fields were last synchronised with, so a poll
+  // never overwrites a half-typed resolution or mp host.
+  private baseResW: number = -1;
+  private baseResH: number = -1;
+  private baseMpHost: string = '';
+
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     storeInit(ctx.filesDir, ctx.resourceManager);
     this.ready = true;
     this.refresh();
+    this.pageVisible = true;
+    this.startAutoRefresh();
   }
 
   onPageShow(): void {
+    this.pageVisible = true;
     if (this.ready) {
       this.refresh();
     }
+    this.startAutoRefresh();
+  }
+
+  // Hidden page: stop the timer so a background launcher does not scan the
+  // mods/versions tree every second. onPageShow restarts it and refreshes once
+  // immediately.
+  onPageHide(): void {
+    this.pageVisible = false;
+    this.stopAutoRefresh();
+  }
+
+  aboutToDisappear(): void {
+    this.pageVisible = false;
+    this.stopAutoRefresh();
+  }
+
+  private startAutoRefresh(): void {
+    if (this.refreshTimerId !== -1) {
+      return;
+    }
+    this.refreshTimerId = setInterval((): void => {
+      this.pollExternalState();
+    }, POLL_INTERVAL_MS);
+  }
+
+  private stopAutoRefresh(): void {
+    if (this.refreshTimerId === -1) {
+      return;
+    }
+    clearInterval(this.refreshTimerId);
+    this.refreshTimerId = -1;
+  }
+
+  // One tick. Cheap probes run every time; the mods/ tree walk is gated by a
+  // directory-name signature so it only runs when a mod was added, removed or
+  // toggled. A download/import/launch owns the UI while it runs and ends with
+  // refresh(), so the poll stays out of its way.
+  private pollExternalState(): void {
+    if (!this.ready || !this.pageVisible || this.busy || this.polling) {
+      return;
+    }
+    this.polling = true;
+    try {
+      this.pollSettings();
+      this.pollInstances();
+      this.pollVersions();
+      this.pollChannels();
+    } catch (e) {
+      // A probe failed (file removed mid-read, permission): retry next tick.
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  // config.json fields another page or the runtime app can change behind us.
+  // Written one by one so untouched @State members stay silent.
+  private pollSettings(): void {
+    const disk: LauncherSettings = loadLauncherSettings();
+    if (disk.activeSaveSlot !== this.settings.activeSaveSlot) {
+      this.settings.activeSaveSlot = disk.activeSaveSlot;
+    }
+    if (disk.runtimeChannel !== this.settings.runtimeChannel) {
+      this.settings.runtimeChannel = disk.runtimeChannel;
+    }
+    if (disk.modWarmupEnabled !== this.settings.modWarmupEnabled) {
+      this.settings.modWarmupEnabled = disk.modWarmupEnabled;
+    }
+    if (disk.uiAnimations !== this.settings.uiAnimations) {
+      this.settings.uiAnimations = disk.uiAnimations;
+      this.animOn = disk.uiAnimations;
+    }
+    if (disk.uiTheme !== this.settings.uiTheme) {
+      this.settings.uiTheme = disk.uiTheme;
+      this.theme = getThemePalette(disk.uiTheme);
+    }
+    if (disk.uiRadius !== this.settings.uiRadius) {
+      this.settings.uiRadius = disk.uiRadius;
+      this.radius = getRadiusTokens(disk.uiRadius);
+    }
+  }
+
+  // Instance list + current instance. Adoption never creates anything: the
+  // first profile stays ensureProfile()'s job (refresh()).
+  private pollInstances(): void {
+    const all: InstanceMeta[] = listInstances();
+    if (all.length === 0) {
+      return;
+    }
+    let inst: InstanceMeta | undefined = undefined;
+    const wanted: string = this.settings.selectedInstanceId;
+    for (let i = 0; i < all.length; i++) {
+      if (wanted.length > 0 && all[i].id === wanted) {
+        inst = all[i];
+        break;
+      }
+    }
+    if (inst === undefined) {
+      for (let i = 0; i < all.length; i++) {
+        if (all[i].id === this.profileId) {
+          inst = all[i];
+          break;
+        }
+      }
+    }
+    if (inst === undefined) {
+      inst = all[0];
+    }
+    if (inst.id !== this.profileId) {
+      this.profileId = inst.id;
+      this.cacheSynced = isInstanceCacheSynced(inst);
+    }
+    if (this.settings.selectedInstanceId !== inst.id) {
+      this.settings.selectedInstanceId = inst.id;
+      saveLauncherSettings(this.settings);
+    }
+    this.applyInstanceToEdits(inst, false);
+    this.pollMods(inst);
+  }
+
+  // Game packs: existence and size. The size always comes from the native stat
+  // (ArkTS fs cannot see a >= 1 GiB pack), so a pack dropped in or removed by
+  // hand shows up here too.
+  private pollVersions(): void {
+    const metas: VersionMeta[] = listVersions();
+    let key: string = '';
+    for (let i = 0; i < metas.length; i++) {
+      const v: VersionMeta = metas[i];
+      const live: number = publicPckSize(v.id);
+      if (live > 0) {
+        v.pckBytes = live;
+      }
+      key = key + v.id + '|' + v.name + '|' + v.pckBytes.toString() + '|' +
+        (isVersionReady(v.id) ? '1' : '0') + '|' + (v.hasData ? '1' : '0') + '|' +
+        (v.textureFormat ?? '') + ';';
+    }
+    if (key === this.versionsKey) {
+      return;
+    }
+    this.versionsKey = key;
+    this.versions = metas;
+  }
+
+  // Runtime channels: installed/detected version per channel, still through
+  // detectAll() (bundleManager + installed.json fallback).
+  private pollChannels(): void {
+    const next: RuntimeChannel[] = detectAll();
+    let key: string = '';
+    for (let i = 0; i < next.length; i++) {
+      const c: RuntimeChannel = next[i];
+      key = key + c.channel + '|' + (c.installed ? '1' : '0') + '|' +
+        (c.downloaded ? '1' : '0') + '|' + c.versionName + '|' +
+        c.versionCode.toString() + '|' + c.hapPath + ';';
+    }
+    if (key === this.channelsKey) {
+      return;
+    }
+    this.channelsKey = key;
+    this.channels = next;
+  }
+
+  // Mods are the only probe that walks a tree (listInstanceMods() counts files
+  // per mod directory). Gate it with a name-only signature: names in mods/ and
+  // mods-disabled/ change exactly when a mod is added, removed or toggled, and
+  // the import path publishes its own entries at the end of the copy.
+  private modsSignature(id: string): string {
+    return this.dirNames(instanceModsDir(id)).join(',') + '#' +
+      this.dirNames(modsOffDirFor(id)).join(',');
+  }
+
+  private dirNames(dir: string): string[] {
+    try {
+      return fs.listFileSync(dir).sort();
+    } catch (e) {
+      return [];
+    }
+  }
+
+  private pollMods(inst: InstanceMeta): void {
+    if (this.modsSignature(inst.id) === this.modsSig) {
+      return;
+    }
+    this.applyModEntries(inst);
   }
 
   onExternalUpdate(): void {
@@ -233,7 +438,10 @@ struct Launcher {
     this.radius = getRadiusTokens(this.settings.uiRadius);
     this.animOn = this.settings.uiAnimations;
 
-    this.versions = listVersions();
+    // Republish through the poll helpers (keys cleared so they always write
+    // once here); afterwards a tick only writes when something changed.
+    this.versionsKey = '';
+    this.pollVersions();
     hilog.info(DOMAIN, TAG, 'refresh versions=%{public}d', this.versions.length);
     // Plan D: packs imported by older builds have no textureFormat yet. The
     // native probe is a few milliseconds, so fill them in lazily and persist.
@@ -250,11 +458,13 @@ struct Launcher {
       }
     }
     if (probed) {
-      this.versions = listVersions();
+      this.versionsKey = '';
+      this.pollVersions();
     }
     this.runtimePacks = listRuntimePacks();
     this.activeRuntime = activeRuntimeId();
-    this.channels = detectAll();
+    this.channelsKey = '';
+    this.pollChannels();
     this.consoleFileCount = settingsFiles().length;
     this.hasCrashLog = this.checkCrashLog();
 
@@ -264,19 +474,7 @@ struct Launcher {
 
     const inst: InstanceMeta = this.ensureProfile();
     this.profileId = inst.id;
-    this.editVersionId = inst.versionId;
-    this.editScale = inst.renderScale;
-    this.editWindowMode = inst.windowMode;
-    this.editParticleDensity = inst.particleDensity ?? 'light';
-    this.editFastMode = inst.fastMode ?? 'normal';
-    this.editResWidth = inst.resWidth;
-    this.editResHeight = inst.resHeight;
-    this.editResWText = inst.resWidth > 0 ? inst.resWidth.toString() : '';
-    this.editResHText = inst.resHeight > 0 ? inst.resHeight.toString() : '';
-    this.syncResSelectIndex(inst.resWidth, inst.resHeight);
-    this.editKeepScreenOn = inst.keepScreenOn;
-    this.editMpHost = inst.mpHost;
-    this.editConsole = inst.consoleUnlocked === true;
+    this.applyInstanceToEdits(inst, true);
     this.applyModEntries(inst);
     this.cacheSynced = isInstanceCacheSynced(inst);
   }
@@ -900,8 +1098,37 @@ struct Launcher {
     return body.length > 0 ? ('v' + body) : '';
   }
 
+  // Copies an instance onto the edit* fields. `force` is used by refresh()
+  // (page (re)entry keeps the old behaviour: mirror what is on disk). A poll
+  // passes false, and then the two free-text fields are only touched when the
+  // stored value changed, so half-typed input is never swallowed.
+  private applyInstanceToEdits(inst: InstanceMeta, force: boolean): void {
+    this.editVersionId = inst.versionId;
+    this.editScale = inst.renderScale;
+    this.editWindowMode = inst.windowMode;
+    this.editParticleDensity = inst.particleDensity ?? 'light';
+    this.editFastMode = inst.fastMode ?? 'normal';
+    if (force || inst.resWidth !== this.baseResW || inst.resHeight !== this.baseResH) {
+      this.editResWidth = inst.resWidth;
+      this.editResHeight = inst.resHeight;
+      this.editResWText = inst.resWidth > 0 ? inst.resWidth.toString() : '';
+      this.editResHText = inst.resHeight > 0 ? inst.resHeight.toString() : '';
+      this.syncResSelectIndex(inst.resWidth, inst.resHeight);
+      this.baseResW = inst.resWidth;
+      this.baseResH = inst.resHeight;
+    }
+    this.editKeepScreenOn = inst.keepScreenOn;
+    if (force || inst.mpHost !== this.baseMpHost) {
+      this.editMpHost = inst.mpHost;
+      this.baseMpHost = inst.mpHost;
+    }
+    this.editConsole = inst.consoleUnlocked === true;
+  }
+
   // Assigning the array and the two counters in one place keeps the "Mod n / m"
   // chip, the dock summary and the per-row toggles on the same snapshot.
+  // Called only on an actual change (poll signature gate), from refresh(), and
+  // from the explicit import/toggle/remove actions.
   private applyModEntries(inst: InstanceMeta): void {
     const entries: ModEntry[] = listInstanceMods(inst);
     let enabled: number = 0;
@@ -913,6 +1140,7 @@ struct Launcher {
     this.modTotalCount = entries.length;
     this.modEnabledCount = enabled;
     this.modEntries = entries;
+    this.modsSig = this.modsSignature(inst.id);
   }
 
   private scaleHint(scale: number): string {
