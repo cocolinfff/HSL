@@ -21,7 +21,7 @@ import {
   ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
   instanceDir, inboxDir, instanceModsDir, modsOffDirFor, publicPckSize,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings, BUILTIN_MOD_KEYS,
-  userFilePath, userFileMtime, writeUserFile, removeUserFile, warmupPassNeeded
+  userFileMtime, writeUserFile, removeUserFile, clearWarmupCaches
 } from '../common/Store';
 import { settingsFiles } from '../common/Console';
 import { LanInbox } from '../common/LanInbox';
@@ -1020,6 +1020,88 @@ struct Launcher {
     }
   }
 
+  /**
+   * Rebuilds the shader/pipeline caches on demand.
+   *
+   * This is deliberately manual. Compiling before the game starts keeps the
+   * first minutes clean, but doing it automatically meant the plan's mtime was
+   * rewritten on every launch, so every launch looked stale and re-ran the whole
+   * 2100-item pass. A warm cache needs no maintenance: the PSO cache on disk is
+   * reused until the engine, the plan or the mods change.
+   */
+  private async rewarmShaders(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    const inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      return;
+    }
+    this.saveEdits();
+    this.startBusy('预热着色器', '检查游戏环境…');
+    const res = await prepareLaunch(
+      inst,
+      (msg: string) => { this.progressDetail = msg; },
+      (info: ProgressInfo) => { this.setProgress(info); }
+    );
+    if (!res.ok || res.pckPath.length === 0) {
+      this.endBusy();
+      this.statusTip = '游戏本体不可用，无法预热';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const runtimeChannel: string = loadLauncherSettings().runtimeChannel;
+    const runtimeBundle: string = channelBundle(runtimeChannel);
+    const instanceRoot: string = instanceDir(inst.id);
+    // Drop the stamp and the pipeline caches first: a warm stamp is permanent
+    // otherwise, so this is what makes the pass actually recompile.
+    clearWarmupCaches();
+    const stampBefore: number = userFileMtime('vulkan/hsl_warmup.stamp');
+    writeUserFile('hsl_warmup_only.on', '1');
+    try {
+      this.setProgress({ phase: '预热着色器', detail: '正在编译并缓存着色器…', percent: 8 });
+      await ctx.startAbility({
+        bundleName: runtimeBundle,
+        abilityName: 'GameAbility',
+        parameters: {
+          instanceId: inst.id,
+          pckPath: res.pckPath,
+          modsDir: instanceRoot + '/mods',
+          saveDir: globalUserDataDir(),
+          logDir: instanceRoot + '/logs',
+          channel: runtimeChannel,
+          mpHost: inst.mpHost.trim(),
+          windowMode: inst.windowMode,
+          resWidth: inst.resWidth,
+          resHeight: inst.resHeight,
+          renderScale: inst.renderScale,
+          keepScreenOn: inst.keepScreenOn
+        }
+      });
+      const deadline: number = Date.now() + 10 * 60 * 1000;
+      let done: boolean = false;
+      while (Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(() => resolve(), 2000));
+        if (userFileMtime('vulkan/hsl_warmup.stamp') > stampBefore) {
+          done = true;
+          break;
+        }
+      }
+      // The pass flushes the pipeline cache and then kills its own process.
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), 32000));
+      this.statusTip = done ? '着色器缓存已重建' : '预热超时，请重试';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 're-warm failed: %{public}s', JSON.stringify(e));
+      this.statusTip = '预热失败';
+    } finally {
+      removeUserFile('hsl_warmup_only.on');
+      this.endBusy();
+      this.refresh();
+    }
+  }
+
   private async launchGame(): Promise<void> {
     if (this.busy) {
       return;
@@ -1055,54 +1137,6 @@ struct Launcher {
       const runtimeChannel: string = loadLauncherSettings().runtimeChannel;
       const runtimeBundle: string = channelBundle(runtimeChannel);
       const instanceRoot: string = instanceDir(inst.id);
-      // ---- phase 1: warm the shader caches BEFORE the game starts ----------
-      //
-      // Compiling while the game boots makes the first minutes both slow and
-      // polluted (a 1279 ms loading-screen frame, then first-use pipeline waits
-      // once play begins). The warm-up autoload stamps the caches and quits as
-      // soon as it is told to, so this pass never reaches the game itself.
-      if (warmupPassNeeded()) {
-        const stampBefore: number = userFileMtime('vulkan/hsl_warmup.stamp');
-        const planM: number = userFileMtime('hsl_warmup_plan.json');
-        writeUserFile('hsl_warmup_only.on', '1');
-        this.setProgress({ phase: '预热着色器', detail: '正在编译并缓存着色器…', percent: 8 });
-        try {
-          await ctx.startAbility({
-            bundleName: runtimeBundle,
-            abilityName: 'GameAbility',
-            parameters: {
-              instanceId: inst.id,
-              pckPath: res.pckPath,
-              modsDir: instanceRoot + '/mods',
-              saveDir: globalUserDataDir(),
-              logDir: instanceRoot + '/logs',
-              channel: runtimeChannel,
-              mpHost: inst.mpHost.trim(),
-              windowMode: inst.windowMode,
-              resWidth: inst.resWidth,
-              resHeight: inst.resHeight,
-              renderScale: inst.renderScale,
-              keepScreenOn: inst.keepScreenOn
-            }
-          });
-          const deadline: number = Date.now() + 8 * 60 * 1000;
-          while (Date.now() < deadline) {
-            await new Promise<void>((resolve) => setTimeout(() => resolve(), 2000));
-            const now: number = userFileMtime('vulkan/hsl_warmup.stamp');
-            if (now > stampBefore && now >= planM) {
-              break;
-            }
-          }
-          // The warm-up pass flushes the pipeline cache and then kills its own
-          // process (see hsl_warmup.gd); wait past that grace period so the
-          // bundle is free before the real launch.
-          await new Promise<void>((resolve) => setTimeout(() => resolve(), 30000));
-        } catch (e) {
-          hilog.warn(DOMAIN, TAG, 'warm-up pass failed: %{public}s', JSON.stringify(e));
-        } finally {
-          removeUserFile('hsl_warmup_only.on');
-        }
-      }
       await ctx.startAbility({
         bundleName: runtimeBundle,
         abilityName: 'GameAbility',
@@ -1968,6 +2002,16 @@ struct Launcher {
                   this.cacheSynced ? this.theme.okSoft : this.theme.bgInput
                 )
               }
+              Button('重置着色器缓存', { type: ButtonType.Normal })
+                .height(26)
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontColor(this.theme.onAccentSoft)
+                .backgroundColor(this.theme.accentSoft)
+                .padding({ left: 10, right: 10 })
+                .margin({ left: 6 })
+                .enabled(!this.busy)
+                .onClick(() => { this.rewarmShaders(); })
             }
             .width('100%')
           }

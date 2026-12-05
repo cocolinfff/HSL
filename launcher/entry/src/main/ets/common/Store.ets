@@ -594,15 +594,22 @@ export function removeUserFile(name: string): void {
 }
 
 /**
- * True when the shader caches must be rebuilt before the game is started:
- * either there is no stamp, or the plan changed after it was written.
+ * Deletes the warm-up stamp and every pipeline cache, so the next warm-up pass
+ * really recompiles. This is the ONLY thing that rebuilds the caches now: a
+ * warm stamp is otherwise permanent (see STAMP_GATED_KEYS in hsl_warmup.gd).
  */
-export function warmupPassNeeded(): boolean {
-  const stamp: number = userFileMtime('vulkan/hsl_warmup.stamp');
-  if (stamp === 0) {
-    return true;
+export function clearWarmupCaches(): void {
+  const dir: string = globalUserDataDir() + '/vulkan';
+  try {
+    const names: string[] = fs.listFileSync(dir);
+    for (const n of names) {
+      if (n === 'hsl_warmup.stamp' || n.startsWith('pipelines')) {
+        fs.unlinkSync(dir + '/' + n);
+      }
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'clearWarmupCaches: %{public}s', JSON.stringify(e));
   }
-  return userFileMtime('hsl_warmup_plan.json') > stamp;
 }
 
 export function resolveLogFile(name: string): string {
@@ -887,13 +894,51 @@ export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0,
 
 const WARMUP_PLAN: string = 'hsl_warmup_plan.json';
 
-/** Copies one packaged rawfile into `user://` and returns its byte length. */
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Copies one packaged rawfile into `user://` and returns its byte length.
+ *
+ * A byte-identical destination is left alone. The warm-up plan is compared by
+ * mtime against the warm-up stamp (warmupPassNeeded()), so rewriting the same
+ * plan on every launch made every launch look like a plan change -- which
+ * re-ran the whole 2100-item pre-flight (minutes) every single time.
+ */
 function writeRawFile(resMgr: resourceManager.ResourceManager, name: string,
   userDataDir: string): number {
   const content: Uint8Array = resMgr.getRawFileContentSync(name);
   if (content === undefined || content.length === 0) {
     hilog.warn(DOMAIN, TAG, 'rawfile missing: %{public}s', name);
     return -1;
+  }
+  const dest: string = userDataDir + '/' + name;
+  if (exists(dest)) {
+    try {
+      if (fs.statSync(dest).size === content.length) {
+        const rbuf: ArrayBuffer = new ArrayBuffer(content.length);
+        const rf: fs.File = fs.openSync(dest, fs.OpenMode.READ_ONLY);
+        try {
+          fs.readSync(rf.fd, rbuf);
+        } finally {
+          fs.closeSync(rf.fd);
+        }
+        if (sameBytes(new Uint8Array(rbuf), content)) {
+          return content.length;
+        }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'rawfile compare %{public}s: %{public}s', name, JSON.stringify(e));
+    }
   }
   const buf: ArrayBuffer = new ArrayBuffer(content.length);
   new Uint8Array(buf).set(content);

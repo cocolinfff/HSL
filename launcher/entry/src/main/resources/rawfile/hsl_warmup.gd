@@ -45,6 +45,8 @@ extends Node
 const PLAN_PATH := "user://hsl_warmup_plan.json"
 const PLAN_PATH_FALLBACK := "res://hsl_warmup_plan.json"
 const STAMP_PATH := "user://vulkan/hsl_warmup.stamp"
+## The only stamp fields that may invalidate a warm cache on their own.
+const STAMP_GATED_KEYS := ["engine"]
 const CACHE_DIR := "user://vulkan"
 const STAMP_VERSION := "5"
 const CFG_PATH := "user://hsl_warmup_cfg.json"
@@ -61,6 +63,8 @@ const MAX_SCAN_DIRS := 4096
 const MIN_CACHE_BYTES := 200000
 
 const OVERLAY_LAYER := 128
+## Pre-flight stand-in background; also the window clear colour for that pass.
+const BACKDROP_COLOR := Color(0.043, 0.047, 0.063)
 const WARMUP_LAYER := -128
 
 # Part B
@@ -93,6 +97,7 @@ const PHASE_CANVAS := "全着色器兜底网"
 const PHASE_SCENES := "真实场景管线编译"
 const PHASE_OFFSCREEN := "离屏与 3D 后处理"
 
+var _preflight := false   # the launcher asked for a warm-up-only pass
 var _overlay_layer: CanvasLayer = null
 var _overlay_root: Control = null
 var _warmup_layer: CanvasLayer = null
@@ -169,6 +174,11 @@ func _ready() -> void:
 		print("[HslWarmup] disabled by HSL_VULKAN_WARMUP")
 		queue_free()
 		return
+
+	_preflight = FileAccess.file_exists(WARMUP_ONLY)
+	if _preflight:
+		# The pre-flight pass owns the screen: nothing of the game should show.
+		RenderingServer.set_default_clear_color(BACKDROP_COLOR)
 
 	_started_ms = Time.get_ticks_msec()
 	_white = _make_white_texture()
@@ -728,7 +738,18 @@ func _is_warm(shader_sig: String) -> bool:
 		return false
 
 	var want := _stamp_dict(shader_sig)
-	for key in want.keys():
+	# Which stamp fields still decide whether the caches are usable.
+	#
+	# Deliberately narrow. The stamp also records the plan hash, the shader scan
+	# and the mod asset signature, and those used to invalidate it -- so any
+	# content change (a new card, a mod update, a regenerated plan) silently
+	# triggered a full 2100-item rebuild on the next launch. Compiling once has
+	# to mean once: only the engine identity gates it, because a different binary
+	# invalidates the pipeline cache by construction. Everything else is rebuilt
+	# only when the player resets it from the launcher.
+	for key in STAMP_GATED_KEYS:
+		if not want.has(key):
+			continue
 		if not parsed.has(key):
 			return false
 		if not _same_value(parsed[key], want[key]):
@@ -1374,6 +1395,17 @@ func _build_overlay() -> void:
 	_overlay_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_overlay_layer.add_child(_overlay_root)
 
+	if _preflight:
+		# Cover the whole window so the game's own menu never shows through.
+		# The warm-up items live on WARMUP_LAYER (-128) and are still drawn and
+		# still build their pipelines; they just end up underneath this rect.
+		var backdrop := ColorRect.new()
+		backdrop.name = "HslWarmupBackdrop"
+		backdrop.color = BACKDROP_COLOR
+		backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+		backdrop.mouse_filter = Control.MOUSE_FILTER_STOP
+		_overlay_root.add_child(backdrop)
+
 	var panel := PanelContainer.new()
 	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.anchor_left = 0.5
@@ -1382,10 +1414,16 @@ func _build_overlay() -> void:
 	panel.anchor_bottom = 1.0
 	panel.offset_left = -380.0
 	panel.offset_right = 380.0
-	panel.offset_top = -186.0
-	panel.offset_bottom = -40.0
-	panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	if _preflight:
+		panel.anchor_top = 0.5
+		panel.anchor_bottom = 0.5
+		panel.offset_top = -95.0
+		panel.offset_bottom = 95.0
+		panel.grow_vertical = Control.GROW_DIRECTION_BOTH
+	else:
+		panel.offset_top = -186.0
+		panel.offset_bottom = -40.0
+		panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	panel.add_theme_stylebox_override("panel", _card_style())
 	_overlay_root.add_child(panel)
 
@@ -1395,7 +1433,7 @@ func _build_overlay() -> void:
 	panel.add_child(box)
 
 	var title := Label.new()
-	title.text = "正在编译着色器"
+	title.text = "首次启动：正在编译着色器" if _preflight else "正在编译着色器"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.add_theme_font_size_override("font_size", 22)
 	title.add_theme_color_override("font_color", Color(1, 1, 1, 0.96))
