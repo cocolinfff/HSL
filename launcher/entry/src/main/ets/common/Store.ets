@@ -35,7 +35,7 @@ export interface InstanceMeta {
   windowMode: string; // 'fullscreen' | 'windowed' | 'borderless'
   resWidth: number;   // 0 = auto (follow window)
   resHeight: number;  // 0 = auto (follow window)
-  particleDensity?: string; // 'full' | 'light' | 'minimal' | 'off' (cosmetic; default 'minimal')
+  particleDensity?: string; // 'full' | 'simple' | 'none' (cosmetic; default 'none')
   fastMode?: string;       // 'normal' | 'fast' | 'instant' (game's own animation speed)
   keepScreenOn: boolean;
   mpHost: string;
@@ -91,6 +91,11 @@ export interface LauncherSettings {
   // Experimental: also warm MOD shaders by mounting mods during the overlay.
   // Honoured only on CoreCLR with at least one enabled mod (see prepareLaunch).
   modWarmupEnabled: boolean;
+  // Built-in helpers are not user mods: they are launcher options.
+  // Performance tuning (GcTune + VfxPrewarm) is on by default; the diagnostic
+  // probe writes a log every frame, so it is off unless asked for.
+  perfTuningEnabled: boolean;
+  probeEnabled: boolean;
 }
 
 const TAG: string = 'HSLStore';
@@ -507,7 +512,9 @@ export function defaultLauncherSettings(): LauncherSettings {
     uiAnimations: true,
     runtimeChannel: 'aot',
     activeSaveSlot: 1,
-    modWarmupEnabled: false
+    modWarmupEnabled: false,
+    perfTuningEnabled: true,
+    probeEnabled: false
   };
 }
 
@@ -537,7 +544,13 @@ export function loadLauncherSettings(): LauncherSettings {
       activeSaveSlot: typeof parsed.activeSaveSlot === 'number' ? parsed.activeSaveSlot : def.activeSaveSlot,
       modWarmupEnabled: typeof parsed.modWarmupEnabled === 'boolean'
         ? parsed.modWarmupEnabled
-        : def.modWarmupEnabled
+        : def.modWarmupEnabled,
+      perfTuningEnabled: typeof parsed.perfTuningEnabled === 'boolean'
+        ? parsed.perfTuningEnabled
+        : def.perfTuningEnabled,
+      probeEnabled: typeof parsed.probeEnabled === 'boolean'
+        ? parsed.probeEnabled
+        : def.probeEnabled
     };
   } catch (e) {
     return def;
@@ -733,7 +746,7 @@ function insertIntoCfg(raw: string, section: string, line: string): string {
  *
  * Existing sections and keys are preserved; a key is only added when missing.
  */
-export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0, cheapNoise: boolean = false, noTurbulence: boolean = false): boolean {
+export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0, cheapNoise: boolean = false, noTurbulence: boolean = false, particlesDisabled: boolean = false): boolean {
   if (pckPath.length === 0) {
     return false;
   }
@@ -781,6 +794,18 @@ export function ensurePckOverrideCfg(pckPath: string, renderScale: number = 1.0,
       const next: string = raw.replace(new RegExp(CFG_CHEAP_NOISE_KEY + '=[^\n]*'), cheapLine);
       if (next !== raw) {
         raw = next;
+        changed = true;
+      }
+    }
+    const disabledKey: string = 'particles/disabled';
+    const disabledLine: string = disabledKey + '=' + (particlesDisabled ? 'true' : 'false');
+    if (raw.indexOf(disabledKey) < 0) {
+      raw = insertIntoCfg(raw, CFG_RENDERING, disabledLine);
+      changed = true;
+    } else {
+      const nextD: string = raw.replace(new RegExp(disabledKey + '=[^\n]*'), disabledLine);
+      if (nextD !== raw) {
+        raw = nextD;
         changed = true;
       }
     }
@@ -946,7 +971,11 @@ export function ensureParticlesScript(userDataDir: string, mode: string): boolea
   if (userDataDir.length === 0 || RES_MGR === undefined) {
     return false;
   }
-  const want: string = (mode === 'full' || mode === 'off') ? mode : 'light';
+  // full -> untouched, simple -> the minimal budget in hsl_particles.gd (0.15
+  // amount, 20 fps, decorative emitters hidden), none -> 'off' hides everything.
+  // 'none' is additionally removed at the pipeline level by the engine switch,
+  // so not even a particle shader is compiled.
+  const want: string = (mode === 'full' || mode === 'none') ? (mode === 'none' ? 'off' : 'full') : 'minimal';
   try {
     mkdirp(userDataDir);
     const bytes: number = writeRawFile(RES_MGR, PARTICLES_SCRIPT, userDataDir);
@@ -1469,10 +1498,14 @@ export function listInstances(): InstanceMeta[] {
       if (typeof parsed.resHeight !== 'number') {
         parsed.resHeight = 0;
       }
-      if (typeof parsed.particleDensity !== 'string' ||
-          (parsed.particleDensity !== 'full' && parsed.particleDensity !== 'light' &&
-           parsed.particleDensity !== 'minimal' && parsed.particleDensity !== 'off')) {
-        parsed.particleDensity = 'minimal';
+      if (typeof parsed.particleDensity !== 'string') {
+        parsed.particleDensity = 'none';
+      }
+      // The product default is "no particles", so every legacy value (light /
+      // minimal / off) migrates to 'none'. A user who wants effects picks
+      // 精简 or 完全 in the launcher; nothing silently keeps the old tuning.
+      if (parsed.particleDensity !== 'full' && parsed.particleDensity !== 'simple') {
+        parsed.particleDensity = 'none';
       }
       if (typeof parsed.fastMode !== 'string' ||
           (parsed.fastMode !== 'normal' && parsed.fastMode !== 'fast' &&
@@ -1529,7 +1562,7 @@ export function createInstance(name: string, versionId: string, renderScale: num
     resHeight: 0,
     // Tuned baseline: fast animation + minimal particles. Every optimisation
     // in docs/hitch-plan.md is measured under this preset.
-    particleDensity: 'minimal',
+    particleDensity: 'none',
     fastMode: 'fast',
     keepScreenOn: true,
     mpHost: '',
@@ -1802,6 +1835,32 @@ function collectModEntries(dir: string, enabled: boolean, out: ModEntry[]): void
       kind: kind
     });
   }
+}
+
+/**
+ * The mods the launcher itself installs are options, not user mods: they are
+ * hidden from the mod list and driven by two settings.
+ *
+ *   performance tuning -> HslGcTune (drops the game's forced GC.Collect) and
+ *                         HslVfxPrewarm (pays first-use VFX cost on idle frames)
+ *   diagnostic probe   -> HslPerfProbe (per-frame Stopwatch + GC counters; the
+ *                         engine tracer measured it inside `pf_signal`, which is
+ *                         18% of the slowest 1% of frames, so it is opt-in)
+ */
+export const BUILTIN_MOD_KEYS: string[] = ['HslGcTune', 'HslVfxPrewarm', 'HslPerfProbe'];
+
+export function applyBuiltinMods(instanceId: string, perfTuning: boolean, probe: boolean): void {
+  const want: Map<string, boolean> = new Map<string, boolean>();
+  want.set('HslGcTune', perfTuning);
+  want.set('HslVfxPrewarm', perfTuning);
+  want.set('HslPerfProbe', probe);
+  BUILTIN_MOD_KEYS.forEach((key: string) => {
+    try {
+      setModEnabled(instanceId, key, want.get(key) === true);
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'builtin mod %{public}s: %{public}s', key, JSON.stringify(e));
+    }
+  });
 }
 
 // Moves a mod between mods/ (enabled) and mods-disabled/ (disabled). The
@@ -2118,9 +2177,14 @@ export async function prepareLaunch(instance: InstanceMeta,
       }
     }
     ensureWarmupScript(userData, effectiveModWarmup);
-    ensureParticlesScript(userData, instance.particleDensity ?? 'minimal');
-    const particleMode: string = instance.particleDensity ?? 'minimal';
-    ensurePckOverrideCfg(pckPath, instance.renderScale, particleMode === 'light', particleMode === 'minimal');
+    const particleMode: string = instance.particleDensity ?? 'none';
+    ensureParticlesScript(userData, particleMode);
+    // simple = the union of the old light and minimal presets (cheap noise AND no
+    // turbulence); none additionally removes particles at the pipeline level.
+    ensurePckOverrideCfg(pckPath, instance.renderScale,
+      particleMode === 'simple' || particleMode === 'none',
+      particleMode === 'simple' || particleMode === 'none',
+      particleMode === 'none');
     seedVulkanPsoCache(userData);
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);
@@ -2129,6 +2193,9 @@ export async function prepareLaunch(instance: InstanceMeta,
     ensureFastInstantMarker(userData, (instance.fastMode ?? 'fast') === 'instant');
     ensureVfxPrewarm(userData);
     ensureGcTune(userData);
+    // Built-in helpers are options: keep the mods/ directory in sync with them.
+    applyBuiltinMods(instance.id, settings.perfTuningEnabled !== false,
+      settings.probeEnabled === true);
   };
 
   // Step 1: the shared Download/HSL copy - the only path the runtime bundle can

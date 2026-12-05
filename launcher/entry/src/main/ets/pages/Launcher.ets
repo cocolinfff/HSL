@@ -20,7 +20,7 @@ import {
   isVersionReady, isInstanceCacheSynced, filesDir,
   ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
   instanceDir, inboxDir, instanceModsDir, modsOffDirFor, publicPckSize,
-  resolveLogFile, loadLauncherSettings, saveLauncherSettings
+  resolveLogFile, loadLauncherSettings, saveLauncherSettings, BUILTIN_MOD_KEYS
 } from '../common/Store';
 import { settingsFiles } from '../common/Console';
 import { LanInbox } from '../common/LanInbox';
@@ -71,11 +71,13 @@ const FAST_MODES: SegmentedOption[] = [
   { id: 'instant', label: '瞬间' }
 ];
 
+// Three presets only: "simple" is the union of the old light+minimal tuning,
+// "none" also removes particles at the pipeline level (engine switch), so no
+// particle shader is ever compiled.
 const PARTICLE_MODES: SegmentedOption[] = [
-  { id: 'full', label: '完整' },
-  { id: 'light', label: '轻量' },
-  { id: 'minimal', label: '极简' },
-  { id: 'off', label: '关闭' }
+  { id: 'full', label: '完全' },
+  { id: 'simple', label: '精简' },
+  { id: 'none', label: '无' }
 ];
 
 const RES_OPTIONS: ResolutionOption[] = [
@@ -129,7 +131,9 @@ struct Launcher {
   @State editVersionId: string = '';
   @State editScale: number = 0.75;
   @State editWindowMode: string = 'fullscreen';
-  @State editParticleDensity: string = 'light';
+  @State editParticleDensity: string = 'none';
+  @State editPerfTuning: boolean = true;
+  @State editProbe: boolean = false;
   @State editFastMode: string = 'normal';
   @State editResWidth: number = 0;
   @State editResHeight: number = 0;
@@ -434,6 +438,8 @@ struct Launcher {
 
   private refresh(): void {
     this.settings = loadLauncherSettings();
+    this.editPerfTuning = this.settings.perfTuningEnabled !== false;
+    this.editProbe = this.settings.probeEnabled === true;
     this.theme = getThemePalette(this.settings.uiTheme);
     this.radius = getRadiusTokens(this.settings.uiRadius);
     this.animOn = this.settings.uiAnimations;
@@ -631,15 +637,12 @@ struct Launcher {
 
   private particleLabel(mode: string): string {
     if (mode === 'full') {
-      return '完整';
+      return '完全';
     }
-    if (mode === 'off') {
-      return '关闭';
+    if (mode === 'simple') {
+      return '精简';
     }
-    if (mode === 'minimal') {
-      return '极简';
-    }
-    return '轻量';
+    return '无';
   }
 
   private windowModeLabel(mode: string): string {
@@ -1106,7 +1109,7 @@ struct Launcher {
     this.editVersionId = inst.versionId;
     this.editScale = inst.renderScale;
     this.editWindowMode = inst.windowMode;
-    this.editParticleDensity = inst.particleDensity ?? 'light';
+    this.editParticleDensity = inst.particleDensity ?? 'none';
     this.editFastMode = inst.fastMode ?? 'normal';
     if (force || inst.resWidth !== this.baseResW || inst.resHeight !== this.baseResH) {
       this.editResWidth = inst.resWidth;
@@ -1137,10 +1140,26 @@ struct Launcher {
         enabled++;
       }
     }
-    this.modTotalCount = entries.length;
-    this.modEnabledCount = enabled;
-    this.modEntries = entries;
+    // The launcher's own helpers (GcTune / VfxPrewarm / PerfProbe) are exposed as
+    // toggles in 启动配置, so they must not also appear as user mods.
+    const visible: ModEntry[] = entries.filter((m: ModEntry) =>
+      BUILTIN_MOD_KEYS.indexOf(m.fileName) < 0);
+    this.modTotalCount = visible.length;
+    this.modEntries = visible;
     this.modsSig = this.modsSignature(inst.id);
+  }
+
+  /** Persist one launcher-level flag (built-in helper switches live here). */
+  private saveSettingsFlag(key: string, value: boolean, note: string): void {
+    const next: LauncherSettings = loadLauncherSettings();
+    if (key === 'perfTuningEnabled') {
+      next.perfTuningEnabled = value;
+    } else if (key === 'probeEnabled') {
+      next.probeEnabled = value;
+    }
+    saveLauncherSettings(next);
+    this.settings = next;
+    this.statusTip = note;
   }
 
   private scaleHint(scale: number): string {
@@ -1788,6 +1807,56 @@ struct Launcher {
                 .onChange((on: boolean) => {
                   this.editKeepScreenOn = on;
                   this.saveEdits(on ? '已开启屏幕常亮' : '已关闭屏幕常亮');
+                })
+            }
+            .width('100%')
+
+            Divider().color(this.theme.border).strokeWidth(1)
+
+            Row() {
+              Column({ space: 2 }) {
+                Text('性能优化')
+                  .fontSize(13)
+                  .fontColor(this.theme.fg)
+                  .fontWeight(FontWeight.Medium)
+                Text('内置：去掉游戏强制的 GC.Collect，并在空闲帧预热 VFX（默认开启）')
+                  .fontSize(11)
+                  .fontColor(this.theme.dim)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.editPerfTuning })
+                .selectedColor(this.theme.accent)
+                .onChange((on: boolean) => {
+                  this.editPerfTuning = on;
+                  this.saveSettingsFlag('perfTuningEnabled', on,
+                    on ? '已开启性能优化' : '已关闭性能优化');
+                })
+            }
+            .width('100%')
+
+            Divider().color(this.theme.border).strokeWidth(1)
+
+            Row() {
+              Column({ space: 2 }) {
+                Text('诊断探针')
+                  .fontSize(13)
+                  .fontColor(this.theme.fg)
+                  .fontWeight(FontWeight.Medium)
+                Text('内置：逐帧记录帧时/GC/分配（默认关闭，开启会增加每帧开销）')
+                  .fontSize(11)
+                  .fontColor(this.theme.dim)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.editProbe })
+                .selectedColor(this.theme.accent)
+                .onChange((on: boolean) => {
+                  this.editProbe = on;
+                  this.saveSettingsFlag('probeEnabled', on,
+                    on ? '已开启诊断探针' : '已关闭诊断探针');
                 })
             }
             .width('100%')
