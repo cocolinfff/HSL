@@ -214,13 +214,20 @@ def ensure_quit_mod(instance: str) -> None:
     print("   [quit mod] pushed to the instance")
 
 
+def crash_size() -> int:
+    try:
+        return int(sh_q(f"wc -c < {FILES}/crash.txt").strip() or 0)
+    except Exception:
+        return 0
+
+
 def cache_stamp() -> str:
     shaders = sh_q(f"ls {USERDATA}/shader_cache 2>/dev/null | wc -l").strip()
     pipe = sh_q(f"ls -l {USERDATA}/vulkan/pipelines*.cache 2>/dev/null | tr -s ' ' | cut -d' ' -f5 | head -1").strip()
     return f"{shaders}/{pipe or 0}"
 
 
-def graceful_stop(timeout_s: int = 60) -> dict:
+def graceful_stop(timeout_s: int = 12) -> dict:
     """Trigger SceneTree::quit() and wait until the caches are on disk.
 
     Waiting for the *process* to disappear is the wrong test: with CoreCLR the
@@ -234,7 +241,7 @@ def graceful_stop(timeout_s: int = 60) -> dict:
     gone = False
     written = False
     while time.time() - t0 < timeout_s:
-        time.sleep(3)
+        time.sleep(2)
         gone = not sh_q(f"pidof {BUNDLE}").strip()
         if cache_stamp() != before:
             written = True
@@ -247,7 +254,16 @@ def graceful_stop(timeout_s: int = 60) -> dict:
     sh_q(f"rm -f {USERDATA}/hsl_quit.on")
     shaders = sh_q(f"ls {USERDATA}/shader_cache 2>/dev/null | wc -l").strip()
     pipe = sh_q(f"ls -l {USERDATA}/vulkan/pipelines*.cache 2>/dev/null | tr -s ' ' | cut -d' ' -f5 | head -1").strip()
-    return {"graceful": bool(gone or written), "process_exited": bool(gone),
+    # A warm cache legitimately does not change when nothing new was compiled, so
+    # "caches changed" alone is the wrong pass condition. The mod's own log is the
+    # evidence that the graceful path was entered at all.
+    quit_log = ""
+    try:
+        quit_log = sh_q(f"tail -c 200 {USERDATA}/hsl_quit.log").strip()
+    except Exception:
+        pass
+    entered = "trigger seen" in quit_log
+    return {"graceful": bool(gone or written or entered), "process_exited": bool(gone),
             "caches_written": bool(written), "quit_seconds": round(dt, 1),
             "caches": f"shader_files={shaders} pso_bytes={pipe or 0}"}
 
@@ -375,6 +391,7 @@ def main() -> int:
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
+    args_t0 = time.time()
     device.ensure_device()
     instance = args.instance or discover_instance()
     print(f"== {args.label}  (preset={args.preset} instance={instance})")
@@ -406,9 +423,11 @@ def main() -> int:
         alive_before = bool(sh_q(f"pidof {BUNDLE}").strip())
     except Exception:
         alive_before = False
+    crash_mid = crash_size()
     end = graceful_stop()
+    crash_on_quit = crash_size() > crash_mid
     print(f"   graceful exit={end['graceful']} in {end['quit_seconds']}s"
-          f"  (alive before stop={alive_before})")
+          f"  (alive before stop={alive_before}, crash on quit={crash_on_quit})")
 
     perf_log = OUT / f"{args.label}.perf.log"
     err_log = OUT / f"{args.label}.stderr.log"
@@ -423,12 +442,7 @@ def main() -> int:
     upd = [int(m.group(1)) for m in UPDATE.finditer(err_text)]
     draw = [int(m.group(1)) for m in DRAW.finditer(err_text)]
     geom = [v for v in draw if v > 0]
-    crash_new = False
-    try:
-        now_sz = int(sh_q(f"wc -c < {FILES}/crash.txt").strip() or 0)
-        crash_new = now_sz > ctx["crash_off"]
-    except Exception:
-        pass
+    crash_new = crash_mid > ctx["crash_off"]      # during the measured window
     alive = alive_before
     measured = sum(w["n"] for w in perf["windows"])
 
@@ -438,6 +452,7 @@ def main() -> int:
         "warm_caches": args.preset != "play" or warm,
         "alive_before_stop": alive,
         "new_crash": crash_new,
+        "crash_on_quit": crash_on_quit,
         # The contract is 60 s of gameplay; at least 20 fps average proves we
         # measured a live session rather than a frozen one.
         "frames_ok": measured >= args.seconds * 20,
