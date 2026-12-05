@@ -557,6 +557,54 @@ export function loadLauncherSettings(): LauncherSettings {
   }
 }
 
+// --- small filesystem helpers for the launcher's pre-flight pass -----------
+export function userFilePath(name: string): string {
+  return globalUserDataDir() + '/' + name;
+}
+
+/** 0 when the file does not exist: callers compare mtimes, so 0 sorts first. */
+export function userFileMtime(name: string): number {
+  const p: string = userFilePath(name);
+  try {
+    if (!exists(p)) {
+      return 0;
+    }
+    // OHOS stat returns seconds; callers only compare values, so multiply for
+    // readability. Any failure sorts as "missing".
+    return Math.round(fs.statSync(p).mtime * 1000);
+  } catch (e) {
+    return 0;
+  }
+}
+
+export function writeUserFile(name: string, text: string): void {
+  mkdirp(globalUserDataDir());
+  writeText(userFilePath(name), text);
+}
+
+export function removeUserFile(name: string): void {
+  const p: string = userFilePath(name);
+  try {
+    if (exists(p)) {
+      fs.unlinkSync(p);
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'removeUserFile %{public}s: %{public}s', p, JSON.stringify(e));
+  }
+}
+
+/**
+ * True when the shader caches must be rebuilt before the game is started:
+ * either there is no stamp, or the plan changed after it was written.
+ */
+export function warmupPassNeeded(): boolean {
+  const stamp: number = userFileMtime('vulkan/hsl_warmup.stamp');
+  if (stamp === 0) {
+    return true;
+  }
+  return userFileMtime('hsl_warmup_plan.json') > stamp;
+}
+
 export function resolveLogFile(name: string): string {
   const inSandbox: string = SANDBOX + '/' + name;
   if (exists(inSandbox)) {

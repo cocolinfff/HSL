@@ -115,7 +115,7 @@ def discover_instance() -> str:
 
 
 def warmup_stamp_present() -> bool:
-    out = sh_q(f"ls {USERDATA}/hsl_warmup.stamp 2>/dev/null").strip()
+    out = sh_q(f"ls {USERDATA}/vulkan/hsl_warmup.stamp 2>/dev/null").strip()
     return bool(out)
 
 

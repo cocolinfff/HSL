@@ -821,11 +821,28 @@ func _build_work() -> void:
 		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d", "mesh_arrays"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(p)})
 
-	# Planned shaders are only reached through scene clones, and a clone
-	# reproduces the one mesh that scene happened to use. The residual misses are
-	# covered by the synthetic matrix above (one `mesh_arrays` draw per blend
-	# mode); a per-shader mesh draw was tried and costs ~2 min of cold warm-up for
-	# formats the game may never use, so it is not worth it.
+	# Every shader/material in the matrix also gets an EXPLICIT draw.
+	#
+	# Scene clones alone were not enough: a clone reproduces only the mesh that
+	# scene happened to use, so shaders that live on cards / relics / VFX never
+	# produced their plain-canvas pipeline. Measured on device (2026-12-06):
+	# the warm-up created 15 distinct graphics pipeline keys, a single 5-minute
+	# session created 33, and 20 of the 22 missing ones were `var=0 vtx=-1` --
+	# the key a plain CanvasItem produces, which the mesh_arrays draw cannot.
+	#
+	# `sprite` covers vtx=-1; `mesh_arrays` keeps the vertex-attribute variant.
+	# 266 entries x 2 kinds is ~180 extra frames of warm-up (~3 s), which is the
+	# loading phase and therefore not part of the gameplay KPI.
+	for res in matrix.keys():
+		var kinds: Array = ["sprite", "mesh_arrays"]
+		var meta = matrix[res]
+		if typeof(meta) == TYPE_DICTIONARY:
+			for k in meta.get("k", []):
+				var ks := String(k)
+				if kinds.find(ks) < 0:
+					kinds.append(ks)
+		for k in kinds:
+			_work.append({"phase": PHASE_CANVAS, "kind": String(k), "shader": String(res)})
 
 	# Mod shaders / materials discovered by the GDPC scanner.
 	if _mod_warmup:
@@ -1533,6 +1550,14 @@ func _write_stamp(shader_sig: String) -> void:
 	f.close()
 
 
+## The launcher writes this for the pre-flight pass: warm the caches, then quit
+## WITHOUT starting the game. "Compile shaders before the game starts" has to be
+## a separate process, because an autoload cannot hold back the main scene.
+const WARMUP_ONLY := "user://hsl_warmup_only.on"
+## ~25 s of frames: one engine pipeline-cache save interval plus margin.
+const WARMUP_ONLY_GRACE_FRAMES := 1500
+
+
 func _finish(shader_sig: String) -> void:
 	if _finished_a:
 		return
@@ -1548,6 +1573,21 @@ func _finish(shader_sig: String) -> void:
 	_log_pso_cache("part A end")
 
 	_write_stamp(shader_sig)
+	if FileAccess.file_exists(WARMUP_ONLY):
+		print("[HslWarmup] warmup-only pass complete; quitting before the game starts")
+		# Give the engine one periodic pipeline-cache save (20 s in
+		# rendering_device.cpp) so the last batch of pipelines is on disk, then
+		# end the process for real. get_tree().quit() alone is not enough: the
+		# CoreCLR shutdown path is known to stall, which would leave this throw-
+		# away process holding the bundle so the real launch just re-focuses it.
+		for i in WARMUP_ONLY_GRACE_FRAMES:
+			if not is_inside_tree():
+				return
+			await get_tree().process_frame
+		print("[HslWarmup] warmup-only: exiting the process")
+		if is_inside_tree():
+			get_tree().quit()
+		OS.kill(OS.get_process_id())
 	_log_pso_cache("after stamp")
 	var elapsed := Time.get_ticks_msec() - _started_ms
 	print("[HslWarmup] complete: %d/%d drawn, %d skipped (%d ms)" % [_drawn, _total, _skipped, elapsed])
