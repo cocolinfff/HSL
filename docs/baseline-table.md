@@ -35,6 +35,38 @@
 - `ac-no-vsync`：关掉 vsync 等待，预期会改变 `tail`/`vsyncwait`，但也会改变呈现节奏（可能撕裂/掉帧），必须看 `o33/o50` 而不是只看 `avg`。
 - `ac-notracer`：判断引擎追踪器自身开销（用 C# 探针 `user://hsl_perf_probe.log` 的 HEARTBEAT 作为独立帧时来源，因为追踪器关掉后没有 `WINDOW`）。
 
+## 已落地的优化：canvas 重绘合并（引擎 `77160ea`）
+
+同 seed（424242）、同为 60 s 窗口：
+
+| 指标 | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| `avg` | 14.87 ms | **12.96 ms** | −13% |
+| `>33 ms` | 6.6% | **2.7%** | −59% |
+| `>50 ms` | 4.29% | **1.3%** | −70% |
+| `mqflush` | 4.08 | **2.50** | −39% |
+| `scene` | 6.88 | **4.55** | −34% |
+| `MQTOP SpineMesh2D::` | 74,321 次 / 1094 ms | **0**（从报表消失） | — |
+
+尾部结构随之变化：`scene` 63%→25%、`mqflush` 45%→27%、`scriptframe` 35%→58%（成为新的主要矛盾）。
+证明该热点的重绘请求来自**原生侧**（`mods/hsl-redrawcount` 的 Harmony 计数补丁拦截到 0 次托管 `QueueRedraw`），所以只能改引擎。
+
+## 尝试并否决：续体泵时间预算（`hsl_pumpbudget`，未保留）
+
+`GodotSynchronizationContext.ExecutePendingContinuations()` 是无界 `while (TryTake) run(item)`，
+用 Harmony 换成 6 ms 预算后：`≥250 ms` 帧从 2 降到 **0**，但 `avg` 12.96→13.42、`>50 ms` 1.3%→1.67%
+（跨帧摊还的代价），且单条续体本身就有百毫秒级、预算切不开。**结论：不保留。**
+
+慢续体的实名（来自该实验的 `SLOW` 日志）：
+
+```
+174 / 228 / 313 ms  PreloadManager+<LoadActAssets>d__12 / <LoadRoomAssets>d__19::MoveNext
+ 51 / 64 ms         AutoSlay.Helpers.WaitHelper+<Until> / AutoSlayer+<PlayRunAsync>
+```
+
+- 房间/幕资产预载是单个同步 `MoveNext`，属**加载类卡顿**，按产品决定**不处理**。
+- `AutoSlay.*` 是测试机器人自身的开销，会污染尾部读数（真实玩家没有），评估玩家体感时应排除。
+
 ## 已知的、与本表无关的缺陷
 
 - **退出路径崩溃**：`SceneTree.quit()` 之后主线程在 musl 里 SIGSEGV（`addr=0x130`），所以进程可能不退出。PSO 缓存（800 KB）与 `user://shader_cache` 在那之前已落盘，因此上表的"热缓存"前提仍然成立；harness 判"优雅退出"看的是 `hsl_quit.log` 里出现 `trigger seen` + 缓存落盘，不是进程消失。
