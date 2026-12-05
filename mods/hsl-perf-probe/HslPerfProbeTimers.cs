@@ -59,6 +59,12 @@ internal static class HslPerfProbeTimers
             new[] { "Call" }),
         ("MegaCrit.Sts2.Core.Nodes.Combat.NCreatureVisuals",
             new[] { "SetScaleAndHue" }),
+        // First card play of a session costs ~300 ms with no loads, no textures and
+        // no shader wait -> first-call (JIT/lazy init) cost inside the play chain.
+        ("MegaCrit.Sts2.Core.GameActions.PlayCardAction",
+            new[] { "ExecuteAction", "Execute" }),
+        ("MegaCrit.Sts2.Core.GameActions.GameAction",
+            new[] { "Execute" }),
     };
 
     private static readonly StringBuilder Scratch = new StringBuilder(256);

@@ -35,7 +35,7 @@ export interface InstanceMeta {
   windowMode: string; // 'fullscreen' | 'windowed' | 'borderless'
   resWidth: number;   // 0 = auto (follow window)
   resHeight: number;  // 0 = auto (follow window)
-  particleDensity?: string; // 'full' | 'light' | 'minimal' | 'off' (cosmetic; default 'light')
+  particleDensity?: string; // 'full' | 'light' | 'minimal' | 'off' (cosmetic; default 'minimal')
   fastMode?: string;       // 'normal' | 'fast' | 'instant' (game's own animation speed)
   keepScreenOn: boolean;
   mpHost: string;
@@ -1456,12 +1456,12 @@ export function listInstances(): InstanceMeta[] {
       if (typeof parsed.particleDensity !== 'string' ||
           (parsed.particleDensity !== 'full' && parsed.particleDensity !== 'light' &&
            parsed.particleDensity !== 'minimal' && parsed.particleDensity !== 'off')) {
-        parsed.particleDensity = 'light';
+        parsed.particleDensity = 'minimal';
       }
       if (typeof parsed.fastMode !== 'string' ||
           (parsed.fastMode !== 'normal' && parsed.fastMode !== 'fast' &&
            parsed.fastMode !== 'instant')) {
-        parsed.fastMode = 'normal';
+        parsed.fastMode = 'fast';
       }
       if (typeof parsed.keepScreenOn !== 'boolean') {
         parsed.keepScreenOn = true;
@@ -1511,8 +1511,10 @@ export function createInstance(name: string, versionId: string, renderScale: num
     windowMode: 'fullscreen',
     resWidth: 0,
     resHeight: 0,
-    particleDensity: 'light',
-    fastMode: 'normal',
+    // Tuned baseline: fast animation + minimal particles. Every optimisation
+    // in docs/hitch-plan.md is measured under this preset.
+    particleDensity: 'minimal',
+    fastMode: 'fast',
     keepScreenOn: true,
     mpHost: '',
     consoleUnlocked: false,
@@ -2100,15 +2102,15 @@ export async function prepareLaunch(instance: InstanceMeta,
       }
     }
     ensureWarmupScript(userData, effectiveModWarmup);
-    ensureParticlesScript(userData, instance.particleDensity ?? 'light');
-    const particleMode: string = instance.particleDensity ?? 'light';
+    ensureParticlesScript(userData, instance.particleDensity ?? 'minimal');
+    const particleMode: string = instance.particleDensity ?? 'minimal';
     ensurePckOverrideCfg(pckPath, instance.renderScale, particleMode === 'light', particleMode === 'minimal');
     seedVulkanPsoCache(userData);
     writeMpHost(instance.mpHost.trim());
     applyConsole(instance.consoleUnlocked === true);
     applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
-    applyFastMode(instance.fastMode ?? 'normal');
-    ensureFastInstantMarker(userData, (instance.fastMode ?? 'normal') === 'instant');
+    applyFastMode(instance.fastMode ?? 'fast');
+    ensureFastInstantMarker(userData, (instance.fastMode ?? 'fast') === 'instant');
     ensureVfxPrewarm(userData);
   };
 
