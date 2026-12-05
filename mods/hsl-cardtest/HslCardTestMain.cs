@@ -28,6 +28,7 @@ using Godot;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.DevConsole;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
@@ -249,25 +250,26 @@ public static class HslCardTestMain
         }
 
         CardPile? hand = PileType.Hand.GetPile(player);
-        CardModel? card = hand?.Cards.FirstOrDefault(c => c.Id.Entry == id);
+        CardModel? card = hand?.Cards.FirstOrDefault(c => string.Equals(c.Id.Entry, id, StringComparison.OrdinalIgnoreCase));
 
         if (card == null)
         {
-            CardModel? template = ModelDb.AllCards.FirstOrDefault(c => c.Id.Entry == id);
-            if (template == null)
-            {
-                Log.Warn($"[{ModId}] unknown card id {id}");
-                return;
-            }
+            // The game's own console command does the model creation correctly
+            // (CardPileCmd from a cloned ModelDb template throws NullReferenceException
+            // because the clone is not bound to the running combat).
             long t0 = (long)Time.GetTicksUsec();
-            object result = await CardPileCmd.AddGeneratedCardToCombat(template.MutableClone() as CardModel ?? template, PileType.Hand, player);
-            Write($"f={frame} add {id}"); Log.Info($"[{ModId}] f={frame} add {id} -> {result} in {((long)Time.GetTicksUsec() - t0) / 1000.0:0.0} ms");
+            DevConsole console = new DevConsole(true);
+            CmdResult res = console.ProcessCommand($"card {id}");
+            Write($"f={frame} console 'card {id}' -> {res} in {((long)Time.GetTicksUsec() - t0) / 1000.0:0.0} ms");
             hand = PileType.Hand.GetPile(player);
-            card = hand?.Cards.LastOrDefault(c => c.Id.Entry == id);
+            string ids = hand == null ? "null" : string.Join("|", hand.Cards.Select(c => c.Id.Entry));
+            Write($"f={frame} hand now: {ids}");
+            card = hand?.Cards.LastOrDefault(c => string.Equals(c.Id.Entry, id, StringComparison.OrdinalIgnoreCase));
         }
 
         if (card == null)
         {
+            Write($"f={frame} {id} did not land in hand");
             Log.Warn($"[{ModId}] {id} did not land in hand");
             return;
         }
