@@ -392,7 +392,7 @@ void frame_end(uint64_t p_delta_us, uint64_t p_frame_us, uint64_t p_process_us,
 					double(s.win_proc_us) / 1000.0, double(s.win_phys_us) / 1000.0);
 			line = head;
 		}
-		for (const char *name : { "sync", "draw", "present", "vsyncwait", "events", "extframe", "scriptframe", "audioupdate", "tail" }) {
+		for (const char *name : { "sync", "draw", "present", "vsyncwait", "events", "extframe", "scriptframe", "audioupdate", "tail", "scene", "mqflush" }) {
 			std::map<std::string, uint64_t>::const_iterator E = s.win_sec.find(name);
 			if (E == s.win_sec.end()) {
 				continue;
