@@ -40,8 +40,17 @@
 | `vsyncwait` / `tail` | 等待 vsync / 帧尾 | 空闲与帧间空洞 |
 | hitches | `SPIKE` 中 `dt >= --hitch-ms`（默认 250 ms） | 本项目的 KPI |
 
-**判据**：只有 `avg_ms` 或 `hitches` 出现**跨多次运行稳定**的差异才算收益；单次运行的
-±1 ms 视为噪声（这台设备同一配置多次运行 `avg` 波动就有 1–2 ms）。
+**判据以尾部为准**：常态早已达标（avg ~15 ms、>33ms ~7%），玩家能感知的是播放动画/卡牌效果
+的那几帧。所以每次改动先看 `scripts/perf_tail.py --percentile 1`：
+
+```bash
+py -3 scripts/perf_tail.py build/test-runs/<label>.perf.log --frames <lo>..<hi>
+```
+
+它把最慢 1% 的帧按 `dt / cpu / work / wait=`、段合计和首用标记（`INSTANTIATE`/`PROPSET`/
+`PSO`）归因，并给出"我们自己的 CPU 占比 vs 非我方停顿占比"。**均值只作背景**：只有
+尾部（`scriptframe`/`scene`/`mqflush`/`wait=`）出现跨多次运行稳定的下降才算收益；单次
+运行 `avg` 的 ±1 ms 波动是噪声。
 
 ## 3. 用法
 
