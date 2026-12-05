@@ -82,6 +82,7 @@ IMPL = r'''
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 
@@ -126,6 +127,17 @@ struct State {
 	uint64_t win_max_us = 0;
 	uint64_t win_pso = 0;
 	uint64_t win_tex = 0;
+	uint64_t win_prt = 0;
+	uint64_t win_prt_us = 0;
+	uint64_t win_shw = 0;
+	uint64_t win_shw_us = 0;
+	uint64_t win_ld = 0;
+	uint64_t win_ld_us = 0;
+	int win_o16 = 0;
+	int win_o33 = 0;
+	int win_o50 = 0;
+	std::map<std::string, uint64_t> cur_sec;
+	std::map<std::string, uint64_t> win_sec;
 };
 
 State *state() {
@@ -230,6 +242,12 @@ void frame_begin() {
 		return;
 	}
 	s.frame_index++;
+	// Sections are recorded all over the frame, including after frame_end
+	// (vsyncwait, extframe, scriptframe, audio), so the window fold is here.
+	for (const auto &kv : s.cur_sec) {
+		s.win_sec[kv.first] += kv.second;
+	}
+	s.cur_sec.clear();
 	s.pipelines = 0;
 	s.shader_waits = 0;
 	s.shader_wait_us = 0;
@@ -329,16 +347,51 @@ void frame_end(uint64_t p_delta_us, uint64_t p_frame_us, uint64_t p_process_us,
 		write_locked(s, out);
 	}
 
+	s.win_prt += (uint64_t)s.pipelines;
+	s.win_prt_us += s.pipeline_wait_us;
+	s.win_shw += (uint64_t)s.shader_waits;
+	s.win_shw_us += s.shader_wait_us;
+	s.win_ld += (uint64_t)s.loads;
+	s.win_ld_us += s.load_us;
+	if (p_delta_us > 16000) {
+		s.win_o16++;
+	}
+	if (p_delta_us > 33000) {
+		s.win_o33++;
+	}
+	if (p_delta_us > 50000) {
+		s.win_o50++;
+	}
+
 	if (s.win_frames >= 600) {
-		char line[320];
 		double avg = double(s.win_sum_us) / double(s.win_frames) / 1000.0;
-		snprintf(line, sizeof(line),
-				"SUM f=%llu..%llu avg=%.2fms max=%.1fms spikes=%llu pso=%llu tex=%lluB draws=%llu objs=%llu\n",
-				(unsigned long long)(s.frame_index - s.win_frames + 1),
-				(unsigned long long)s.frame_index, avg, double(s.win_max_us) / 1000.0,
-				(unsigned long long)s.win_spikes, (unsigned long long)s.win_pso,
-				(unsigned long long)s.win_tex, (unsigned long long)draws, (unsigned long long)objs);
-		write_locked(s, std::string(line));
+		std::string line;
+		{
+			char head[320];
+			snprintf(head, sizeof(head),
+					"WINDOW f=%llu..%llu n=%llu avg=%.2fms max=%.1fms o16=%d o33=%d o50=%d spikes=%llu "
+					"prt=%llu/%.1fms shw=%llu/%.1fms ld=%llu/%.1fms pso=%llu tex=%lluB",
+					(unsigned long long)(s.frame_index - s.win_frames + 1),
+					(unsigned long long)s.frame_index, (unsigned long long)s.win_frames,
+					avg, double(s.win_max_us) / 1000.0, s.win_o16, s.win_o33, s.win_o50,
+					(unsigned long long)s.win_spikes,
+					(unsigned long long)s.win_prt, double(s.win_prt_us) / 1000.0,
+					(unsigned long long)s.win_shw, double(s.win_shw_us) / 1000.0,
+					(unsigned long long)s.win_ld, double(s.win_ld_us) / 1000.0,
+					(unsigned long long)s.win_pso, (unsigned long long)s.win_tex);
+			line = head;
+		}
+		for (const char *name : { "sync", "draw", "vsyncwait", "events", "extframe", "scriptframe", "audioupdate" }) {
+			std::map<std::string, uint64_t>::const_iterator E = s.win_sec.find(name);
+			if (E == s.win_sec.end()) {
+				continue;
+			}
+			char part[96];
+			snprintf(part, sizeof(part), "  %s=%.1fms", name, double(E->second) / 1000.0);
+			line += part;
+		}
+		line += "\n";
+		write_locked(s, line);
 		s.events.clear();
 		s.win_frames = 0;
 		s.win_spikes = 0;
@@ -346,6 +399,14 @@ void frame_end(uint64_t p_delta_us, uint64_t p_frame_us, uint64_t p_process_us,
 		s.win_max_us = 0;
 		s.win_pso = 0;
 		s.win_tex = 0;
+		s.win_prt = 0;
+		s.win_prt_us = 0;
+		s.win_shw = 0;
+		s.win_shw_us = 0;
+		s.win_ld = 0;
+		s.win_ld_us = 0;
+		s.win_o16 = s.win_o33 = s.win_o50 = 0;
+		s.win_sec.clear();
 	}
 }
 
@@ -355,6 +416,7 @@ void section(const char *p_name, uint64_t p_us) {
 	}
 	State &s = *state();
 	std::lock_guard<std::mutex> lock(s.mutex);
+	s.cur_sec[p_name] += p_us;
 	event_locked(s, "    §%s %.2fms", p_name, double(p_us) / 1000.0);
 }
 
