@@ -250,3 +250,26 @@ SOVEREIGN_BLADE 首次出牌：wait 147.7 → 69.4 ms，该帧 dt 674.8 → 254.
 ```
 
 启动器已默认写入 `draw=1 draw_frames=1`。
+
+## 13. CPU 调度结论（子代理调研 + 三组 A/B 实测）
+
+子代理发现两件关键事实：
+
+1. **QoS "卡死"是我们自己的死锁**：`frame_begin()` 已持 `HSLPerf` 互斥量，我的 QoS 分支里又调
+   `note_event()`（内部再次 `lock_guard` 同一把非递归锁）→ 主线程自锁。改成 `event_locked()`
+   后重测：**进程正常，不再黑屏**。
+2. **落核分布可能读反了**：`c0–c3` 更可能是能效核（14 逻辑核 = 4+8+2 自洽），
+   67% 采样在小核、超大核从未出现；形状符合 EAS"最便宜可容纳核"。
+
+三组 A/B（每组 600 帧窗口，`sched=` 是 `/proc/self/schedstat` 的 runqueue 等待）：
+
+| 配置 | sched ms/帧 | 备注 |
+|---|---|---|
+| 基线 | **4.5** | cpu 9.9 ms/帧 |
+| `hsl/uclamp_min=1024`（`sched_setattr`，无 cap 需求） | 4.0 | 落核分布不变 |
+| `threading/worker_pool/max_threads=6` | 3.9 | 与上者接近 |
+| `hsl/qos_main=true`（修好死锁后重测） | 4.1 | 不再卡死，但无可见收益 |
+
+结论：**调度侧最多只能拿回 ~0.6 ms/帧（13%），且都不改变落核**；主线程 40% 的墙钟花在
+"runnable 但排队"上是这台机器 + 合成器/系统进程竞争的结果，不是我们能通过 API 调好的。
+**下一步重心回到减少 CPU 工作本身**（`scene 7.0`、`mqflush 2.4–3.5`、`draw 5.8`）。
