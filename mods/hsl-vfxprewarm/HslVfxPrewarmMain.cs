@@ -51,9 +51,16 @@ public static class HslVfxPrewarmMain
     private static int _next;
     private static int _interval = 1;
     private static double _budgetMs = 6.0;
+    // draw=true actually renders the node for a few frames: instantiating a scene
+    // creates its materials but NOT its canvas pipelines, and the first draw is
+    // where the driver compiles them (measured: wait=374 ms for 13 pipelines).
+    private static bool _draw;
+    private static int _drawFrames = 2;
     private static long _lastTick;
     private static double _lastDt;
     private static bool _done;
+    private static Node? _pending;
+    private static int _framesLeft;
 
     public static void Initialize()
     {
@@ -108,6 +115,14 @@ public static class HslVfxPrewarmMain
             {
                 _budgetMs = Math.Clamp(bv, 1.0, 40.0);
             }
+            else if (k == "draw")
+            {
+                _draw = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (k == "draw_frames" && int.TryParse(v, out int df))
+            {
+                _drawFrames = Math.Clamp(df, 1, 30);
+            }
         }
         f.Close();
     }
@@ -120,6 +135,19 @@ public static class HslVfxPrewarmMain
             long now = (long)Time.GetTicksUsec();
             _lastDt = (now - _lastTick) / 1000.0;
             _lastTick = now;
+
+            if (_pending != null)
+            {
+                if (--_framesLeft <= 0)
+                {
+                    if (GodotObject.IsInstanceValid(_pending))
+                    {
+                        _pending.QueueFree();
+                    }
+                    _pending = null;
+                }
+                return;
+            }
 
             if (_done)
             {
@@ -196,7 +224,25 @@ public static class HslVfxPrewarmMain
             {
                 PackedScene? packed = ResourceLoader.Load<PackedScene>(path2);
                 Node? node = packed?.Instantiate();
-                node?.Free();
+                if (node != null && _draw && _tree?.CurrentScene != null)
+                {
+                    // Render it, tiny and nearly transparent, on the MAIN viewport (a
+                    // SubViewport would use a different framebuffer format and warm the
+                    // wrong pipelines). 0.01 alpha stays above the 0.007 cull threshold;
+                    // visible=false or a=0 would be culled and warm nothing.
+                    if (node is CanvasItem ci)
+                    {
+                        ci.Modulate = new Color(1, 1, 1, 0.01f);
+                        if (ci is Node2D n2) { n2.Scale = new Vector2(0.001f, 0.001f); }
+                    }
+                    _tree.CurrentScene.AddChild(node);
+                    _pending = node;
+                    _framesLeft = _drawFrames;
+                }
+                else
+                {
+                    node?.Free();
+                }
             }
             catch (Exception e)
             {

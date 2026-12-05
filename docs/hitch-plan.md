@@ -226,3 +226,27 @@ cpu                   14.9 ms/帧    → 11.65 ms/帧
 
 新的 MQTOP 头部变成 `NoiseTexture2D:: 1143.6ms n=17`（一次性噪声纹理生成）与
 `RichTextLabel::AdjustFontSize 120ms n=51`，Spine 已降到 61.5 ms/窗口。
+
+## 12. present 归因（专家 Q2）与"绘制式预热"
+
+四段埋点（`vksubmit` / `vkpresent` / `vkfence` / `vkacquire`，各自墙钟）+ 每帧 `cpu=` 后，
+结论推翻了"present 是元凶"：
+
+```
+f=896  dt=531.8 cpu=106.2  draw=389.7  wait=374.4ms note=13   ← 等 13 条新管线
+f=859  dt=688.4 cpu=237.6  draw=562.8  wait=239.1ms note=6
+f=516  dt=454.1 cpu=281.4  draw=168.6  wait=162.0ms note=3
+```
+
+`vkpresent`/`vksubmit` 全部 <1 ms；长帧里 70–100% 是 **`wait=`（canvas 管线编译等待）**。
+即：阻塞点不是合成器，是"首次绘制要等驱动编译"。
+
+于是把预热从"只实例化"升级为"**真画一帧**"（`draw=1`，主 viewport、`scale=0.001`、
+`modulate.a=0.01` 避开 0.007 剔除阈值、画 1 帧后释放）：
+
+```
+SOVEREIGN_BLADE 首次出牌：wait 147.7 → 69.4 ms，该帧 dt 674.8 → 254.3 ms
+预热期间稳态 avg +1.4 ms（扫完即回落：最后一个窗口 12.94 ms）
+```
+
+启动器已默认写入 `draw=1 draw_frames=1`。

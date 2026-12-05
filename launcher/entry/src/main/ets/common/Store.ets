@@ -917,7 +917,7 @@ function ensureGcTune(userDataDir: string): void {
 function ensureVfxPrewarm(userDataDir: string): void {
   const target: string = userDataDir + '/hsl_vfxprewarm.on';
   try {
-    const want: string = 'interval=1\nbudget_ms=8';
+    const want: string = 'interval=1\nbudget_ms=8\ndraw=1\ndraw_frames=1';
     if (!exists(target) || readText(target).trim() !== want) {
       writeText(target, want + '\n');
     }
