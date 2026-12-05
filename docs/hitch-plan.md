@@ -1,0 +1,86 @@
+# 大卡顿消除计划（目标：对局内没有 ≥250 ms 的帧）
+
+目标明确：**不是把 30 fps 改成 60 fps**，而是消灭"突然卡半秒以上"。稳态 20–25 ms 可以接受。
+
+KPI 与判据（都用自动化探针，无人值守）：
+
+| 项 | 判据 |
+|---|---|
+| 主 KPI | 自动对局中 `dt ≥ 250 ms` 的帧数 = 0；`≥ 500 ms` = 0 |
+| 采样 | `mods/hsl-autoslay`（游戏自带 AutoSlayer，真出牌）+ 引擎追踪器（`user://hsl_perf.on`） |
+| 分类 | `scripts/perf_hitches.py <log> 250`：按主导段落归类，不再靠猜 |
+
+## 1. 当前基线（自动对局 3.5 分钟，极简档）
+
+```
+20 帧 ≥ 250 ms：
+  transition/C# continuations   13 帧   max 1238 ms   sum 6221 ms   ← 主要矛盾
+  unclassified                   6 帧   max 3197 ms   sum 5925 ms   ← 启动/加载
+  first-use particle material    1 帧   max  818 ms   sum  818 ms
+```
+
+逐帧细节（`perf_hitches.py` 输出）：
+
+- `f=427 1238 ms  scriptframe=1226` —— 主菜单 → 开局，**一帧里跑了 1.2 s 的 C# 异步续体**
+- `f=878  768 ms  scriptframe=764` + `INSTANTIATE regent_energy_counter 295` + `…energy_vfx_front 196`
+- `f=243  818 ms  scene=807` + `INSTANTIATE hit_spark 289 / vfx_attack_blunt 288 / big_slash_impact 192`
+- `f=1   3197 ms` 启动（可接受，属加载）
+
+结论：**卡顿的主体是"游戏自己的 C# 工作在一帧里一次做完"**（转场、战斗开场、首次 VFX 实例化），
+不是着色器编译，也不是渲染。粒子编译在极简档已封顶 ~100–300 ms（只贡献 f=243 里的 0.28 s）。
+
+## 2. 分类与对策
+
+### A. 转场（C# 续体泵，13/20 帧，最大 1.2 s）
+
+**成因**：`ScriptServer::frame()` → `Godot.Bridge.ScriptManagerBridge.FrameCallback`，
+一帧内把队列里的 managed 续体全部执行完。主菜单→开局要建 RunState、地图、音频、加载 UI，
+这些 `await` 链在同一帧内连续恢复，于是 1.2 s。
+
+**可行的三条路**（按风险从低到高）：
+
+1. **提前把工作做掉**（不改游戏代码）：在加载界面里预实例化即将用到的界面/资源。
+   我们已有 `HslWarmup`（加载期跑，带预算），可以把"关卡界面 + 常用 VFX"放进它的预算里。
+   转场时这些资源已在 `ResourceCache` 里，续体链的耗时随之下降（需要实测验证）。
+2. **给续体泵限流**：每帧只跑 N ms 的续体，剩下的推到下一帧。
+   语义上安全（这些本来就是异步续体），但实现点在 godotsharp 内部，
+   `FrameCallback` 是 `[UnmanagedCallersOnly]`，Harmony 打不了（实测 SIGABRT）。
+   需要找到它所 drain 的托管队列（`Godot.TaskExtensions` / `GodotSignalAwaiter` 一类），在托管侧限流。
+3. 接受转场停顿（如果有全屏淡入淡出遮挡）。
+
+**下一步**：先用 1（加载期预热目标界面 + VFX）量一次，看 `scriptframe` 是否下降；不降再做 2。
+
+### B. 首次 VFX 实例化（1/20 帧，818 ms）
+
+**成因**：`INSTANTIATE` 三个 VFX 各 ~200–290 ms，全部落在同一帧，因为游戏在出牌/命中时同时生成多个特效；
+每个实例化内部含粒子材质编译（极简档 ~100 ms 级）+ 纹理/节点构建。
+
+**对策**：
+1. 极简档已把编译封顶；剩余是游戏自己的实例化成本。
+2. **提前实例化一次并释放**：在战斗开场（已有发牌动画遮挡）把本场怪物/卡组的 VFX 各实例化一遍，
+   让首次成本落在转场里。需要"卡牌 → VFX 场景"的映射；VFX 是代码生成的（`OnEnqueuePlayVfx`），
+   所以只能按"本局卡池/怪物类型"挑，或直接对当前 act 的 VFX 全量子集预热。
+3. 若映射不可得：退化为"加载期按场景路径预热全部 `res://scenes/vfx/**`"——实测冷扫 463 个场景共 9 s，
+   可以按预算分帧做（每帧 ≤ 4 ms），总代价摊到加载。
+
+### C. 启动（3.2 s）
+
+属加载阶段，不进 KPI（只要没有"进游戏后突然卡"）。若要缩短：加载期预热已经是现状，
+可把 `HslWarmup` 的预算与优先级重排（先界面后 VFX）。
+
+### D. 已被我们消掉的（记录，防止回退）
+
+| 曾经 | 现在 |
+|---|---|
+| 粒子 compute 管线 1.09–1.45 s × 50 条 | trim + 极简档 turbulence 关闭 → ≤300 ms，多数 <10 ms |
+| 每 120 帧 1.3 s（`fixed_fps` 重设触发缓冲重建） | 只在值变化时写 → 0 |
+| canvas 异步/粒子异步/线程编译 | 全部回滚，原因见 `docs/performance.md` §8 |
+
+## 3. 执行顺序
+
+1. **先做 A-1**（加载期预热目标界面 + VFX）——只动 `hsl_warmup.gd` 与预算，风险低，可量化。
+2. 用探针复测：`perf_hitches.py <new log> 250`，看 `transition` 类的 n/max 是否下降。
+3. 若 A-1 不足，再做 **A-2**（托管侧续体限流）：先定位队列实现，再小步改，必须能一键关闭。
+4. **B-2**（战斗开场预热）与 A 并行推进，判据同上。
+
+每一步都必须给出：改动点、开关、`perf_hitches.py` 前后对比、以及"是否能一键回退"。
