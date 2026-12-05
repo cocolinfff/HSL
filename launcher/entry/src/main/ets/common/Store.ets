@@ -898,6 +898,22 @@ export function ensureWarmupScript(userDataDir: string, enableModWarmup?: boolea
  * >=250 ms caused by VFX instantiation went 10/4.6 s (max 818 ms) -> 1/0.29 s.
  * Steady-state frame time is unchanged.
  */
+/**
+ * HslGcTune removes the game's three explicit blocking GC.Collect() calls inside
+ * PreloadManager. Measured: gc2 went from 44->57 (13 collections) to 2->8 in a
+ * comparable session, and the 64-104 ms GC pauses on long frames went to 0.
+ */
+function ensureGcTune(userDataDir: string): void {
+  const target: string = userDataDir + '/hsl_gctune.on';
+  try {
+    if (!exists(target)) {
+      writeText(target, '1');
+    }
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'gctune marker failed: %{public}s', JSON.stringify(e));
+  }
+}
+
 function ensureVfxPrewarm(userDataDir: string): void {
   const target: string = userDataDir + '/hsl_vfxprewarm.on';
   try {
@@ -2112,6 +2128,7 @@ export async function prepareLaunch(instance: InstanceMeta,
     applyFastMode(instance.fastMode ?? 'fast');
     ensureFastInstantMarker(userData, (instance.fastMode ?? 'fast') === 'instant');
     ensureVfxPrewarm(userData);
+    ensureGcTune(userData);
   };
 
   // Step 1: the shared Download/HSL copy - the only path the runtime bundle can

@@ -140,3 +140,32 @@ cpu  14.8 ms/帧（= 墙钟的 90%，说明主要瓶颈是 CPU 而不是等待�
 - 长帧里"cpu≈dt"的那一类，需要在 `mqflush` 之外再补 `RenderingServer::sync`、
   `WorkerThreadPool` 等待、`PhysicsServer` 的埋点，才能定位剩余 400 ms 级 CPU 黑洞；
 - 按专家建议的 `/proc/<tid>/syscall` 看门狗（不用信号）可一次性抓出"阻塞型"长帧的落点。
+
+## 7. 已落地：删掉游戏强制的 `GC.Collect()`（专家 Q3 的根因）
+
+`PreloadManager` 里每个房间/幕/存档预载结束都会调一次零参 `GC.Collect()`
+（阻塞、全堆、通常压缩），实测 4 MB/s 的分配率却出现 13 次 Gen2、单次 64–104 ms。
+
+`mods/hsl-gctune`（Harmony transpiler，从 `PreloadManager` 的编译器状态机里删掉
+`call void System.GC::Collect()`）：
+
+```
+user://hsl_gctune.log  →  "armed: removed 3 GC.Collect() call(s) from PreloadManager"
+gc2:   44→57（13 次）  →  2→8（6 次，同长度会话）
+长帧 pause_frame_ms:   64–104 ms  →  多数为 0（最大值降到 88 ms，且只剩 1 次）
+```
+
+启动器已默认写入 `user://hsl_gctune.on`，所以这项默认生效。
+
+## 8. 两个子代理的结论（已并入计划）
+
+- **Q1**：那 12 条 key 其实是**12 个不同 shader 的首条管线**，收敛 PipelineKey 收益≈0
+  （fb 分裂只值 2.2%）；82% 的时间在"第一条管线"（50–175 ms）。方向改为**转场预热**或
+  把管线创建彻底移出主线程（后者需要先证明驱动线程安全）。
+  另一个关键修正：专家建议的 `modulate.a=0.004` 会被 `renderer_canvas_cull.cpp:318`
+  的 0.007 阈值剔除，预热必须挂**主 viewport** 且 alpha ≥ 0.01。
+- **Q4**：`sts2.dll` 没有 R2R，且 CPU 侧首次 JIT 只占小头 → **不做 R2R**。
+- **Q2**：`present` 的 2.8 ms = submit + present + fence 三者之和；`SET_USAGE` 在 fork 里零调用
+  （该项作废）；`render_scale` 只影响 3D，不能用它做 present 归因。present 辅助线程的
+  唯一硬障碍是信号量按 image 索引分配。
+- **Q5**：`mqflush` 埋点不可达（已修，修好后每帧 3.9 ms）；存档 `fsync` 实测 31 ms（次要）。
