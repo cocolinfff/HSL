@@ -195,3 +195,34 @@ MQTOP  499.9ms n=9      NoiseTexture2D::
 1. `note_mq` 只统计最外层 flush（重入深度==1），否则会高估；
 2. 空方法名的条目补充 `String(p_callable)` 标签，才能看到真实热点；
 3. 然后按 Top-3 逐个决定"去重（B）/ 改直调（A）/ 分帧（C）"。
+
+## 10. CPU 调度：QoS 不可用，落核采样显示已在大核上
+
+- **硬绑核已放弃**：`sched_setaffinity` 在鸿蒙上会被 QoS 调度器/hmmac 惩罚（越界可能收缩 cpuset），
+  按官方建议改用 Kernel Enhance Kit 的 `OH_QoS_SetThreadQoS`。
+- **实测 QoS 会卡死进程**：把调用放在第 300 帧（`user://` 配置 `[hsl] qos_main=true`）后，
+  日志停在 `§pf_signal 300.31ms / §scene 300.67ms` 那一帧，主线程不再前进（黑屏）。
+  说明该设备上 `libqos.so` 的这一调用会阻塞（大概率是 SA/binder 等待），**不可用**，已回退。
+- **落核采样（新增 `CPUS` 行，`/proc/self/task/<tid>/stat` 第 39 字段）**：
+  ```
+  CPUS f=1800 n=600 c0=95 c1=84 c2=130 c3=94 c4=140 c7=40 c8=7 c9..c13=少量
+  ```
+  主线程 90% 时间已经在 c0–c4（大核簇）上，系统默认调度本身没有跑偏；
+  `Cpus_allowed_list` 为 0–13（14 个逻辑核），没有容量/频率节点可读（`cpu_capacity`、`cpufreq` 均未暴露）。
+  → 结论：**没有可榨取的绑核收益**，除非游戏侧接入 Game Service Kit 的 `gamePerformance`
+  （上报 render/logic keyThread），那是另一个层面的工程。
+
+## 11. Spine 延迟调用去重（第二次修正后生效）
+
+第一版去重集在每次 `flush()` 结束时清空，而一帧内 `flush()` 会调 3–4 次，所以几乎没生效。
+改为**按帧**（用追踪器的帧号）滚动清空后：
+
+```
+SpineMesh2D 延迟调用   6–9 万次/窗口 → 5,433 次/窗口
+mqflush               3.5–4.2 ms/帧 → 2.40 ms/帧
+avg frame             16.7–17.3 ms  → 13.38 ms   (>33ms 4.5%, >50ms 2.1%)
+cpu                   14.9 ms/帧    → 11.65 ms/帧
+```
+
+新的 MQTOP 头部变成 `NoiseTexture2D:: 1143.6ms n=17`（一次性噪声纹理生成）与
+`RichTextLabel::AdjustFontSize 120ms n=51`，Spine 已降到 61.5 ms/窗口。
