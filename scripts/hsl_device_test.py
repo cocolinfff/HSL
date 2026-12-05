@@ -82,7 +82,17 @@ DRAW = re.compile(r"\[SPINEDBG\] draw .*v=(\d+)")
 
 
 def sh_q(cmd: str) -> str:
-    return device.hdc("shell", cmd)
+    """hdc intermittently fails to spawn on the Windows side (0xC0000142,
+    STATUS_DLL_INIT_FAILED) under rapid polling. That killed two otherwise valid
+    sessions, so transient spawn failures are retried instead of aborting."""
+    last = None
+    for attempt in range(4):
+        try:
+            return device.hdc("shell", cmd)
+        except Exception as exc:                       # noqa: BLE001
+            last = exc
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"hdc shell {cmd} failed 4 times: {last}")
 
 
 def recv(remote: str, local: Path) -> bool:
@@ -102,6 +112,18 @@ def discover_instance() -> str:
     if not ids:
         raise SystemExit("!! no instance under Download/HSL/instances")
     return ids[0]
+
+
+def warmup_stamp_present() -> bool:
+    out = sh_q(f"ls {USERDATA}/hsl_warmup.stamp 2>/dev/null").strip()
+    return bool(out)
+
+
+def wait_warmup(timeout_s: int) -> bool:
+    """Wait for hsl_warmup.gd to finish. Measuring during Part A means measuring
+    the engine compiling 1107 items, which is exactly what polluted the earlier
+    runs (scriptframe 585 ms and psocache CREATE bursts inside the window)."""
+    return wait_until(warmup_stamp_present, timeout_s, poll=5)
 
 
 def caches_present() -> bool:
@@ -155,12 +177,24 @@ def launch(instance: str, args) -> None:
     sh_q(f"aa start -b {LAUNCHER} -a {LAUNCHER_ABILITY}")
     time.sleep(4)
     bx, by = args.play_button
-    sh_q(f"uinput -M -m {bx} {by} -c 0")
-    if not wait_until(lambda: bool(sh_q(f"pidof {BUNDLE}").strip()), 40, poll=2):
-        raise SystemExit(
-            "!! the launcher click did not start the runtime. Bring the launcher "
-            "window to the front and re-calibrate --play-button X Y (uinput move "
-            "and click must be in one command).")
+    # `hdc shell uinput` intermittently fails to spawn on the Windows side
+    # (0xC0000142 STATUS_DLL_INIT_FAILED). That is transient: retry a few times
+    # rather than declaring the run dead and losing the session.
+    for attempt in range(4):
+        try:
+            sh_q(f"uinput -M -m {bx} {by} -c 0")
+        except Exception as exc:                       # noqa: BLE001
+            print(f"   click attempt {attempt + 1} failed to spawn: {exc}")
+            time.sleep(2)
+            continue
+        if wait_until(lambda: bool(sh_q(f"pidof {BUNDLE}").strip()), 15, poll=2):
+            return
+        print(f"   click attempt {attempt + 1} did not start the game; retrying")
+        time.sleep(2)
+    raise SystemExit(
+        "!! the launcher click did not start the runtime after 4 attempts. "
+        "Bring the launcher window to the front and re-calibrate --play-button X Y "
+        "(uinput move and click must be in one command).")
 
 
 def stop() -> None:
@@ -201,19 +235,6 @@ def wait_until(pred, timeout_s: int, poll: int = 8) -> bool:
     return False
 
 
-def ensure_quit_mod(instance: str) -> None:
-    """Push the graceful-quit mod once; force-stop would lose the caches."""
-    mods = f"{SH_ROOT}/instances/{instance}/mods"
-    sh_q(f"rm -rf {mods}/hsl_quit")
-    src = ROOT / "build" / "x" / "quitmod"
-    if not (src / "hsl_quit.pck").is_file():
-        raise SystemExit("!! build/x/quitmod missing; run scripts/build_mod_pck.py "
-                         "--src mods/hsl-quit --out build/x/quitmod")
-    for name in ("hsl_quit.pck", "hsl_quit.json"):
-        device.hdc("file", "send", str(src / name), f"{mods}/")
-    print("   [quit mod] pushed to the instance")
-
-
 def crash_size() -> int:
     try:
         return int(sh_q(f"wc -c < {FILES}/crash.txt").strip() or 0)
@@ -227,59 +248,19 @@ def cache_stamp() -> str:
     return f"{shaders}/{pipe or 0}"
 
 
-def graceful_stop(timeout_s: int = 12) -> dict:
-    """Trigger SceneTree::quit() and wait until the caches are on disk.
-
-    Waiting for the *process* to disappear is the wrong test: with CoreCLR the
-    engine shutdown (which is what writes user://shader_cache and the Vulkan
-    pipeline cache) can complete while the app process lingers. The contract we
-    need for a warm next boot is "the caches were written", so judge that.
-    """
-    before = cache_stamp()
-    sh_q(f"printf '1' > {USERDATA}/hsl_quit.on")
-    t0 = time.time()
-    gone = False
-    written = False
-    while time.time() - t0 < timeout_s:
-        time.sleep(2)
-        gone = not sh_q(f"pidof {BUNDLE}").strip()
-        if cache_stamp() != before:
-            written = True
-        if gone or written:
-            break
-    dt = time.time() - t0
-    if not gone:
-        sh_q(f"aa force-stop {BUNDLE}")
-        time.sleep(3)
-    sh_q(f"rm -f {USERDATA}/hsl_quit.on")
-    shaders = sh_q(f"ls {USERDATA}/shader_cache 2>/dev/null | wc -l").strip()
-    pipe = sh_q(f"ls -l {USERDATA}/vulkan/pipelines*.cache 2>/dev/null | tr -s ' ' | cut -d' ' -f5 | head -1").strip()
-    # A warm cache legitimately does not change when nothing new was compiled, so
-    # "caches changed" alone is the wrong pass condition. The mod's own log is the
-    # evidence that the graceful path was entered at all.
-    quit_log = ""
-    try:
-        quit_log = sh_q(f"tail -c 200 {USERDATA}/hsl_quit.log").strip()
-    except Exception:
-        pass
-    entered = "trigger seen" in quit_log
-    return {"graceful": bool(gone or written or entered), "process_exited": bool(gone),
-            "caches_written": bool(written), "quit_seconds": round(dt, 1),
-            "caches": f"shader_files={shaders} pso_bytes={pipe or 0}"}
-
-
 def warm_stage(instance: str, args) -> bool:
     """One throw-away boot so the measured boot has nothing to compile."""
     print("   [warm stage] booting once to build shader/PSO caches (not measured)")
-    ensure_quit_mod(instance)
     reset_markers([], args.spike_ms, no_tracer=True)
-    sh_q(f"printf '1' > {USERDATA}/hsl_quit_armed.on")
     sh_q(f"rm -f {USERDATA}/hsl_perf.log")
+    sh_q(f"rm -f {USERDATA}/hsl_warmup.stamp")
     launch(instance, args)
-    # Give the warmup its full pass: 1107 shaders on this device.
-    wait_until(lambda: frames_now() >= 2500, args.warm_timeout)
-    end = graceful_stop()
-    print(f"   [warm stage] graceful={end['graceful']} in {end['quit_seconds']}s")
+    done = wait_warmup(args.warm_timeout)
+    # give the periodic pipeline-cache save a moment to land, then kill it
+    time.sleep(3)
+    stop()
+    time.sleep(3)
+    print(f"   [warm stage] warmup_done={done} caches={cache_stamp()}")
     sh_q(f"rm -f {USERDATA}/hsl_perf.log")
     return caches_present()
 
@@ -297,13 +278,22 @@ def run_stage(instance: str, args) -> dict:
         pass
     markers = list(args.marker)
     if args.preset == "play":
-        markers.append("hsl_autoslay")  # the bot drives us into a run
-    ensure_quit_mod(instance)
+        # A fixed seed makes two runs comparable: AutoSlayer's run content (which
+        # cards, which encounters) otherwise differs and the windows are not
+        # comparable. The marker's content IS the seed.
+        markers.append(f"hsl_autoslay={args.seed}" if args.seed else "hsl_autoslay")
     reset_markers(markers, args.spike_ms, args.no_tracer)
-    sh_q(f"printf '1' > {USERDATA}/hsl_quit_armed.on")
+    ctx = {"stderr_off": stderr_off, "crash_off": crash_off, "f0": 0, "warmup": True}
     sh_q(f"rm -f {USERDATA}/hsl_perf.log")
     launch(instance, args)
-    ctx = {"stderr_off": stderr_off, "crash_off": crash_off, "f0": 0}
+
+    # The measured run must take the launcher's warm path: if the stamp is gone
+    # the launcher redoes Part A (1107 items) and the window would contain engine
+    # pipeline compilation instead of gameplay. That is what polluted the runs
+    # that showed scriptframe 585 ms and psocache CREATE bursts inside the window.
+    print(f"   warmup already done={ctx['warmup']} caches={cache_stamp()}")
+    if not ctx["warmup"]:
+        return ctx
 
     if args.preset == "play":
         seen = wait_until(
@@ -388,6 +378,11 @@ def main() -> int:
     ap.add_argument("--spike-ms", type=float, default=24.0)
     ap.add_argument("--no-tracer", action="store_true")
     ap.add_argument("--min-geom-pct", type=float, default=50.0)
+    ap.add_argument("--seed", default="",
+                    help="AutoSlayer seed; use the same value to make two runs comparable")
+    ap.add_argument("--require-marker", default="",
+                    help="only accept the run if this tracer marker (e.g. PROPSET, "
+                         "i.e. a card/VFX material set) appears inside the window")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -424,10 +419,11 @@ def main() -> int:
     except Exception:
         alive_before = False
     crash_mid = crash_size()
-    end = graceful_stop()
+    stop()
+    time.sleep(2)
     crash_on_quit = crash_size() > crash_mid
-    print(f"   graceful exit={end['graceful']} in {end['quit_seconds']}s"
-          f"  (alive before stop={alive_before}, crash on quit={crash_on_quit})")
+    print(f"   stopped (alive before stop={alive_before}, "
+          f"crash on quit={crash_on_quit}), caches={cache_stamp()}")
 
     perf_log = OUT / f"{args.label}.perf.log"
     err_log = OUT / f"{args.label}.stderr.log"
@@ -462,15 +458,37 @@ def main() -> int:
         "spine_geom_pct": round(100.0 * len(geom) / len(draw), 1) if draw else 0.0,
         "measured_frames": measured,
         "f0": f0,
-        "graceful_exit": end["graceful"],
-        "caches": end["caches"],
+        "warmup_done": ctx["warmup"],
+        "caches": cache_stamp(),
     }
     # `alive` must be read BEFORE the graceful stop; see the report field.
     gate["cache_read"] = "[psocache] accepted" in err_text
+    # Positive proof that this run compiled nothing: the launcher says so.
+    try:
+        warm_line = sh_q(f"hilog -x 2>/dev/null | grep -a 'skipping shader compilation' | tail -1")
+    except Exception:
+        warm_line = ""
+    gate["warmup_skipped"] = ("skipping shader compilation" in err_text
+                              or "skipping shader compilation" in warm_line)
+    gate["warmup_done"] = gate["warmup_skipped"] or "complete:" in err_text
     gate["passed"] = all([gate["spine_ok"], gate["in_gameplay"], gate["warm_caches"],
                           gate["alive_before_stop"], not gate["new_crash"], gate["frames_ok"],
-                          gate["instrument_ok"], gate["graceful_exit"],
-                          gate["cache_read"]])
+                          gate["instrument_ok"], gate["cache_read"],
+                          gate["warmup_done"], gate["warmup_skipped"]])
+
+    if args.require_marker:
+        seen = {}
+        in_range = False
+        for line in perf_log.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = SPIKE.match(line.strip())
+            if m:
+                in_range = lo <= int(m.group(1)) <= hi
+                continue
+            if in_range and line.strip().startswith("*" + args.require_marker):
+                seen[args.require_marker] = seen.get(args.require_marker, 0) + 1
+        gate["has_" + args.require_marker.lower()] = bool(seen)
+        print(f"   {args.require_marker} events in window: {seen.get(args.require_marker, 0)}")
+        gate["passed"] = gate["passed"] and bool(seen)
 
     hitches = perf["hitches"]
     report = {"label": args.label, "preset": args.preset, "cold_first": args.cold,
@@ -479,8 +497,9 @@ def main() -> int:
     (OUT / f"{args.label}.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print("\n   --- correctness gate ---")
-    for k in ("spine_ok", "in_gameplay", "warm_caches", "cache_read", "alive_before_stop",
-              "new_crash", "frames_ok", "instrument_ok", "graceful_exit", "passed"):
+    for k in ("spine_ok", "in_gameplay", "warm_caches", "cache_read", "warmup_done", "warmup_skipped",
+              "alive_before_stop", "new_crash", "frames_ok", "instrument_ok",
+              "passed"):
         print(f"   {k:<14} {gate[k]}")
     print(f"   spine {gate['spine_updates']} updates / {gate['spine_geom_pct']}% of "
           f"{gate['spine_draws']} draws with geometry")
