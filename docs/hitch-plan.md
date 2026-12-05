@@ -169,3 +169,29 @@ gc2:   44→57（13 次）  →  2→8（6 次，同长度会话）
   （该项作废）；`render_scale` 只影响 3D，不能用它做 present 归因。present 辅助线程的
   唯一硬障碍是信号量按 image 索引分配。
 - **Q5**：`mqflush` 埋点不可达（已修，修好后每帧 3.9 ms）；存档 `fsync` 实测 31 ms（次要）。
+
+## 9. mqflush 热点定位（专家 Q4）与第一刀
+
+新增 `MQTOP` 输出（每窗口 600 帧按 `(class, method)` 聚合总微秒/次数，Top-10），
+以及 `scene` 的三个子段：`pf_signal`（`process_frame` 信号发射，**0.99 ms/帧**）、`timers`、`delq`。
+
+第一次 Top-10：
+
+```
+MQTOP 3747.5ms n=89789  SpineMesh2D::      ← 每 600 帧 6–9 万次、单窗口最高 3.7 s
+MQTOP  131.7ms n=55     RichTextLabel::AdjustFontSize
+MQTOP  499.9ms n=9      NoiseTexture2D::
+```
+
+结论：`mqflush` 的大头是**预编译的 Spine GDExtension**（`libspine_godot`，内部 `call_deferred`/`set_deferred`），
+每帧 100–150 次无参 mesh 更新。按专家"做法 B"，在 `CallQueue::push_callablep` 里对
+`SpineMesh2D` 的**无参**调用做同帧 `(object_id, method)` 去重（其他类完全不受影响）。
+
+效果：`SpineMesh2D` 调用数 6–9 万 → **1.4 万**、单窗口耗时 1.8 s → **0.22 s**；
+但 `mqflush` 每帧仍在 3.5–3.8 ms，说明时间分散在其它延迟调用上（且 `note_mq` 在
+`flush()` 重入时会重复计时，需要修正标签与嵌套计数）。
+
+下一步：
+1. `note_mq` 只统计最外层 flush（重入深度==1），否则会高估；
+2. 空方法名的条目补充 `String(p_callable)` 标签，才能看到真实热点；
+3. 然后按 Top-3 逐个决定"去重（B）/ 改直调（A）/ 分帧（C）"。
