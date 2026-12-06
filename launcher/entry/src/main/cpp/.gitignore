@@ -1,2 +1,7 @@
-include/
+# `bridge_openharmony.h` is copied from the engine's platform/openharmony/ (it is
+# engine glue, not HSL source). The two headers below ARE HSL source and must be
+# tracked: nothing regenerates them.
+include/*
+!include/hsl_engine_api.h
+!include/audio_cfi_shim.h
 libs/

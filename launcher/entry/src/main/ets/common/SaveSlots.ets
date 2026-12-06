@@ -434,6 +434,48 @@ function ensureSlotMeta(slot: number): void {
 
 // --- copy helpers --------------------------------------------------------
 
+/**
+ * Copy only when `src` is strictly newer than `dst` (missing `dst` always wins).
+ *
+ * `copyForce` is unconditional, which is correct when the slot is known to hold
+ * the canonical merge of every tree. It is wrong for the mirror pass: the mirror
+ * runs at launch right after reconcile, so if reconcile declined to adopt a
+ * file (watermark / adoptable rules) an unconditional copy replaces a newer save
+ * with the older slot copy before the game ever reads it. That is exactly how
+ * "played several times, save never updated" happens.
+ */
+function copyIfNewer(src: string, dst: string): number {
+  if (isDir(src)) {
+    let n: number = 0;
+    const names: string[] = listNames(src);
+    if (!isDir(dst)) {
+      mkdirp(dst);
+    }
+    for (let i = 0; i < names.length; i++) {
+      n += copyIfNewer(src + '/' + names[i], dst + '/' + names[i]);
+    }
+    return n;
+  }
+  if (!exists(src)) {
+    return 0;
+  }
+  const srcTime: number = mtimeOf(src);
+  const dstTime: number = exists(dst) ? mtimeOf(dst) : 0;
+  if (dstTime !== 0 && srcTime <= dstTime) {
+    return 0;
+  }
+  const parent: number = dst.lastIndexOf('/');
+  if (parent > 0) {
+    mkdirp(dst.substring(0, parent));
+  }
+  try {
+    fs.copyFileSync(src, dst);
+    return 1;
+  } catch (e) {
+    return 0;
+  }
+}
+
 /** Replace `dst` with `src` (dirs) / overwrite (files). */
 function copyForce(src: string, dst: string): number {
   if (isDir(src)) {
@@ -517,7 +559,11 @@ export function reconcileActiveSlotFromUserData(): number {
     // history/ and mod_data/ are union-merged: never delete, only add/refresh.
     // A slot that has a watermark only accepts files from the tree the player just
     // used - otherwise switching to an empty slot would adopt the slot we left.
-    const adoptable: boolean = lastMirror === 0 || fromActive;
+    // EXCEPTION: if the slot already holds this file and the tree copy is strictly
+    // newer, the player did write after the last mirror; refusing it is what made
+    // a run disappear on the next launch.
+    const strictlyNewer: boolean = base !== 0 && f.mtime > base;
+    const adoptable: boolean = lastMirror === 0 || fromActive || strictlyNewer;
     if (fromActive || (adoptable && (base === 0 || f.mtime > base))) {
       copied += copyForce(f.abs, dst);
     }
@@ -629,18 +675,18 @@ export function mirrorActiveSlotToUserData(): number {
     for (let p = 0; p < PROFILE_DIRS.length; p++) {
       const src: string = dir + '/' + PROFILE_DIRS[p];
       if (exists(src)) {
-        copied += copyForce(src, tree.path + '/' + PROFILE_DIRS[p]);
+        copied += copyIfNewer(src, tree.path + '/' + PROFILE_DIRS[p]);
       }
     }
     if (exists(dir + '/profile.save')) {
-      copied += copyForce(dir + '/profile.save', tree.path + '/profile.save');
+      copied += copyIfNewer(dir + '/profile.save', tree.path + '/profile.save');
     }
     // settings.save / mod_data are account-level (vanilla + modded share them).
     if (exists(dir + '/settings.save')) {
-      copied += copyForce(dir + '/settings.save', tree.accountDir + '/settings.save');
+      copied += copyIfNewer(dir + '/settings.save', tree.accountDir + '/settings.save');
     }
     if (exists(dir + '/mod_data')) {
-      copied += copyForce(dir + '/mod_data', tree.accountDir + '/mod_data');
+      copied += copyIfNewer(dir + '/mod_data', tree.accountDir + '/mod_data');
     }
   }
   // Watermark: what we just wrote is our baseline for "the player played after".

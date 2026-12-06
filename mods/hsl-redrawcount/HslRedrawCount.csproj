@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    HSL diagnostic mod: unattended reproduction harness.
+
+    Loads every VFX / screen scene on a timer, instantiates it, optionally adds it
+    to the live tree for a few frames, and records per-step cost. Designed to run
+    for a whole session with nobody at the keyboard, so hitch classes that only
+    show up on first material use can be reproduced and measured on demand.
+
+    Observes plus instantiates scenes; never touches gameplay state. All
+    game/framework references are Private=false so only our DLL is emitted.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>HslRedrawCount</AssemblyName>
+    <RootNamespace>HslRedrawCount</RootNamespace>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)../../build/hsl/dotnet</GameDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(GameDir)/sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDir)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(GameDir)/GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

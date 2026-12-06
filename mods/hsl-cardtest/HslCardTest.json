@@ -1,0 +1,11 @@
+{
+  "id": "HslCardTest",
+  "name": "HSL VFX Prewarm",
+  "author": "HSL",
+  "description": "Diagnostic-only: instantiates every res://scenes/vfx scene (never added to the tree, freed immediately) on frames that are otherwise idle, so the first-use material compiles are paid while the main thread is waiting for vsync instead of on the frame a card is played. Arms only when user://hsl_vfxprewarm.on exists.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}

@@ -1,9 +1,9 @@
-import { common } from '@kit.AbilityKit';
-import { picker, fileIo as fs } from '@kit.CoreFileKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
-  channelBundle, channelSupportsDll, channelLabel, RuntimeChannel, detectAll,
-  markChannelInstalled
+  RuntimeChannel, RuntimeImportResult, LaunchTarget, detectAll,
+  importRuntimePackage, resolveLaunchTarget
 } from '../common/Runtimes';
 import { importModsInto, ModImportResult, DetectedMod } from '../common/ModImport';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -16,27 +16,34 @@ import {
   InstanceMeta, VersionMeta, ModEntry, LauncherSettings,
   storeInit, listInstances, listVersions, findVersion, findInstance,
   saveInstance, createInstance, touchInstance, prepareLaunch,
-  listInstanceMods, setModEnabled, deleteModEntry, ensureInstanceDirs,
+  listInstanceMods, setModEnabled, setAllModsEnabled, moveModOrder,
+  deleteModEntry, ensureInstanceDirs,
+  isDownloadPermissionGranted, ensureDownloadPermission,
   isVersionReady, isInstanceCacheSynced, filesDir,
   ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
-  instanceDir, inboxDir,
-  resolveLogFile, loadLauncherSettings, saveLauncherSettings
+  instanceDir, inboxDir, instanceModsDir, modsOffDirFor, publicPckSize,
+  resolveLogFile, loadLauncherSettings, saveLauncherSettings, BUILTIN_MOD_KEYS,
+  userFileMtime, writeUserFile, removeUserFile, clearWarmupCaches
 } from '../common/Store';
 import { settingsFiles } from '../common/Console';
 import { LanInbox } from '../common/LanInbox';
 import { extractDropUris, importDropped } from '../common/DropImport';
 import {
   StepStatus, OneClickProgress, OneClickResult, runOneClickInstall,
-  defaultRuntimeAsset, DEFAULT_RUNTIME_AOT_ASSET, DEFAULT_DIET_ASSET,
-  DEFAULT_GITHUB_REPO
+  DEFAULT_RUNTIME_CORECLR_ASSET, DEFAULT_DIET_ASSET
 } from '../common/OneClickInstall';
 import {
-  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens,
-  ProgressInfo, formatBytes
+  ThemePalette, RadiusTokens, resolveThemePalette, getRadiusTokens,
+  ProgressInfo, formatBytes, formatDateTime
 } from '../common/Theme';
+import { QuarkBackupButton, QuarkBackupModal } from '../common/QuarkBackup';
 
 const DOMAIN: number = 0x3300;
 const TAG: string = 'HSLLauncher';
+// One background tick per second. Every probe in pollExternalState() re-uses
+// the helper refresh() already calls, and only published @State values that
+// really changed, so an idle window does not re-render at all.
+const POLL_INTERVAL_MS: number = 1000;
 const SCALE_PRESETS: number[] = [0.5, 0.75, 1.0, 1.25];
 
 interface SegmentedOption {
@@ -51,10 +58,38 @@ interface ResolutionOption {
   custom: boolean;
 }
 
+interface MascotMoodInfo {
+  img: Resource;
+  tag: string;
+  line: string;
+  tone: string; // 'normal' | 'accent' | 'ok' | 'warn' | 'err'
+}
+
+const MASCOT_IDLE_MS: number = 45000;
+
 const WINDOW_MODES: SegmentedOption[] = [
   { id: 'fullscreen', label: '全屏' },
   { id: 'windowed', label: '窗口化' },
   { id: 'borderless', label: '无边框' }
+];
+
+// StS2 downgrades FastModeType.Instant to Fast at startup in a release build
+// (NGame.Init, NGame.cs:461) and its settings UI only offers Normal/Fast, so
+// "瞬间" is restored at runtime by the HslFastMode mod when the launcher writes
+// user://hsl_fast_instant.on.
+const FAST_MODES: SegmentedOption[] = [
+  { id: 'normal', label: '正常' },
+  { id: 'fast', label: '快速' },
+  { id: 'instant', label: '瞬间' }
+];
+
+// Three presets only: "simple" is the union of the old light+minimal tuning,
+// "none" also removes particles at the pipeline level (engine switch), so no
+// particle shader is ever compiled.
+const PARTICLE_MODES: SegmentedOption[] = [
+  { id: 'full', label: '完全' },
+  { id: 'simple', label: '精简' },
+  { id: 'none', label: '无' }
 ];
 
 const RES_OPTIONS: ResolutionOption[] = [
@@ -82,20 +117,17 @@ const SOURCE_OPTIONS: SegmentedOption[] = [
   { id: 'custom', label: '自定义' }
 ];
 
-// Runtime channels offered by the one-click installer (scheme-2 HAPs).
-const RUNTIME_CHANNEL_OPTIONS: SegmentedOption[] = [
-  { id: 'aot', label: '稳定版 AOT' },
-  { id: 'coreclr', label: '测试版 CoreCLR' }
-];
-
 @Entry
 @Component
 struct Launcher {
+  @StorageProp('hslDownloadPermGranted') @Watch('onStoragePermChanged') downloadPermGranted: boolean = false;
   @StorageProp('hslStorageTick') @Watch('onExternalUpdate') storageTick: number = 0;
   @StorageProp('hslInboxTick') @Watch('onExternalUpdate') inboxTick: number = 0;
   @StorageProp('hslThemeTick') @Watch('onExternalUpdate') themeTick: number = 0;
+  @StorageProp('hslSystemColorMode') @Watch('onExternalUpdate') systemColorMode: number =
+    ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
 
-  @State theme: ThemePalette = getThemePalette('blue');
+  @State theme: ThemePalette = resolveThemePalette('crimson', ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
   @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State animOn: boolean = true;
 
@@ -108,6 +140,10 @@ struct Launcher {
   @State editVersionId: string = '';
   @State editScale: number = 0.75;
   @State editWindowMode: string = 'fullscreen';
+  @State editParticleDensity: string = 'none';
+  @State editPerfTuning: boolean = true;
+  @State editProbe: boolean = false;
+  @State editFastMode: string = 'normal';
   @State editResWidth: number = 0;
   @State editResHeight: number = 0;
   @State editResIndex: number = 0;
@@ -133,36 +169,440 @@ struct Launcher {
   @State cacheSynced: boolean = false;
   @State isDraggingOver: boolean = false;
   @State launchPressed: boolean = false;
+  @State mascotTempMood: string = '';
+  @State mascotSleepy: boolean = false;
+  @State mascotTapCount: number = 0;
+  @State mascotHovered: boolean = false;
+  @State quickInstallHovered: boolean = false;
   @State settings: LauncherSettings = loadLauncherSettings();
 
   // One-click install dialog state
   @State showOneClick: boolean = false;
+  @State showQuarkBackup: boolean = false;
   @State ocInstallRuntime: boolean = true;
   @State ocInstallDiet: boolean = true;
   @State ocSourceMode: string = 'auto';
-  @State ocRuntimeChannel: string = 'aot';
+  @State ocMirrorUrl: string = '';
   @State ocCustomRuntimeUrl: string = '';
   @State ocCustomDietUrl: string = '';
   @State ocRunning: boolean = false;
   @State ocRuntimeStatus: StepStatus = 'idle';
   @State ocDietStatus: StepStatus = 'idle';
-  @State ocRuntimeNote: string = DEFAULT_RUNTIME_AOT_ASSET;
-  @State ocDietNote: string = 'SlayTheSpire2.diet.zip';
+  @State ocRuntimeNote: string = DEFAULT_RUNTIME_CORECLR_ASSET;
+  @State ocDietNote: string = DEFAULT_DIET_ASSET;
   @State ocMessage: string = '';
 
   private ready: boolean = false;
+  private hostCtx: common.UIAbilityContext | undefined = undefined;
   private cancelToken: DownloadCancelToken | undefined = undefined;
+
+  // Auto refresh bookkeeping. `refreshTimerId === -1` means "stopped".
+  private refreshTimerId: number = -1;
+  private pageVisible: boolean = false;
+  private polling: boolean = false;
+  // Last published snapshot per list. A tick that computes the same key writes
+  // nothing, which is what keeps ForEach rows (and their scroll offset and
+  // switch state) alive.
+  private versionsKey: string = '';
+  private channelsKey: string = '';
+  private modsSig: string = '';
+  // Instance values the edit* fields were last synchronised with, so a poll
+  // never overwrites a half-typed resolution or mp host.
+  private baseResW: number = -1;
+  private baseResH: number = -1;
+  private baseMpHost: string = '';
+  private mascotTempTimerId: number = -1;
+  private mascotIdleTimerId: number = -1;
+  private mascotTapResetTimerId: number = -1;
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.hostCtx = ctx;
     storeInit(ctx.filesDir, ctx.resourceManager);
     this.ready = true;
     this.refresh();
+    this.pageVisible = true;
+    this.startAutoRefresh();
+    this.touchMascotIdle();
   }
 
   onPageShow(): void {
+    this.pageVisible = true;
     if (this.ready) {
       this.refresh();
+    }
+    this.startAutoRefresh();
+    this.touchMascotIdle();
+  }
+
+  // Hidden page: stop the timer so a background launcher does not scan the
+  // mods/versions tree every second. onPageShow restarts it and refreshes once
+  // immediately.
+  onPageHide(): void {
+    this.pageVisible = false;
+    this.stopAutoRefresh();
+    this.clearMascotTimers();
+  }
+
+  aboutToDisappear(): void {
+    this.pageVisible = false;
+    this.stopAutoRefresh();
+    this.clearMascotTimers();
+  }
+
+  private clearMascotTimers(): void {
+    if (this.mascotTempTimerId !== -1) {
+      clearTimeout(this.mascotTempTimerId);
+      this.mascotTempTimerId = -1;
+    }
+    if (this.mascotIdleTimerId !== -1) {
+      clearTimeout(this.mascotIdleTimerId);
+      this.mascotIdleTimerId = -1;
+    }
+    if (this.mascotTapResetTimerId !== -1) {
+      clearTimeout(this.mascotTapResetTimerId);
+      this.mascotTapResetTimerId = -1;
+    }
+  }
+
+  private touchMascotIdle(): void {
+    this.mascotSleepy = false;
+    if (this.mascotIdleTimerId !== -1) {
+      clearTimeout(this.mascotIdleTimerId);
+      this.mascotIdleTimerId = -1;
+    }
+    if (!this.pageVisible) {
+      return;
+    }
+    this.mascotIdleTimerId = setTimeout((): void => {
+      this.mascotIdleTimerId = -1;
+      if (this.pageVisible && !this.busy && !this.ocRunning) {
+        this.mascotSleepy = true;
+      }
+    }, MASCOT_IDLE_MS);
+  }
+
+  private triggerMascotAction(mood: string, durationMs: number = 2200): void {
+    this.mascotTempMood = mood;
+    this.touchMascotIdle();
+    if (this.mascotTempTimerId !== -1) {
+      clearTimeout(this.mascotTempTimerId);
+      this.mascotTempTimerId = -1;
+    }
+    this.mascotTempTimerId = setTimeout((): void => {
+      this.mascotTempTimerId = -1;
+      this.mascotTempMood = '';
+    }, durationMs);
+  }
+
+  private onMascotTap(): void {
+    this.mascotTapCount++;
+    if (this.mascotTapResetTimerId !== -1) {
+      clearTimeout(this.mascotTapResetTimerId);
+      this.mascotTapResetTimerId = -1;
+    }
+    this.mascotTapResetTimerId = setTimeout((): void => {
+      this.mascotTapResetTimerId = -1;
+      this.mascotTapCount = 0;
+    }, 4000);
+    if (this.mascotTapCount >= 3) {
+      this.triggerMascotAction('pout', 2500);
+    } else {
+      this.triggerMascotAction('shy', 2500);
+    }
+  }
+
+  private resolveMascotState(): MascotMoodInfo {
+    if (this.mascotTempMood === 'shy') {
+      return {
+        img: $r('app.media.mascot_shy'),
+        tag: 'SHY',
+        line: this.mascotTapCount >= 2 ? '再戳就要害羞了…' : '别、别一直盯着我看啦…',
+        tone: 'accent'
+      };
+    }
+    if (this.mascotTempMood === 'pout') {
+      return {
+        img: $r('app.media.mascot_pout'),
+        tag: 'POUT',
+        line: '哼，不许一直戳我！',
+        tone: 'accent'
+      };
+    }
+    if (this.mascotTempMood === 'phone') {
+      return {
+        img: $r('app.media.mascot_phone'),
+        tag: 'SYNC',
+        line: 'Mod 加载配置已记好啦',
+        tone: 'accent'
+      };
+    }
+    if (this.busy || this.ocRunning) {
+      return {
+        img: $r('app.media.mascot_think'),
+        tag: 'BUSY',
+        line: this.progressPhase.length > 0 ? this.progressPhase : '正在处理任务…',
+        tone: 'accent'
+      };
+    }
+    if (!this.downloadPermGranted) {
+      return {
+        img: $r('app.media.mascot_panic'),
+        tag: 'PERM',
+        line: '需要下载目录权限，请先点击授予权限',
+        tone: 'warn'
+      };
+    }
+    if (this.hasCrashLog || !isVersionReady(this.editVersionId)) {
+      return {
+        img: $r('app.media.mascot_panic'),
+        tag: 'ALERT',
+        line: this.hasCrashLog ? '发现崩溃日志，点右上角查看' : '还没有可用游戏包哦',
+        tone: 'err'
+      };
+    }
+    const verMeta: VersionMeta | undefined = this.selectedVersionMeta();
+    const desktopTex: boolean = verMeta !== undefined && verMeta.textureFormat === 'desktop';
+    if (desktopTex) {
+      return {
+        img: $r('app.media.mascot_surprised'),
+        tag: 'WARN',
+        line: '原版纹理较重，建议 Diet ASTC',
+        tone: 'warn'
+      };
+    }
+    if (!this.isCoreclrInstalled()) {
+      return {
+        img: $r('app.media.mascot_think'),
+        tag: 'SETUP',
+        line: '还差 CoreCLR 运行时，点「一键安装」获取',
+        tone: 'warn'
+      };
+    }
+    if (this.modTotalCount > 0 && this.modEnabledCount === 0) {
+      return {
+        img: $r('app.media.mascot_pout'),
+        tag: 'VANILLA',
+        line: 'Mod 全关了？这次纯原版开局',
+        tone: 'normal'
+      };
+    }
+    if (this.mascotSleepy) {
+      return {
+        img: $r('app.media.mascot_sleepy'),
+        tag: 'IDLE',
+        line: '好安静…随时准备爬塔吗？',
+        tone: 'normal'
+      };
+    }
+    if (isVersionReady(this.editVersionId) && this.cacheSynced && this.isCoreclrInstalled()) {
+      return {
+        img: $r('app.media.mascot_thumbsup'),
+        tag: 'READY',
+        line: '环境全部就绪，祝登塔顺利！',
+        tone: 'ok'
+      };
+    }
+    return {
+      img: $r('app.media.mascot_wave'),
+      tag: 'HELLO',
+      line: '欢迎回来，今天玩哪套构筑？',
+      tone: 'normal'
+    };
+  }
+
+  private startAutoRefresh(): void {
+    if (this.refreshTimerId !== -1) {
+      return;
+    }
+    this.refreshTimerId = setInterval((): void => {
+      this.pollExternalState();
+    }, POLL_INTERVAL_MS);
+  }
+
+  private stopAutoRefresh(): void {
+    if (this.refreshTimerId === -1) {
+      return;
+    }
+    clearInterval(this.refreshTimerId);
+    this.refreshTimerId = -1;
+  }
+
+  // One tick. Cheap probes run every time; the mods/ tree walk is gated by a
+  // directory-name signature so it only runs when a mod was added, removed or
+  // toggled. A download/import/launch owns the UI while it runs and ends with
+  // refresh(), so the poll stays out of its way.
+  private pollExternalState(): void {
+    if (!this.ready || !this.pageVisible || this.busy || this.polling) {
+      return;
+    }
+    const permNow: boolean = isDownloadPermissionGranted();
+    if (permNow !== this.downloadPermGranted) {
+      AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', permNow);
+    }
+    if (!permNow) {
+      return;
+    }
+    this.polling = true;
+    try {
+      this.pollSettings();
+      this.pollInstances();
+      this.pollVersions();
+      this.pollChannels();
+    } catch (e) {
+      // A probe failed (file removed mid-read, permission): retry next tick.
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  // config.json fields another page or the runtime app can change behind us.
+  // Written one by one so untouched @State members stay silent.
+  private pollSettings(): void {
+    const disk: LauncherSettings = loadLauncherSettings();
+    if (disk.activeSaveSlot !== this.settings.activeSaveSlot) {
+      this.settings.activeSaveSlot = disk.activeSaveSlot;
+    }
+    if (disk.runtimeChannel !== this.settings.runtimeChannel) {
+      this.settings.runtimeChannel = disk.runtimeChannel;
+    }
+    if (disk.modWarmupEnabled !== this.settings.modWarmupEnabled) {
+      this.settings.modWarmupEnabled = disk.modWarmupEnabled;
+    }
+    if (disk.uiAnimations !== this.settings.uiAnimations) {
+      this.settings.uiAnimations = disk.uiAnimations;
+      this.animOn = disk.uiAnimations;
+    }
+    if (disk.uiTheme !== this.settings.uiTheme) {
+      this.settings.uiTheme = disk.uiTheme;
+      this.theme = resolveThemePalette(disk.uiTheme, this.systemColorMode);
+    }
+    if (disk.uiRadius !== this.settings.uiRadius) {
+      this.settings.uiRadius = disk.uiRadius;
+      this.radius = getRadiusTokens(disk.uiRadius);
+    }
+  }
+
+  // Instance list + current instance. Adoption never creates anything: the
+  // first profile stays ensureProfile()'s job (refresh()).
+  private pollInstances(): void {
+    if (!isDownloadPermissionGranted()) {
+      return;
+    }
+    const all: InstanceMeta[] = listInstances();
+    if (all.length === 0) {
+      return;
+    }
+    let inst: InstanceMeta | undefined = undefined;
+    const wanted: string = this.settings.selectedInstanceId;
+    for (let i = 0; i < all.length; i++) {
+      if (wanted.length > 0 && all[i].id === wanted) {
+        inst = all[i];
+        break;
+      }
+    }
+    if (inst === undefined) {
+      for (let i = 0; i < all.length; i++) {
+        if (all[i].id === this.profileId) {
+          inst = all[i];
+          break;
+        }
+      }
+    }
+    if (inst === undefined) {
+      inst = all[0];
+    }
+    if (inst.id !== this.profileId) {
+      this.profileId = inst.id;
+      this.cacheSynced = isInstanceCacheSynced(inst);
+    }
+    if (this.settings.selectedInstanceId !== inst.id) {
+      this.settings.selectedInstanceId = inst.id;
+      saveLauncherSettings(this.settings);
+    }
+    this.applyInstanceToEdits(inst, false);
+    this.pollMods(inst);
+  }
+
+  // Game packs: existence and size. The size always comes from the native stat
+  // (ArkTS fs cannot see a >= 1 GiB pack), so a pack dropped in or removed by
+  // hand shows up here too.
+  private pollVersions(): void {
+    const metas: VersionMeta[] = listVersions();
+    let key: string = '';
+    for (let i = 0; i < metas.length; i++) {
+      const v: VersionMeta = metas[i];
+      const live: number = publicPckSize(v.id);
+      if (live > 0) {
+        v.pckBytes = live;
+      }
+      key = key + v.id + '|' + v.name + '|' + v.pckBytes.toString() + '|' +
+        (isVersionReady(v.id) ? '1' : '0') + '|' + (v.hasData ? '1' : '0') + '|' +
+        (v.textureFormat ?? '') + ';';
+    }
+    if (key === this.versionsKey) {
+      return;
+    }
+    this.versionsKey = key;
+    this.versions = metas;
+  }
+
+  // Runtime state: 3.0 in-sandbox CoreCLR ZIP runtime.
+  private pollChannels(): void {
+    const next: RuntimeChannel[] = detectAll(this.hostCtx);
+    let key: string = '';
+    for (let i = 0; i < next.length; i++) {
+      const c: RuntimeChannel = next[i];
+      key = key + c.channel + '|' + (c.installed ? '1' : '0') + '|' +
+        c.versionName + '|' + c.installedAt.toString() + '|' + c.runtimeDir + ';';
+    }
+    if (key === this.channelsKey) {
+      return;
+    }
+    this.channelsKey = key;
+    this.channels = next;
+  }
+
+  // Mods are the only probe that walks a tree (listInstanceMods() counts files
+  // per mod directory). Gate it with a name-only signature: names in mods/ and
+  // mods-disabled/ change exactly when a mod is added, removed or toggled, and
+  // the import path publishes its own entries at the end of the copy.
+  private modsSignature(inst: InstanceMeta): string {
+    return this.dirNames(instanceModsDir(inst.id)).join(',') + '#' +
+      this.dirNames(modsOffDirFor(inst.id)).join(',') + '#' +
+      (inst.modOrder ?? []).join(',');
+  }
+
+  private dirNames(dir: string): string[] {
+    try {
+      return fs.listFileSync(dir).sort();
+    } catch (e) {
+      return [];
+    }
+  }
+
+  private pollMods(inst: InstanceMeta): void {
+    if (this.modsSignature(inst) === this.modsSig) {
+      return;
+    }
+    this.applyModEntries(inst);
+  }
+
+  onStoragePermChanged(): void {
+    if (this.ready && this.downloadPermGranted) {
+      this.refresh();
+    }
+  }
+
+  private async requestPermFromUi(): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await ensureDownloadPermission(ctx);
+    if (ok) {
+      this.statusTip = '已授予下载目录权限';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    } else {
+      this.statusTip = '未获得下载目录权限，请在系统弹窗或设置中允许';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
     }
   }
 
@@ -172,10 +612,15 @@ struct Launcher {
         this.statusTip = LanInbox.lastEvent;
       }
       this.refresh();
+    } else {
+      this.theme = resolveThemePalette(this.settings.uiTheme, this.systemColorMode);
     }
   }
 
-  private ensureProfile(): InstanceMeta {
+  private ensureProfile(): InstanceMeta | undefined {
+    if (!isDownloadPermissionGranted()) {
+      return undefined;
+    }
     const savedId: string = this.settings.selectedInstanceId;
     let inst: InstanceMeta | undefined = savedId.length > 0 ? findInstance(savedId) : undefined;
     if (inst === undefined) {
@@ -210,11 +655,16 @@ struct Launcher {
 
   private refresh(): void {
     this.settings = loadLauncherSettings();
-    this.theme = getThemePalette(this.settings.uiTheme);
+    this.editPerfTuning = this.settings.perfTuningEnabled !== false;
+    this.editProbe = this.settings.probeEnabled === true;
+    this.theme = resolveThemePalette(this.settings.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(this.settings.uiRadius);
     this.animOn = this.settings.uiAnimations;
 
-    this.versions = listVersions();
+    // Republish through the poll helpers (keys cleared so they always write
+    // once here); afterwards a tick only writes when something changed.
+    this.versionsKey = '';
+    this.pollVersions();
     hilog.info(DOMAIN, TAG, 'refresh versions=%{public}d', this.versions.length);
     // Plan D: packs imported by older builds have no textureFormat yet. The
     // native probe is a few milliseconds, so fill them in lazily and persist.
@@ -231,31 +681,36 @@ struct Launcher {
       }
     }
     if (probed) {
-      this.versions = listVersions();
+      this.versionsKey = '';
+      this.pollVersions();
     }
     this.runtimePacks = listRuntimePacks();
     this.activeRuntime = activeRuntimeId();
-    this.channels = detectAll();
+    this.channelsKey = '';
+    this.pollChannels();
     this.consoleFileCount = settingsFiles().length;
     this.hasCrashLog = this.checkCrashLog();
 
     this.ocSourceMode = this.settings.installSource;
+    this.ocMirrorUrl = this.settings.customMirrorUrl ?? '';
     this.ocCustomRuntimeUrl = this.settings.customRuntimeUrl;
     this.ocCustomDietUrl = this.settings.customDietUrl;
 
-    const inst: InstanceMeta = this.ensureProfile();
+    if (!isDownloadPermissionGranted()) {
+      this.profileId = '';
+      this.modEntries = [];
+      this.modEnabledCount = 0;
+      this.modTotalCount = 0;
+      this.cacheSynced = false;
+      return;
+    }
+
+    const inst: InstanceMeta | undefined = this.ensureProfile();
+    if (inst === undefined) {
+      return;
+    }
     this.profileId = inst.id;
-    this.editVersionId = inst.versionId;
-    this.editScale = inst.renderScale;
-    this.editWindowMode = inst.windowMode;
-    this.editResWidth = inst.resWidth;
-    this.editResHeight = inst.resHeight;
-    this.editResWText = inst.resWidth > 0 ? inst.resWidth.toString() : '';
-    this.editResHText = inst.resHeight > 0 ? inst.resHeight.toString() : '';
-    this.syncResSelectIndex(inst.resWidth, inst.resHeight);
-    this.editKeepScreenOn = inst.keepScreenOn;
-    this.editMpHost = inst.mpHost;
-    this.editConsole = inst.consoleUnlocked === true;
+    this.applyInstanceToEdits(inst, true);
     this.applyModEntries(inst);
     this.cacheSynced = isInstanceCacheSynced(inst);
   }
@@ -334,6 +789,8 @@ struct Launcher {
     inst.versionId = this.editVersionId;
     inst.renderScale = Math.round(this.editScale * 100) / 100;
     inst.windowMode = this.editWindowMode;
+    inst.particleDensity = this.editParticleDensity;
+    inst.fastMode = this.editFastMode;
     inst.resWidth = this.editResWidth;
     inst.resHeight = this.editResHeight;
     inst.keepScreenOn = this.editKeepScreenOn;
@@ -344,6 +801,7 @@ struct Launcher {
     if (tip !== undefined) {
       this.statusTip = tip;
     }
+    this.touchMascotIdle();
   }
 
   private onSelectResolution(index: number): void {
@@ -398,6 +856,26 @@ struct Launcher {
     return '跟随窗口';
   }
 
+  private fastModeLabel(mode: string): string {
+    if (mode === 'fast') {
+      return '快速';
+    }
+    if (mode === 'instant') {
+      return '瞬间';
+    }
+    return '正常';
+  }
+
+  private particleLabel(mode: string): string {
+    if (mode === 'full') {
+      return '完全';
+    }
+    if (mode === 'simple') {
+      return '精简';
+    }
+    return '无';
+  }
+
   private windowModeLabel(mode: string): string {
     if (mode === 'windowed') {
       return '窗口化';
@@ -408,33 +886,23 @@ struct Launcher {
     return '全屏';
   }
 
-  private chooseChannel(channel: string): void {
-    if (channel === this.settings.runtimeChannel) {
-      return;
-    }
-    this.settings.runtimeChannel = channel;
-    saveLauncherSettings(this.settings);
-    this.statusTip = '已选择 ' + channelLabel(channel);
-    this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
-    this.refresh();
+  private coreclrChannel(): RuntimeChannel | undefined {
+    return this.channels.length > 0 ? this.channels[0] : undefined;
   }
 
-  private channelInstalled(channel: string): boolean {
-    for (let i = 0; i < this.channels.length; i++) {
-      if (this.channels[i].channel === channel && this.channels[i].installed) {
-        return true;
-      }
-    }
-    return false;
+  private isCoreclrInstalled(): boolean {
+    const ch: RuntimeChannel | undefined = this.coreclrChannel();
+    return ch !== undefined && ch.installed;
   }
 
-  private channelDownloaded(channel: string): boolean {
-    for (let i = 0; i < this.channels.length; i++) {
-      if (this.channels[i].channel === channel) {
-        return this.channels[i].downloaded;
-      }
+  private coreclrRuntimeSubtitle(): string {
+    const ch: RuntimeChannel | undefined = this.coreclrChannel();
+    if (ch === undefined || !ch.installed) {
+      return '点「导入」或「一键安装」获取';
     }
-    return false;
+    const ver: string = ch.versionName.length > 0 ? ch.versionName : '3.0-zip';
+    const dt: string = ch.installedAt > 0 ? (' · ' + formatDateTime(ch.installedAt)) : '';
+    return '内置加载 · ' + ver + dt;
   }
 
   private chooseVersion(versionId: string): void {
@@ -451,8 +919,41 @@ struct Launcher {
       return;
     }
     const res = setModEnabled(inst.id, fileName, on);
-    this.applyModEntries(inst);
+    const updated: InstanceMeta | undefined = this.activeProfile();
+    if (updated !== undefined) {
+      this.applyModEntries(updated);
+    }
     this.statusTip = res.message;
+    this.triggerMascotAction('phone', 2000);
+  }
+
+  private toggleAllMods(on: boolean): void {
+    const inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      return;
+    }
+    const res = setAllModsEnabled(inst.id, on);
+    const updated: InstanceMeta | undefined = this.activeProfile();
+    if (updated !== undefined) {
+      this.applyModEntries(updated);
+    }
+    this.statusTip = res.message;
+    this.triggerMascotAction('phone', 2000);
+  }
+
+  private moveMod(fileName: string, delta: -1 | 1): void {
+    const inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      return;
+    }
+    if (moveModOrder(inst.id, fileName, delta)) {
+      const updated: InstanceMeta | undefined = this.activeProfile();
+      if (updated !== undefined) {
+        this.applyModEntries(updated);
+      }
+      this.statusTip = '已调整 Mod 加载顺序';
+      this.triggerMascotAction('phone', 2000);
+    }
   }
 
   private removeMod(fileName: string): void {
@@ -461,35 +962,32 @@ struct Launcher {
       return;
     }
     deleteModEntry(inst.id, fileName);
-    this.applyModEntries(inst);
+    const updated: InstanceMeta | undefined = this.activeProfile();
+    if (updated !== undefined) {
+      this.applyModEntries(updated);
+    }
     this.statusTip = '已移除 ' + fileName;
-  }
-
-  private dllModsBlocked(): boolean {
-    if (channelSupportsDll(this.settings.runtimeChannel)) {
-      return false;
-    }
-    for (let i = 0; i < this.modEntries.length; i++) {
-      if (this.modEntries[i].enabled && this.modEntries[i].hasDll) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private switchToCoreclr(): void {
-    this.settings.runtimeChannel = 'coreclr';
-    saveLauncherSettings(this.settings);
-    this.statusTip = '已切换到 ' + channelLabel('coreclr') + '，DLL Mod 生效';
-    this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    this.touchMascotIdle();
   }
 
   private async pickAndAddMods(): Promise<void> {
-    const inst: InstanceMeta | undefined = this.activeProfile();
-    if (inst === undefined) {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先允许访问「下载目录」后再导入 Mod';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      this.refresh();
+      inst = this.activeProfile();
+    }
+    if (inst === undefined) {
+      this.statusTip = '未找到当前配置，请稍后重试';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
     try {
       const p = new picker.DocumentViewPicker(ctx);
       const opt = new picker.DocumentSelectOptions();
@@ -510,11 +1008,23 @@ struct Launcher {
   }
 
   private async pickAndAddModFolder(): Promise<void> {
-    const inst: InstanceMeta | undefined = this.activeProfile();
-    if (inst === undefined) {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先允许访问「下载目录」后再导入 Mod';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      this.refresh();
+      inst = this.activeProfile();
+    }
+    if (inst === undefined) {
+      this.statusTip = '未找到当前配置，请稍后重试';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
     try {
       const p = new picker.DocumentViewPicker(ctx);
       const opt = new picker.DocumentSelectOptions();
@@ -535,6 +1045,11 @@ struct Launcher {
   // One path for zips, folders and loose files: ModImport unwraps the nesting,
   // splits multi-mod bundles and repairs incomplete manifests.
   private async runModImport(inst: InstanceMeta, uris: string[]): Promise<void> {
+    if (!isDownloadPermissionGranted()) {
+      this.statusTip = '未授予下载目录读写权限，无法导入 Mod';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
     this.startBusy('导入 Mod', uris.length > 1 ? (uris.length.toString() + ' 项') : '正在识别…');
     let res: ModImportResult = { ok: false, message: '', mods: [], notes: [] };
     try {
@@ -568,28 +1083,58 @@ struct Launcher {
     }
     this.statusTip = msg;
     this.getUIContext().getPromptAction().showToast({ message: msg });
-    if (res.mods.length > 0 && !channelSupportsDll(this.settings.runtimeChannel)) {
-      let hasDll: boolean = false;
-      for (let i = 0; i < res.mods.length; i++) {
-        if (res.mods[i].hasDll) {
-          hasDll = true;
-        }
-      }
-      if (hasDll) {
-        this.statusTip = msg + ' · DLL Mod 需要「测试版（CoreCLR）」运行时';
-      }
+    if (res.ok) {
+      this.triggerMascotAction('phone', 2400);
     }
   }
 
-  // Runtime installs are separate HAP bundles (scheme 2), so the picker lives
-  // on the Runtime page; the legacy zip-pack importer is not reachable from the
-  // launcher any more.
-  private quickImportRuntimeZip(): void {
-    router.pushUrl({ url: 'pages/Runtime' });
+  // Direct 3.0 CoreCLR ZIP import from the RUNTIME card's 导入 button.
+  private async quickImportRuntimeZip(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let uri: string = '';
+    let name: string = '';
+    try {
+      const p = new picker.DocumentViewPicker(ctx);
+      const opt = new picker.DocumentSelectOptions();
+      opt.maxSelectNumber = 1;
+      opt.selectMode = picker.DocumentSelectMode.FILE;
+      opt.fileSuffixFilters = ['.zip'];
+      const uris: string[] = await p.select(opt);
+      if (uris.length === 0) {
+        return;
+      }
+      const fu = new fileUri.FileUri(uris[0]);
+      uri = uris[0];
+      name = fu.name;
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'pick runtime zip failed: %{public}s', JSON.stringify(e));
+      this.statusTip = '选择运行时压缩包失败';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
+    this.startBusy('导入运行时', name);
+    const res: RuntimeImportResult = await importRuntimePackage(uri, name, (msg: string) => {
+      this.progressDetail = msg;
+      this.statusTip = msg;
+    }, ctx);
+    this.endBusy();
+    this.statusTip = res.message;
+    this.getUIContext().getPromptAction().showToast({ message: res.message });
+    this.refresh();
   }
 
   private async scanDownload(): Promise<void> {
     if (this.busy) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先授予权限';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
     const scanDirs: string[] = [inboxDir(), filesDir()];
@@ -633,6 +1178,13 @@ struct Launcher {
     }
     if (this.busy) {
       this.getUIContext().getPromptAction().showToast({ message: '当前有任务正在进行，请稍候' });
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先授予权限后再拖入导入';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
     const uris: string[] = extractDropUris(event);
@@ -680,26 +1232,18 @@ struct Launcher {
     this.ocMessage = '';
     this.ocRuntimeStatus = 'idle';
     this.ocDietStatus = 'idle';
-    // Pre-select the channel the user already runs; 'beta' is a legacy AOT tree.
-    this.ocRuntimeChannel = this.settings.runtimeChannel === 'coreclr' ? 'coreclr' : 'aot';
-    this.ocRuntimeNote = defaultRuntimeAsset(this.ocRuntimeChannel);
+    this.ocRuntimeNote = this.isCoreclrInstalled()
+      ? '已安装（可更新覆盖）'
+      : DEFAULT_RUNTIME_CORECLR_ASSET;
     this.ocDietNote = this.versions.length > 0 ? '已有本体，可补充 Diet 包' : DEFAULT_DIET_ASSET;
     this.ocInstallRuntime = true;
     this.ocInstallDiet = true;
     this.showOneClick = true;
   }
 
-  private setOneClickChannel(channel: string): void {
-    if (this.ocRunning || channel === this.ocRuntimeChannel) {
-      return;
-    }
-    this.ocRuntimeChannel = channel;
-    this.ocRuntimeNote = defaultRuntimeAsset(channel);
-    this.ocRuntimeStatus = 'idle';
-  }
-
   private saveOneClickPrefs(): void {
     this.settings.installSource = this.ocSourceMode;
+    this.settings.customMirrorUrl = this.ocMirrorUrl.trim();
     this.settings.customRuntimeUrl = this.ocCustomRuntimeUrl.trim();
     this.settings.customDietUrl = this.ocCustomDietUrl.trim();
     saveLauncherSettings(this.settings);
@@ -710,6 +1254,20 @@ struct Launcher {
       return;
     }
     this.saveOneClickPrefs();
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      if (this.ocInstallDiet) {
+        this.ocDietStatus = 'error';
+        this.ocDietNote = '缺少下载目录权限';
+      } else {
+        this.ocRuntimeStatus = 'error';
+      }
+      this.ocMessage = '未授予下载目录读写权限，请先允许访问「下载目录」后再安装';
+      this.statusTip = this.ocMessage;
+      this.getUIContext().getPromptAction().showToast({ message: this.ocMessage });
+      return;
+    }
     const token: DownloadCancelToken = { cancelled: false };
     this.cancelToken = token;
     this.ocRunning = true;
@@ -718,10 +1276,11 @@ struct Launcher {
 
     const res: OneClickResult = await runOneClickInstall(
       {
+        ctx: ctx,
         installRuntime: this.ocInstallRuntime,
         installDiet: this.ocInstallDiet,
         sourceMode: this.ocSourceMode,
-        runtimeChannel: this.ocRuntimeChannel,
+        customMirrorUrl: this.ocMirrorUrl,
         customRuntimeUrl: this.ocCustomRuntimeUrl,
         customDietUrl: this.ocCustomDietUrl
       },
@@ -748,27 +1307,107 @@ struct Launcher {
         saveInstance(inst);
       }
     }
-    // Refresh instances/versions *and* the channel list: a just-installed
-    // runtime HAP must show up on the Runtime card without leaving the page.
-    this.channels = detectAll();
+    this.channels = detectAll(ctx);
     this.refresh();
-
-    // Downloading a .hap is not the same as installing it: this build cannot
-    // install bundles itself, so point at the staged file.
-    if (res.runtimeChannel.length > 0 && !res.runtimeInstalled) {
-      const hint: string = '运行时 HAP 已保存到 ' + res.runtimeHapPath +
-        '（签名后通过系统或 hdc 安装，然后回到「运行时」页刷新）';
-      this.ocMessage = hint;
-      this.statusTip = hint;
-      this.getUIContext().getPromptAction().showToast({ message: hint });
-      return;
-    }
     this.getUIContext().getPromptAction().showToast({ message: res.message });
   }
 
   private cancelActiveDownload(): void {
     if (this.cancelToken !== undefined && this.cancelToken.abort !== undefined) {
       this.cancelToken.abort();
+    }
+  }
+
+  /**
+   * Rebuilds the shader/pipeline caches on demand.
+   *
+   * This is deliberately manual. Compiling before the game starts keeps the
+   * first minutes clean, but doing it automatically meant the plan's mtime was
+   * rewritten on every launch, so every launch looked stale and re-ran the whole
+   * 2100-item pass. A warm cache needs no maintenance: the PSO cache on disk is
+   * reused until the engine, the plan or the mods change.
+   */
+  private async rewarmShaders(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    const inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      return;
+    }
+    this.saveEdits();
+    this.startBusy('预热着色器', '检查游戏环境…');
+    const res = await prepareLaunch(
+      inst,
+      (msg: string) => { this.progressDetail = msg; },
+      (info: ProgressInfo) => { this.setProgress(info); }
+    );
+    if (!res.ok || res.pckPath.length === 0) {
+      this.endBusy();
+      this.statusTip = '游戏本体不可用，无法预热';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const target: LaunchTarget = resolveLaunchTarget(ctx);
+    if (!target.ok) {
+      this.endBusy();
+      this.statusTip = target.message;
+      this.getUIContext().getPromptAction().showToast({ message: target.message });
+      return;
+    }
+    const instanceRoot: string = instanceDir(inst.id);
+    clearWarmupCaches();
+    const stampBefore: number = userFileMtime('vulkan/hsl_warmup.stamp');
+    writeUserFile('hsl_warmup_only.on', '1');
+    try {
+      this.setProgress({ phase: '预热着色器', detail: '正在编译并缓存着色器…', percent: 8 });
+      await ctx.startAbility({
+        bundleName: target.bundleName,
+        abilityName: target.abilityName,
+        parameters: {
+          instanceId: inst.id,
+          pckPath: res.pckPath,
+          modsDir: instanceRoot + '/mods',
+          saveDir: globalUserDataDir(),
+          logDir: instanceRoot + '/logs',
+          channel: target.channel,
+          runtimeDir: target.runtimeDir,
+          runtimeZipPath: '',
+          clArgs: [],
+          mpHost: inst.mpHost.trim(),
+          windowMode: inst.windowMode,
+          resWidth: inst.resWidth,
+          resHeight: inst.resHeight,
+          renderScale: inst.renderScale,
+          keepScreenOn: inst.keepScreenOn
+        }
+      });
+      const deadline: number = Date.now() + 10 * 60 * 1000;
+      let done: boolean = false;
+      while (Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(() => resolve(), 2000));
+        if (userFileMtime('vulkan/hsl_warmup.stamp') > stampBefore) {
+          done = true;
+          break;
+        }
+      }
+      // The pass flushes the pipeline cache and then kills its own process. The
+      // stamp now appears only AFTER that save landed (hsl_warmup.gd polls the
+      // cache file instead of sleeping a blind ~25 s), so the 32 s wait that used
+      // to follow is gone: the settle below only covers the quit itself.
+      if (done) {
+        await new Promise<void>((resolve) => setTimeout(() => resolve(), 3000));
+      }
+      this.statusTip = done ? '着色器缓存已重建' : '预热超时，请重试';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 're-warm failed: %{public}s', JSON.stringify(e));
+      this.statusTip = '预热失败';
+    } finally {
+      removeUserFile('hsl_warmup_only.on');
+      this.endBusy();
+      this.refresh();
     }
   }
 
@@ -796,41 +1435,40 @@ struct Launcher {
       this.getUIContext().getPromptAction().showToast({ message: msg });
       return;
     }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const target: LaunchTarget = resolveLaunchTarget(ctx);
+    if (!target.ok) {
+      this.endBusy();
+      this.statusTip = target.message;
+      this.getUIContext().getPromptAction().showToast({ message: target.message });
+      return;
+    }
     touchInstance(inst.id);
     this.cacheSynced = true;
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
       this.setProgress({ phase: '启动游戏', detail: '正在拉起引擎进程…', percent: 100 });
-      // Standalone runtime app: the engine lives in its own bundle, so the
-      // launcher only hands it paths. The pack is read in place from
-      // Download/HSL (no sandbox copy).
-      const runtimeChannel: string = loadLauncherSettings().runtimeChannel;
-      const runtimeBundle: string = channelBundle(runtimeChannel);
       const instanceRoot: string = instanceDir(inst.id);
       await ctx.startAbility({
-        bundleName: runtimeBundle,
-        abilityName: 'GameAbility',
+        bundleName: target.bundleName,
+        abilityName: target.abilityName,
         parameters: {
           instanceId: inst.id,
-          // Exactly the path prepareLaunch() validated (public Download/HSL copy).
           pckPath: res.pckPath,
           modsDir: instanceRoot + '/mods',
-          // One shared user:// for every instance/channel/mod set; SaveSlots folds
-          // the four STS2 save trees in and out of the active global slot.
           saveDir: globalUserDataDir(),
           logDir: instanceRoot + '/logs',
-          channel: runtimeChannel,
+          channel: target.channel,
+          runtimeDir: target.runtimeDir,
+          runtimeZipPath: '',
+          clArgs: [],
           mpHost: inst.mpHost.trim(),
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
           resHeight: inst.resHeight,
+          renderScale: inst.renderScale,
           keepScreenOn: inst.keepScreenOn
         }
       });
-      // `getBundleInfoSync()` cannot verify another bundle without a system
-      // permission (8521226 on non `-g` installs), so a working launch is the
-      // proof: promote 已下载 → 已安装 permanently, on the very first run.
-      markChannelInstalled(runtimeChannel);
       this.endBusy();
       this.statusTip = '已启动杀戮尖塔 2';
       this.refresh();
@@ -853,19 +1491,66 @@ struct Launcher {
     return body.length > 0 ? ('v' + body) : '';
   }
 
+  // Copies an instance onto the edit* fields. `force` is used by refresh()
+  // (page (re)entry keeps the old behaviour: mirror what is on disk). A poll
+  // passes false, and then the two free-text fields are only touched when the
+  // stored value changed, so half-typed input is never swallowed.
+  private applyInstanceToEdits(inst: InstanceMeta, force: boolean): void {
+    this.editVersionId = inst.versionId;
+    this.editScale = inst.renderScale;
+    this.editWindowMode = inst.windowMode;
+    this.editParticleDensity = inst.particleDensity ?? 'none';
+    this.editFastMode = inst.fastMode ?? 'normal';
+    if (force || inst.resWidth !== this.baseResW || inst.resHeight !== this.baseResH) {
+      this.editResWidth = inst.resWidth;
+      this.editResHeight = inst.resHeight;
+      this.editResWText = inst.resWidth > 0 ? inst.resWidth.toString() : '';
+      this.editResHText = inst.resHeight > 0 ? inst.resHeight.toString() : '';
+      this.syncResSelectIndex(inst.resWidth, inst.resHeight);
+      this.baseResW = inst.resWidth;
+      this.baseResH = inst.resHeight;
+    }
+    this.editKeepScreenOn = inst.keepScreenOn;
+    if (force || inst.mpHost !== this.baseMpHost) {
+      this.editMpHost = inst.mpHost;
+      this.baseMpHost = inst.mpHost;
+    }
+    this.editConsole = inst.consoleUnlocked === true;
+  }
+
   // Assigning the array and the two counters in one place keeps the "Mod n / m"
   // chip, the dock summary and the per-row toggles on the same snapshot.
+  // Called only on an actual change (poll signature gate), from refresh(), and
+  // from the explicit import/toggle/remove actions.
   private applyModEntries(inst: InstanceMeta): void {
     const entries: ModEntry[] = listInstanceMods(inst);
+    // The launcher's own helpers (GcTune / VfxPrewarm / PerfProbe) are exposed as
+    // toggles in 启动配置, so they must not also appear as user mods.
+    const visible: ModEntry[] = entries.filter((m: ModEntry) =>
+      BUILTIN_MOD_KEYS.indexOf(m.fileName) < 0);
     let enabled: number = 0;
-    for (let i = 0; i < entries.length; i++) {
-      if (entries[i].enabled) {
+    for (let i = 0; i < visible.length; i++) {
+      if (visible[i].enabled) {
         enabled++;
       }
     }
-    this.modTotalCount = entries.length;
     this.modEnabledCount = enabled;
-    this.modEntries = entries;
+    this.modTotalCount = visible.length;
+    this.modEntries = visible;
+    this.modsSig = this.modsSignature(inst);
+  }
+
+  /** Persist one launcher-level flag (built-in helper switches live here). */
+  private saveSettingsFlag(key: string, value: boolean, note: string): void {
+    const next: LauncherSettings = loadLauncherSettings();
+    if (key === 'perfTuningEnabled') {
+      next.perfTuningEnabled = value;
+    } else if (key === 'probeEnabled') {
+      next.probeEnabled = value;
+    }
+    saveLauncherSettings(next);
+    this.settings = next;
+    this.statusTip = note;
   }
 
   private scaleHint(scale: number): string {
@@ -913,194 +1598,315 @@ struct Launcher {
   @Builder
   m3Chip(label: string, fg: string, bg: string) {
     Text(label)
-      .fontSize(11)
+      .fontSize(10)
       .fontColor(fg)
       .fontWeight(FontWeight.Medium)
-      .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
       .borderRadius(this.radius.chip)
       .backgroundColor(bg)
+  }
+
+  @Builder
+  sectionHeader(title: string, microTag: string) {
+    Row({ space: 6 }) {
+      Row()
+        .width(3)
+        .height(14)
+        .borderRadius(1.5)
+        .backgroundColor(this.theme.accent)
+      Text(title)
+        .fontSize(13)
+        .fontColor(this.theme.fg)
+        .fontWeight(FontWeight.Bold)
+      Text(microTag)
+        .fontSize(9)
+        .fontFamily('monospace')
+        .fontColor(this.theme.dim)
+        .letterSpacing(0.6)
+    }
+    .alignItems(VerticalAlign.Center)
   }
 
   // Top App Bar
   @Builder
   topAppBar() {
     Row() {
-      Row({ space: 12 }) {
+      Row({ space: 10 }) {
         Image($r('app.media.app_icon'))
-          .width(32)
-          .height(32)
+          .width(28)
+          .height(28)
           .borderRadius(this.radius.btn)
-        Row({ space: 8 }) {
+          .border({ width: 1, color: this.theme.border })
+        Row({ space: 7 }) {
+          Row()
+            .width(3)
+            .height(14)
+            .borderRadius(1.5)
+            .backgroundColor(this.theme.accent)
           Text('HSL')
-            .fontSize(18)
+            .fontSize(16)
             .fontColor(this.theme.fg)
             .fontWeight(FontWeight.Bold)
           Text('杀戮尖塔 2')
-            .fontSize(13)
+            .fontSize(12)
             .fontColor(this.theme.fgSub)
+          Text('HARMONY PC')
+            .fontSize(9)
+            .fontFamily('monospace')
+            .fontColor(this.theme.onAccentSoft)
+            .backgroundColor(this.theme.accentSoft)
+            .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+            .borderRadius(this.radius.chip)
         }
         .alignItems(VerticalAlign.Center)
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Center)
 
-      Row({ space: 8 }) {
+      Row({ space: 6 }) {
         Button({ type: ButtonType.Normal }) {
-          Row({ space: 6 }) {
+          Row({ space: 5 }) {
             Circle({ width: 6, height: 6 }).fill(this.theme.tertiary)
             Text('一键安装')
-              .fontSize(12)
+              .fontSize(11)
               .fontColor(this.theme.onTertiarySoft)
               .fontWeight(FontWeight.Medium)
           }
         }
-        .height(34)
+        .height(30)
         .borderRadius(this.radius.btn)
-        .padding({ left: 14, right: 14 })
+        .padding({ left: 12, right: 12 })
         .backgroundColor(this.theme.tertiarySoft)
+        .border({ width: 1, color: this.theme.border })
         .onClick(() => { this.openOneClickModal(); })
 
         Button({ type: ButtonType.Normal }) {
-          Row({ space: 6 }) {
+          Row({ space: 5 }) {
             if (this.hasCrashLog) {
               Circle({ width: 6, height: 6 }).fill(this.theme.err)
             }
-            Text('日志').fontSize(12).fontColor(this.theme.fg)
+            Text('日志').fontSize(11).fontColor(this.theme.fg)
           }
         }
-        .height(34)
+        .height(30)
         .borderRadius(this.radius.btn)
-        .padding({ left: 14, right: 14 })
+        .padding({ left: 12, right: 12 })
         .backgroundColor(this.theme.btnSec)
+        .border({ width: 1, color: this.hasCrashLog ? this.theme.err : this.theme.border })
         .onClick(() => { router.pushUrl({ url: 'pages/Logs' }); })
 
         Button('设置', { type: ButtonType.Normal })
-          .height(34)
+          .height(30)
           .borderRadius(this.radius.btn)
-          .padding({ left: 14, right: 14 })
-          .fontSize(12)
+          .padding({ left: 12, right: 12 })
+          .fontSize(11)
           .fontColor(this.theme.fg)
           .backgroundColor(this.theme.btnSec)
+          .border({ width: 1, color: this.theme.border })
           .onClick(() => { router.pushUrl({ url: 'pages/Settings' }); })
       }
     }
     .width('100%')
-    .height(58)
-    .padding({ left: 20, right: 20 })
+    .height(48)
+    .padding({ left: 16, right: 16 })
     .backgroundColor(this.theme.bgDock)
     .border({ width: { bottom: 1 }, color: this.theme.border })
     .alignItems(VerticalAlign.Center)
   }
 
-  // Left narrow column: Runtime + Game Package + One-Click card
+  @Builder
+  mascotCard() {
+    Row({ space: 10 }) {
+      Stack() {
+        Image(this.resolveMascotState().img)
+          .width(50)
+          .height(50)
+          .objectFit(ImageFit.Contain)
+      }
+      .width(56)
+      .height(56)
+      .borderRadius(this.radius.item)
+      .backgroundColor(this.theme.bgCardAlt)
+      .border({
+        width: 1,
+        color: this.mascotHovered ? this.theme.borderHi : this.theme.borderSoft
+      })
+      .flexShrink(0)
+
+      Column({ space: 3 }) {
+        Row({ space: 5 }) {
+          Row()
+            .width(3)
+            .height(10)
+            .borderRadius(1.5)
+            .backgroundColor(this.theme.accent)
+          Text('COMPANION')
+            .fontSize(9)
+            .fontFamily('monospace')
+            .fontColor(this.theme.dim)
+            .letterSpacing(0.6)
+            .layoutWeight(1)
+          Text(this.resolveMascotState().tag)
+            .fontSize(9)
+            .fontFamily('monospace')
+            .fontWeight(FontWeight.Medium)
+            .fontColor(
+              this.resolveMascotState().tone === 'err' ? this.theme.err :
+              (this.resolveMascotState().tone === 'warn' ? this.theme.warn :
+              (this.resolveMascotState().tone === 'ok' ? this.theme.ok :
+              (this.resolveMascotState().tone === 'accent' ? this.theme.onAccentSoft : this.theme.fgSub)))
+            )
+            .backgroundColor(
+              this.resolveMascotState().tone === 'err' ? this.theme.errSoft :
+              (this.resolveMascotState().tone === 'warn' ? this.theme.warnSoft :
+              (this.resolveMascotState().tone === 'ok' ? this.theme.okSoft :
+              (this.resolveMascotState().tone === 'accent' ? this.theme.accentSoft : this.theme.bgCardAlt)))
+            )
+            .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+            .borderRadius(this.radius.chip)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        Text(this.resolveMascotState().line)
+          .fontSize(11)
+          .fontColor(this.theme.fgSub)
+          .lineHeight(15)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .height(74)
+    .padding({ left: 9, right: 10, top: 8, bottom: 8 })
+    .borderRadius(this.radius.card)
+    .backgroundColor(this.theme.bgCard)
+    .border({
+      width: 1,
+      color: this.mascotHovered ? this.theme.borderHi : this.theme.border
+    })
+    .alignItems(VerticalAlign.Center)
+    .animation({ duration: this.animMs(140), curve: Curve.FastOutSlowIn })
+    .onHover((hover: boolean) => { this.mascotHovered = hover; })
+    .onClick(() => { this.onMascotTap(); })
+  }
+
+  // Left narrow column: Runtime + Game Package + Quick One-Click + Mascot Companion
   @Builder
   packagesColumn() {
-    Column({ space: 12 }) {
+    Column({ space: 8 }) {
       // Runtime Card
-      Column({ space: 10 }) {
+      Column({ space: 7 }) {
         Row() {
-          Text('运行时')
-            .fontSize(14)
-            .fontColor(this.theme.fg)
-            .fontWeight(FontWeight.Medium)
-            .layoutWeight(1)
+          Row() {
+            this.sectionHeader('运行时', 'RUNTIME')
+          }.layoutWeight(1)
 
-          Row({ space: 6 }) {
+          Row({ space: 5 }) {
             Button('导入', { type: ButtonType.Normal })
-              .height(26)
+              .height(24)
               .borderRadius(this.radius.btn)
-              .fontSize(11)
+              .fontSize(10)
               .fontColor(this.theme.fgSub)
               .backgroundColor(this.theme.btnSec)
-              .padding({ left: 10, right: 10 })
+              .border({ width: 1, color: this.theme.border })
+              .padding({ left: 8, right: 8 })
               .enabled(!this.busy)
               .onClick(() => { this.quickImportRuntimeZip(); })
 
             Button('管理', { type: ButtonType.Normal })
-              .height(26)
+              .height(24)
               .borderRadius(this.radius.btn)
-              .fontSize(11)
+              .fontSize(10)
               .fontColor(this.theme.onAccentSoft)
               .backgroundColor(this.theme.accentSoft)
-              .padding({ left: 10, right: 10 })
+              .border({ width: 1, color: this.theme.borderSoft })
+              .padding({ left: 8, right: 8 })
               .onClick(() => { router.pushUrl({ url: 'pages/Runtime' }); })
           }
         }
         .width('100%')
 
-        // Two shipping runtimes: 稳定版（AOT）and 测试版（CoreCLR / DLL Mod）.
-        Column({ space: 6 }) {
-          ForEach(this.channels, (c: RuntimeChannel) => {
-            Row({ space: 10 }) {
-              Circle({ width: 7, height: 7 })
-                .fill(c.channel === this.settings.runtimeChannel
-                  ? this.theme.accent
-                  : (c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim)))
-              Column({ space: 2 }) {
-                Row({ space: 6 }) {
-                  Text(c.label)
-                    .fontSize(13)
-                    .fontColor(c.channel === this.settings.runtimeChannel ? this.theme.onAccentSoft : this.theme.fg)
-                    .fontWeight(c.channel === this.settings.runtimeChannel ? FontWeight.Medium : FontWeight.Normal)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
-                  Text(c.installed ? '已安装' : (c.downloaded ? '待安装' : '未安装'))
-                    .fontSize(10)
-                    .fontColor(c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim))
-                }
-                .width('100%')
-                Text(c.channel === 'coreclr' ? '支持 C# DLL Mod' : (c.channel === 'aot' ? '仅资源 Mod' : '预发布'))
-                  .fontSize(11)
-                  .fontColor(this.theme.dim)
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
+        // 3.0 Single-HAP + ZIP CoreCLR Runtime (single crisp card row)
+        Row({ space: 8 }) {
+          Circle({ width: 7, height: 7 })
+            .fill(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
+
+          Column({ space: 2 }) {
+            Row({ space: 6 }) {
+              Text('CoreCLR 运行时（ZIP）')
+                .fontSize(12)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              Text(this.isCoreclrInstalled() ? '已安装' : '未安装')
+                .fontSize(10)
+                .fontColor(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
+                .backgroundColor(this.isCoreclrInstalled() ? this.theme.okSoft : this.theme.warnSoft)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(this.radius.chip)
             }
             .width('100%')
-            .padding({ left: 12, right: 12, top: 9, bottom: 9 })
-            .borderRadius(this.radius.item)
-            .backgroundColor(c.channel === this.settings.runtimeChannel ? this.theme.accentSoft : this.theme.bgCardAlt)
-            .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
-            .onClick(() => { this.chooseChannel(c.channel); })
-          }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' +
-            (c.downloaded ? 'd' : 'n') + '_' + c.versionCode.toString())
+
+            Text(this.coreclrRuntimeSubtitle())
+              .fontSize(10)
+              .fontColor(this.theme.dim)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
         }
         .width('100%')
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        .borderRadius(this.radius.item)
+        .backgroundColor(this.isCoreclrInstalled() ? this.theme.bgCardAlt : this.theme.bgInput)
+        .border({
+          width: 1,
+          color: this.isCoreclrInstalled() ? this.theme.borderSoft : this.theme.border
+        })
+        .onClick(() => {
+          this.touchMascotIdle();
+          router.pushUrl({ url: 'pages/Runtime' });
+        })
       }
       .width('100%')
-      .padding(14)
+      .padding(10)
       .borderRadius(this.radius.card)
       .backgroundColor(this.theme.bgCard)
       .border({ width: 1, color: this.theme.border })
 
       // Game Package Card
-      Column({ space: 10 }) {
+      Column({ space: 7 }) {
         Row() {
-          Text('游戏包')
-            .fontSize(14)
-            .fontColor(this.theme.fg)
-            .fontWeight(FontWeight.Medium)
-            .layoutWeight(1)
+          Row() {
+            this.sectionHeader('游戏包', 'GAME PACK')
+          }.layoutWeight(1)
 
-          Row({ space: 6 }) {
+          Row({ space: 5 }) {
             Button('导入', { type: ButtonType.Normal })
-              .height(26)
+              .height(24)
               .borderRadius(this.radius.btn)
-              .fontSize(11)
+              .fontSize(10)
               .fontColor(this.theme.accentText)
               .fontWeight(FontWeight.Medium)
               .backgroundColor(this.theme.accent)
-              .padding({ left: 10, right: 10 })
+              .padding({ left: 8, right: 8 })
               .onClick(() => { router.pushUrl({ url: 'pages/Import' }); })
 
             Button('扫描', { type: ButtonType.Normal })
-              .height(26)
+              .height(24)
               .borderRadius(this.radius.btn)
-              .fontSize(11)
+              .fontSize(10)
               .fontColor(this.theme.fgSub)
               .backgroundColor(this.theme.btnSec)
-              .padding({ left: 10, right: 10 })
+              .border({ width: 1, color: this.theme.border })
+              .padding({ left: 8, right: 8 })
               .enabled(!this.busy)
               .onClick(() => { this.scanDownload(); })
           }
@@ -1111,52 +1917,55 @@ struct Launcher {
         // the GPU would transcode them on the CPU at first draw.
         if (this.selectedVersionMeta() !== undefined &&
           this.selectedVersionMeta()!.textureFormat === 'desktop') {
-          Row({ space: 8 }) {
+          Row({ space: 6 }) {
             Text(textureFormatHint('desktop'))
               .fontSize(10)
               .fontColor(this.theme.warn)
               .layoutWeight(1)
-              .maxLines(4)
+              .maxLines(3)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .width('100%')
-          .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+          .padding({ left: 8, right: 8, top: 6, bottom: 6 })
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.warnSoft)
+          .border({ width: 1, color: this.theme.warn })
         }
 
         if (this.versions.length === 0) {
-          Column({ space: 4 }) {
+          Column({ space: 3 }) {
             Text('未导入游戏包')
-              .fontSize(13)
+              .fontSize(12)
               .fontColor(this.theme.warn)
               .fontWeight(FontWeight.Medium)
             Text('拖入 .pck / .zip 或一键安装')
-              .fontSize(11)
+              .fontSize(10)
               .fontColor(this.theme.fgSub)
           }
           .width('100%')
-          .padding(12)
+          .padding(10)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgCardAlt)
+          .border({ width: 1, color: this.theme.border })
           .alignItems(HorizontalAlign.Start)
         } else {
           Scroll() {
-            Column({ space: 6 }) {
+            Column({ space: 5 }) {
               ForEach(this.versions, (v: VersionMeta) => {
-                Row({ space: 10 }) {
+                Row({ space: 8 }) {
                   Circle({ width: 7, height: 7 })
                     .fill(v.id === this.editVersionId ? this.theme.accent : this.theme.dim)
                   Column({ space: 2 }) {
                     Text(v.name)
-                      .fontSize(13)
+                      .fontSize(12)
                       .fontColor(v.id === this.editVersionId ? this.theme.onAccentSoft : this.theme.fg)
                       .fontWeight(v.id === this.editVersionId ? FontWeight.Medium : FontWeight.Normal)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Row({ space: 6 }) {
+                    Row({ space: 5 }) {
                       Text(formatBytes(v.pckBytes))
-                        .fontSize(11)
+                        .fontSize(10)
+                        .fontFamily('monospace')
                         .fontColor(v.id === this.editVersionId ? this.theme.fgSub : this.theme.dim)
                       if (!isVersionReady(v.id)) {
                         Text('缺失').fontSize(10).fontColor(this.theme.err)
@@ -1173,49 +1982,74 @@ struct Launcher {
                   .layoutWeight(1)
                 }
                 .width('100%')
-                .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
                 .borderRadius(this.radius.item)
                 .backgroundColor(v.id === this.editVersionId ? this.theme.accentSoft : this.theme.bgCardAlt)
-                .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
-                .onClick(() => { this.chooseVersion(v.id); })
+                .border({
+                  width: 1,
+                  color: v.id === this.editVersionId ? this.theme.borderHi : this.theme.border
+                })
+                .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                .onClick(() => {
+                  this.touchMascotIdle();
+                  this.chooseVersion(v.id);
+                })
               }, (v: VersionMeta) => v.id + '_' + v.name + '_' + v.pckBytes.toString() + '_' +
                 (v.textureFormat !== undefined ? v.textureFormat : ''))
             }
             .width('100%')
+            .justifyContent(FlexAlign.Start)
+            .alignItems(HorizontalAlign.Start)
           }
-          .constraintSize({ maxHeight: 220 })
+          .layoutWeight(1)
+          .align(Alignment.Top)
           .scrollBar(BarState.Off)
         }
       }
       .width('100%')
-      .padding(14)
+      .layoutWeight(1)
+      .padding(10)
       .borderRadius(this.radius.card)
       .backgroundColor(this.theme.bgCard)
       .border({ width: 1, color: this.theme.border })
+      .alignItems(HorizontalAlign.Start)
 
       // Quick One-Click Card
-      Column({ space: 6 }) {
+      Column({ space: 3 }) {
         Row() {
           Text('快速安装')
-            .fontSize(13)
+            .fontSize(12)
             .fontColor(this.theme.onTertiarySoft)
             .fontWeight(FontWeight.Medium)
             .layoutWeight(1)
           Text('GitHub / CDN')
-            .fontSize(11)
+            .fontSize(10)
+            .fontFamily('monospace')
             .fontColor(this.theme.tertiary)
         }
         .width('100%')
-        Text('一键拉取最新运行时与 Diet 包，或直接拖拽文件到窗口。')
-          .fontSize(11)
+        Text('一键拉取运行时与 Diet 包，或拖拽文件导入')
+          .fontSize(10)
           .fontColor(this.theme.fgSub)
-          .lineHeight(17)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
-      .padding(14)
+      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
       .borderRadius(this.radius.card)
       .backgroundColor(this.theme.tertiarySoft)
-      .onClick(() => { this.openOneClickModal(); })
+      .border({
+        width: 1,
+        color: this.quickInstallHovered ? this.theme.borderHi : this.theme.border
+      })
+      .animation({ duration: this.animMs(140), curve: Curve.FastOutSlowIn })
+      .onHover((hover: boolean) => { this.quickInstallHovered = hover; })
+      .onClick(() => {
+        this.touchMascotIdle();
+        this.openOneClickModal();
+      })
+
+      this.mascotCard()
     }
     .width(268)
     .height('100%')
@@ -1225,62 +2059,126 @@ struct Launcher {
   // Middle vertical column: Display, Resolution Select, Render Scale, Network, Console
   @Builder
   configColumn() {
-    Column({ space: 12 }) {
-      Text('启动配置')
-        .fontSize(15)
-        .fontColor(this.theme.fg)
-        .fontWeight(FontWeight.Medium)
-        .width('100%')
+    Column({ space: 6 }) {
+      this.sectionHeader('启动配置', 'LAUNCH CONFIG')
 
       Scroll() {
-        Column({ space: 10 }) {
-          // 1. Window Mode & Resolution Select
-          Column({ space: 10 }) {
-            Row() {
+        Column({ space: 6 }) {
+          // 1. Window Mode, Animation Speed, Particle Density & Resolution Select
+          Column({ space: 5 }) {
+            Row({ space: 8 }) {
               Text('显示模式')
-                .fontSize(13)
+                .fontSize(11)
                 .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
-                .layoutWeight(1)
-              Text(this.windowModeLabel(this.editWindowMode))
-                .fontSize(12)
-                .fontColor(this.theme.accent)
-            }
-            .width('100%')
+                .width(52)
 
-            Row({ space: 4 }) {
-              ForEach(WINDOW_MODES, (opt: SegmentedOption) => {
-                Button(opt.label, { type: ButtonType.Normal })
-                  .height(30)
-                  .borderRadius(this.radius.btn)
-                  .fontSize(12)
-                  .fontWeight(this.editWindowMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
-                  .layoutWeight(1)
-                  .backgroundColor(this.editWindowMode === opt.id ? this.theme.accentSoft : Color.Transparent)
-                  .fontColor(this.editWindowMode === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
-                  .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-                  .onClick(() => {
-                    this.editWindowMode = opt.id;
-                    this.saveEdits('显示模式 ' + opt.label);
-                  })
-              }, (opt: SegmentedOption) => opt.id)
+              Row({ space: 3 }) {
+                ForEach(WINDOW_MODES, (opt: SegmentedOption) => {
+                  Button(opt.label, { type: ButtonType.Normal })
+                    .height(24)
+                    .padding({ left: 4, right: 4 })
+                    .borderRadius(this.radius.btn)
+                    .fontSize(11)
+                    .fontWeight(this.editWindowMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                    .layoutWeight(1)
+                    .backgroundColor(this.editWindowMode === opt.id ? this.theme.accent : Color.Transparent)
+                    .fontColor(this.editWindowMode === opt.id ? this.theme.accentText : this.theme.fgSub)
+                    .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                    .onClick(() => {
+                      this.editWindowMode = opt.id;
+                      this.saveEdits('显示模式 ' + opt.label);
+                    })
+                }, (opt: SegmentedOption) => opt.id)
+              }
+              .layoutWeight(1)
+              .padding(2)
+              .borderRadius(this.radius.item)
+              .backgroundColor(this.theme.bgInput)
+              .border({ width: 1, color: this.theme.border })
             }
             .width('100%')
-            .padding(3)
-            .borderRadius(this.radius.item)
-            .backgroundColor(this.theme.bgInput)
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: 8 }) {
+              Text('动画速度')
+                .fontSize(11)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .width(52)
+
+              Row({ space: 3 }) {
+                ForEach(FAST_MODES, (opt: SegmentedOption) => {
+                  Button(opt.label, { type: ButtonType.Normal })
+                    .height(24)
+                    .padding({ left: 4, right: 4 })
+                    .borderRadius(this.radius.btn)
+                    .fontSize(11)
+                    .fontWeight(this.editFastMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                    .layoutWeight(1)
+                    .backgroundColor(this.editFastMode === opt.id ? this.theme.accent : Color.Transparent)
+                    .fontColor(this.editFastMode === opt.id ? this.theme.accentText : this.theme.fgSub)
+                    .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                    .onClick(() => {
+                      this.editFastMode = opt.id;
+                      this.saveEdits('动画速度 ' + opt.label);
+                    })
+                }, (opt: SegmentedOption) => opt.id)
+              }
+              .layoutWeight(1)
+              .padding(2)
+              .borderRadius(this.radius.item)
+              .backgroundColor(this.theme.bgInput)
+              .border({ width: 1, color: this.theme.border })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: 8 }) {
+              Text('粒子效果')
+                .fontSize(11)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .width(52)
+
+              Row({ space: 3 }) {
+                ForEach(PARTICLE_MODES, (opt: SegmentedOption) => {
+                  Button(opt.label, { type: ButtonType.Normal })
+                    .height(24)
+                    .padding({ left: 4, right: 4 })
+                    .borderRadius(this.radius.btn)
+                    .fontSize(11)
+                    .fontWeight(this.editParticleDensity === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                    .layoutWeight(1)
+                    .backgroundColor(this.editParticleDensity === opt.id ? this.theme.accent : Color.Transparent)
+                    .fontColor(this.editParticleDensity === opt.id ? this.theme.accentText : this.theme.fgSub)
+                    .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                    .onClick(() => {
+                      this.editParticleDensity = opt.id;
+                      this.saveEdits('粒子效果 ' + opt.label);
+                    })
+                }, (opt: SegmentedOption) => opt.id)
+              }
+              .layoutWeight(1)
+              .padding(2)
+              .borderRadius(this.radius.item)
+              .backgroundColor(this.theme.bgInput)
+              .border({ width: 1, color: this.theme.border })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
 
             // In-game style Resolution Select dropdown
-            Row() {
+            Row({ space: 8 }) {
               Text('分辨率')
-                .fontSize(13)
+                .fontSize(11)
                 .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
-                .layoutWeight(1)
+                .width(52)
               Select(RES_SELECT_ITEMS)
                 .selected(this.editResIndex)
                 .value(this.currentResSelectLabel())
-                .font({ size: 12, weight: FontWeight.Medium })
+                .font({ size: 11, weight: FontWeight.Medium })
                 .fontColor(this.theme.fg)
                 .selectedOptionBgColor(this.theme.accentSoft)
                 .selectedOptionFontColor(this.theme.onAccentSoft)
@@ -1289,8 +2187,8 @@ struct Launcher {
                 .menuBackgroundColor(this.theme.bgCard)
                 .backgroundColor(this.theme.bgInput)
                 .borderRadius(this.radius.input)
-                .height(34)
-                .width(176)
+                .height(28)
+                .layoutWeight(1)
                 .onSelect((index: number) => {
                   this.onSelectResolution(index);
                 })
@@ -1299,11 +2197,12 @@ struct Launcher {
             .alignItems(VerticalAlign.Center)
 
             if (this.editResCustom) {
-              Row({ space: 8 }) {
+              Row({ space: 6 }) {
                 TextInput({ text: this.editResWText, placeholder: '宽 (如 1600)' })
                   .layoutWeight(1)
-                  .height(34)
-                  .fontSize(12)
+                  .height(28)
+                  .fontSize(11)
+                  .fontFamily('monospace')
                   .fontColor(this.theme.fg)
                   .placeholderColor(this.theme.dim)
                   .backgroundColor(this.theme.bgInput)
@@ -1313,11 +2212,12 @@ struct Launcher {
                     this.editResWText = v;
                     this.applyCustomResolution();
                   })
-                Text('×').fontSize(13).fontColor(this.theme.dim)
+                Text('×').fontSize(12).fontColor(this.theme.dim)
                 TextInput({ text: this.editResHText, placeholder: '高 (如 900)' })
                   .layoutWeight(1)
-                  .height(34)
-                  .fontSize(12)
+                  .height(28)
+                  .fontSize(11)
+                  .fontFamily('monospace')
                   .fontColor(this.theme.fg)
                   .placeholderColor(this.theme.dim)
                   .backgroundColor(this.theme.bgInput)
@@ -1332,21 +2232,23 @@ struct Launcher {
             }
           }
           .width('100%')
-          .padding(14)
+          .padding(8)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgCardAlt)
+          .border({ width: 1, color: this.theme.border })
 
           // 2. Render Scale
-          Column({ space: 8 }) {
+          Column({ space: 4 }) {
             Row() {
               Text('渲染倍率')
-                .fontSize(13)
+                .fontSize(11)
                 .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
                 .layoutWeight(1)
               Row({ space: 6 }) {
                 Text(this.editScale.toFixed(2) + 'x')
-                  .fontSize(14)
+                  .fontSize(12)
+                  .fontFamily('monospace')
                   .fontColor(this.theme.accent)
                   .fontWeight(FontWeight.Bold)
                 this.m3Chip(this.scaleHint(this.editScale), this.theme.onAccentSoft, this.theme.accentSoft)
@@ -1357,6 +2259,7 @@ struct Launcher {
 
             Slider({ value: this.editScale, min: 0.25, max: 1.5, step: 0.05 })
               .width('100%')
+              .height(26)
               .selectedColor(this.theme.accent)
               .trackColor(this.theme.bgTrack)
               .onChange((v: number) => {
@@ -1364,15 +2267,22 @@ struct Launcher {
                 this.saveEdits();
               })
 
-            Row({ space: 6 }) {
+            Row({ space: 4 }) {
               ForEach(SCALE_PRESETS, (preset: number) => {
                 Button(preset.toFixed(2) + 'x', { type: ButtonType.Normal })
-                  .height(26)
-                  .fontSize(11)
+                  .height(22)
+                  .padding({ left: 2, right: 2 })
+                  .fontSize(10)
+                  .fontFamily('monospace')
+                  .fontWeight(Math.abs(this.editScale - preset) < 0.01 ? FontWeight.Medium : FontWeight.Normal)
                   .layoutWeight(1)
                   .borderRadius(this.radius.btn)
-                  .backgroundColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.accentSoft : this.theme.bgInput)
-                  .fontColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.onAccentSoft : this.theme.fgSub)
+                  .backgroundColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.accent : this.theme.bgInput)
+                  .fontColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.accentText : this.theme.fgSub)
+                  .border({
+                    width: 1,
+                    color: Math.abs(this.editScale - preset) < 0.01 ? this.theme.borderHi : this.theme.border
+                  })
                   .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
                   .onClick(() => {
                     this.editScale = preset;
@@ -1383,21 +2293,22 @@ struct Launcher {
             .width('100%')
           }
           .width('100%')
-          .padding(14)
+          .padding(8)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgCardAlt)
+          .border({ width: 1, color: this.theme.border })
 
           // 3. Multiplayer Relay
-          Column({ space: 8 }) {
+          Column({ space: 4 }) {
             Row() {
               Text('联机中继')
-                .fontSize(13)
+                .fontSize(11)
                 .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
                 .layoutWeight(1)
               if (this.editMpHost.length > 0) {
                 Text('清空')
-                  .fontSize(11)
+                  .fontSize(10)
                   .fontColor(this.theme.accent)
                   .onClick(() => {
                     this.editMpHost = '';
@@ -1408,11 +2319,13 @@ struct Launcher {
             .width('100%')
 
             TextInput({ text: this.editMpHost, placeholder: '可选，如 192.168.1.10:33772' })
-              .height(36)
+              .height(30)
+              .padding({ left: 8, right: 8, top: 0, bottom: 0 })
               .backgroundColor(this.theme.bgInput)
               .fontColor(this.theme.fg)
               .placeholderColor(this.theme.dim)
-              .fontSize(12)
+              .fontSize(11)
+              .fontFamily('monospace')
               .borderRadius(this.radius.input)
               .onChange((v: string) => {
                 this.editMpHost = v;
@@ -1420,71 +2333,160 @@ struct Launcher {
               })
           }
           .width('100%')
-          .padding(14)
+          .padding(8)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgCardAlt)
+          .border({ width: 1, color: this.theme.border })
           .alignItems(HorizontalAlign.Start)
 
-          // 4. Toggles & Cache
-          Column({ space: 10 }) {
-            Row() {
-              Column({ space: 2 }) {
-                Text('保持屏幕常亮')
-                  .fontSize(13)
-                  .fontColor(this.theme.fg)
-                  .fontWeight(FontWeight.Medium)
-                Text('游戏运行时阻止息屏')
-                  .fontSize(11)
-                  .fontColor(this.theme.dim)
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
+          // 4. Toggles (2x2 compact grid) & Cache
+          Column({ space: 6 }) {
+            Row({ space: 6 }) {
+              Row({ space: 2 }) {
+                Column({ space: 1 }) {
+                  Text('保持屏幕常亮')
+                    .fontSize(11)
+                    .fontColor(this.theme.fg)
+                    .fontWeight(FontWeight.Medium)
+                    .maxLines(1)
+                  Text('游戏时阻止息屏')
+                    .fontSize(9)
+                    .fontColor(this.theme.dim)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
 
-              Toggle({ type: ToggleType.Switch, isOn: this.editKeepScreenOn })
-                .selectedColor(this.theme.accent)
-                .onChange((on: boolean) => {
-                  this.editKeepScreenOn = on;
-                  this.saveEdits(on ? '已开启屏幕常亮' : '已关闭屏幕常亮');
-                })
+                Toggle({ type: ToggleType.Switch, isOn: this.editKeepScreenOn })
+                  .selectedColor(this.theme.accent)
+                  .scale({ x: 0.78, y: 0.78 })
+                  .onChange((on: boolean) => {
+                    this.editKeepScreenOn = on;
+                    this.saveEdits(on ? '已开启屏幕常亮' : '已关闭屏幕常亮');
+                  })
+              }
+              .layoutWeight(1)
+              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+              .borderRadius(this.radius.btn)
+              .backgroundColor(this.theme.bgInput)
+              .border({ width: 1, color: this.editKeepScreenOn ? this.theme.borderSoft : this.theme.border })
+              .alignItems(VerticalAlign.Center)
+
+              Row({ space: 2 }) {
+                Column({ space: 1 }) {
+                  Text('性能优化')
+                    .fontSize(11)
+                    .fontColor(this.theme.fg)
+                    .fontWeight(FontWeight.Medium)
+                    .maxLines(1)
+                  Text('跳过强GC · 预热VFX')
+                    .fontSize(9)
+                    .fontColor(this.theme.dim)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.editPerfTuning })
+                  .selectedColor(this.theme.accent)
+                  .scale({ x: 0.78, y: 0.78 })
+                  .onChange((on: boolean) => {
+                    this.editPerfTuning = on;
+                    this.saveSettingsFlag('perfTuningEnabled', on,
+                      on ? '已开启性能优化' : '已关闭性能优化');
+                    this.touchMascotIdle();
+                  })
+              }
+              .layoutWeight(1)
+              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+              .borderRadius(this.radius.btn)
+              .backgroundColor(this.theme.bgInput)
+              .border({ width: 1, color: this.editPerfTuning ? this.theme.borderSoft : this.theme.border })
+              .alignItems(VerticalAlign.Center)
+            }
+            .width('100%')
+
+            Row({ space: 6 }) {
+              Row({ space: 2 }) {
+                Column({ space: 1 }) {
+                  Text('诊断探针')
+                    .fontSize(11)
+                    .fontColor(this.theme.fg)
+                    .fontWeight(FontWeight.Medium)
+                    .maxLines(1)
+                  Text('逐帧帧时/GC日志')
+                    .fontSize(9)
+                    .fontColor(this.theme.dim)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.editProbe })
+                  .selectedColor(this.theme.accent)
+                  .scale({ x: 0.78, y: 0.78 })
+                  .onChange((on: boolean) => {
+                    this.editProbe = on;
+                    this.saveSettingsFlag('probeEnabled', on,
+                      on ? '已开启诊断探针' : '已关闭诊断探针');
+                    this.touchMascotIdle();
+                  })
+              }
+              .layoutWeight(1)
+              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+              .borderRadius(this.radius.btn)
+              .backgroundColor(this.theme.bgInput)
+              .border({ width: 1, color: this.editProbe ? this.theme.borderSoft : this.theme.border })
+              .alignItems(VerticalAlign.Center)
+
+              Row({ space: 2 }) {
+                Column({ space: 1 }) {
+                  Text('开发者控制台')
+                    .fontSize(11)
+                    .fontColor(this.theme.fg)
+                    .fontWeight(FontWeight.Medium)
+                    .maxLines(1)
+                  Text(this.consoleFileCount > 0 ? '按 ~ 呼出' : '进游戏后生效')
+                    .fontSize(9)
+                    .fontColor(this.theme.dim)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.editConsole })
+                  .selectedColor(this.theme.accent)
+                  .scale({ x: 0.78, y: 0.78 })
+                  .onChange((on: boolean) => {
+                    this.editConsole = on;
+                    this.saveEdits(on ? '已开启控制台' : '已关闭控制台');
+                  })
+              }
+              .layoutWeight(1)
+              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+              .borderRadius(this.radius.btn)
+              .backgroundColor(this.theme.bgInput)
+              .border({ width: 1, color: this.editConsole ? this.theme.borderSoft : this.theme.border })
+              .alignItems(VerticalAlign.Center)
             }
             .width('100%')
 
             Divider().color(this.theme.border).strokeWidth(1)
 
             Row() {
-              Column({ space: 2 }) {
-                Text('开发者控制台')
-                  .fontSize(13)
-                  .fontColor(this.theme.fg)
-                  .fontWeight(FontWeight.Medium)
-                Text(this.consoleFileCount > 0 ? '游戏内按 ~ 呼出' : '首次进入游戏后生效')
-                  .fontSize(11)
-                  .fontColor(this.theme.dim)
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              Toggle({ type: ToggleType.Switch, isOn: this.editConsole })
-                .selectedColor(this.theme.accent)
-                .onChange((on: boolean) => {
-                  this.editConsole = on;
-                  this.saveEdits(on ? '已开启控制台' : '已关闭控制台');
-                })
-            }
-            .width('100%')
-
-            Divider().color(this.theme.border).strokeWidth(1)
-
-            Row() {
-              Column({ space: 2 }) {
+              Column({ space: 1 }) {
                 Text('运行缓存')
-                  .fontSize(13)
+                  .fontSize(11)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
                 Text(this.cacheSynced
                   ? '已同步就绪'
                   : (isVersionReady(this.editVersionId) ? '启动时自动同步' : '等待游戏包'))
-                  .fontSize(11)
+                  .fontSize(10)
                   .fontColor(this.cacheSynced ? this.theme.ok : this.theme.dim)
               }
               .alignItems(HorizontalAlign.Start)
@@ -1492,12 +2494,12 @@ struct Launcher {
 
               if (isVersionReady(this.editVersionId) && !this.cacheSynced) {
                 Button('预同步', { type: ButtonType.Normal })
-                  .height(26)
+                  .height(23)
                   .borderRadius(this.radius.btn)
-                  .fontSize(11)
+                  .fontSize(10)
                   .fontColor(this.theme.onAccentSoft)
                   .backgroundColor(this.theme.accentSoft)
-                  .padding({ left: 10, right: 10 })
+                  .padding({ left: 8, right: 8 })
                   .enabled(!this.busy)
                   .onClick(() => { this.syncCacheNow(); })
               } else {
@@ -1507,23 +2509,38 @@ struct Launcher {
                   this.cacheSynced ? this.theme.okSoft : this.theme.bgInput
                 )
               }
+              Button('重置着色器', { type: ButtonType.Normal })
+                .height(23)
+                .borderRadius(this.radius.btn)
+                .fontSize(10)
+                .fontColor(this.theme.onAccentSoft)
+                .backgroundColor(this.theme.accentSoft)
+                .border({ width: 1, color: this.theme.borderSoft })
+                .padding({ left: 8, right: 8 })
+                .margin({ left: 5 })
+                .enabled(!this.busy)
+                .onClick(() => { this.rewarmShaders(); })
             }
             .width('100%')
           }
           .width('100%')
-          .padding(14)
+          .padding(8)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgCardAlt)
+          .border({ width: 1, color: this.theme.border })
         }
         .width('100%')
-        .padding({ bottom: 4 })
+        .justifyContent(FlexAlign.Start)
+        .alignItems(HorizontalAlign.Start)
+        .padding({ bottom: 2 })
       }
       .layoutWeight(1)
+      .align(Alignment.Top)
       .scrollBar(BarState.Off)
     }
-    .width(340)
+    .width(328)
     .height('100%')
-    .padding(14)
+    .padding(9)
     .borderRadius(this.radius.card)
     .backgroundColor(this.theme.bgCard)
     .border({ width: 1, color: this.theme.border })
@@ -1533,78 +2550,75 @@ struct Launcher {
   // Right dedicated column: Mods
   @Builder
   modsColumn() {
-    Column({ space: 12 }) {
-      Row() {
+    Column({ space: 8 }) {
+      Row({ space: 6 }) {
         Row({ space: 8 }) {
-          Text('Mod')
-            .fontSize(15)
-            .fontColor(this.theme.fg)
+          this.sectionHeader('Mod', 'MOD LOADOUT')
+          Text(this.modEnabledCount.toString() + ' / ' + this.modTotalCount.toString())
+            .fontSize(10)
+            .fontFamily('monospace')
             .fontWeight(FontWeight.Medium)
-          this.m3Chip(
-            this.modEnabledCount.toString() + ' / ' + this.modTotalCount.toString(),
-            this.modEnabledCount > 0 ? this.theme.onAccentSoft : this.theme.dim,
-            this.modEnabledCount > 0 ? this.theme.accentSoft : this.theme.bgCardAlt
-          )
+            .fontColor(this.modEnabledCount > 0 ? this.theme.onAccentSoft : this.theme.dim)
+            .backgroundColor(this.modEnabledCount > 0 ? this.theme.accentSoft : this.theme.bgCardAlt)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(this.radius.chip)
         }
         .alignItems(VerticalAlign.Center)
         .layoutWeight(1)
 
-        Row({ space: 6 }) {
+        Row({ space: 5 }) {
+          if (this.modTotalCount > 0) {
+            Button(this.modEnabledCount === this.modTotalCount ? '全部禁用' : '全部启用',
+              { type: ButtonType.Normal })
+              .height(26)
+              .borderRadius(this.radius.btn)
+              .fontSize(11)
+              .fontColor(this.modEnabledCount === this.modTotalCount ? this.theme.fgSub : this.theme.onAccentSoft)
+              .backgroundColor(this.modEnabledCount === this.modTotalCount ? this.theme.btnSec : this.theme.accentSoft)
+              .border({
+                width: 1,
+                color: this.modEnabledCount === this.modTotalCount ? this.theme.border : this.theme.borderSoft
+              })
+              .padding({ left: 9, right: 9 })
+              .onClick(() => {
+                this.toggleAllMods(this.modEnabledCount !== this.modTotalCount);
+              })
+          }
+
           Button('+ 导入 zip', { type: ButtonType.Normal })
-            .height(28)
+            .height(26)
             .borderRadius(this.radius.btn)
-            .fontSize(12)
+            .fontSize(11)
             .fontColor(this.theme.fg)
             .backgroundColor(this.theme.btnSec)
-            .padding({ left: 10, right: 10 })
+            .border({ width: 1, color: this.theme.border })
+            .padding({ left: 9, right: 9 })
             .onClick(() => { this.pickAndAddMods(); })
 
           Button('+ 文件夹', { type: ButtonType.Normal })
-            .height(28)
+            .height(26)
             .borderRadius(this.radius.btn)
-            .fontSize(12)
+            .fontSize(11)
             .fontColor(this.theme.fg)
             .backgroundColor(this.theme.btnSec)
-            .padding({ left: 10, right: 10 })
+            .border({ width: 1, color: this.theme.border })
+            .padding({ left: 9, right: 9 })
             .onClick(() => { this.pickAndAddModFolder(); })
         }
       }
       .width('100%')
 
-      // Non-blocking hint: DLL mods are enabled but the AOT channel cannot load
-      // them, so the game would come up unmodded with no explanation.
-      if (this.dllModsBlocked()) {
-        Row({ space: 8 }) {
-          Text('DLL Mod 需要「' + channelLabel('coreclr') + '」运行时（AOT 通道只能加载资源 Mod）')
-            .fontSize(11)
-            .fontColor(this.theme.warn)
-            .layoutWeight(1)
-          Button('切换', { type: ButtonType.Normal })
-            .height(24)
-            .borderRadius(this.radius.chip)
-            .fontSize(11)
-            .fontColor(this.theme.accentText)
-            .backgroundColor(this.theme.accent)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => { this.switchToCoreclr(); })
-        }
-        .width('100%')
-        .padding({ left: 10, right: 8, top: 6, bottom: 6 })
-        .borderRadius(this.radius.item)
-        .backgroundColor(this.theme.warnSoft)
-      }
-
       if (this.modEntries.length === 0) {
-        Column({ space: 8 }) {
+        Column({ space: 6 }) {
           Text('暂无 Mod')
-            .fontSize(14)
+            .fontSize(13)
             .fontColor(this.theme.fgSub)
             .fontWeight(FontWeight.Medium)
           Text('拖入 .zip / 文件夹 / .pck / .dll，会自动识别并整理')
-            .fontSize(12)
+            .fontSize(11)
             .fontColor(this.theme.dim)
           Text('多层压缩包、一个包含多个 Mod、清单缺字段都能处理')
-            .fontSize(11)
+            .fontSize(10)
             .fontColor(this.theme.dim)
         }
         .width('100%')
@@ -1616,16 +2630,27 @@ struct Launcher {
         .border({ width: 1, color: this.theme.borderSoft, style: BorderStyle.Dashed })
       } else {
         Scroll() {
-          Column({ space: 8 }) {
-            ForEach(this.modEntries, (m: ModEntry) => {
-              Row({ space: 10 }) {
+          Column({ space: 6 }) {
+            ForEach(this.modEntries, (m: ModEntry, idx: number) => {
+              Row({ space: 8 }) {
+                // Monospace order badge (#01, #02, ...)
+                Text('#' + (idx + 1).toString().padStart(2, '0'))
+                  .fontSize(10)
+                  .fontFamily('monospace')
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(m.enabled ? this.theme.onAccentSoft : this.theme.dim)
+                  .backgroundColor(m.enabled ? this.theme.accentSoft : this.theme.bgCard)
+                  .padding({ left: 5, right: 5, top: 3, bottom: 3 })
+                  .borderRadius(this.radius.chip)
+                  .flexShrink(0)
+
                 // Bounded info column: every row width('100%') + the flexible
                 // text gets layoutWeight(1), so long names/chips ellipsize
-                // instead of pushing into the delete button.
-                Column({ space: 4 }) {
-                  Row({ space: 6 }) {
+                // instead of pushing into the action buttons.
+                Column({ space: 3 }) {
+                  Row({ space: 5 }) {
                     Text(m.displayName)
-                      .fontSize(13)
+                      .fontSize(12)
                       .fontColor(m.enabled ? this.theme.fg : this.theme.fgSub)
                       .fontWeight(FontWeight.Medium)
                       .maxLines(1)
@@ -1636,17 +2661,13 @@ struct Launcher {
                       this.m3Chip(this.versionLabel(m.version), this.theme.fgSub, this.theme.bgCard)
                     }
                     if (m.hasDll) {
-                      this.m3Chip(
-                        channelSupportsDll(this.settings.runtimeChannel) ? 'DLL' : 'DLL·需 CoreCLR',
-                        channelSupportsDll(this.settings.runtimeChannel) ? this.theme.ok : this.theme.err,
-                        channelSupportsDll(this.settings.runtimeChannel) ? this.theme.okSoft : this.theme.errSoft
-                      )
+                      this.m3Chip('DLL', this.theme.ok, this.theme.okSoft)
                     }
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
 
-                  Row({ space: 6 }) {
+                  Row({ space: 5 }) {
                     if (m.kind === 'autoload') {
                       this.m3Chip('脚本', this.theme.info, this.theme.infoSoft)
                     }
@@ -1660,9 +2681,10 @@ struct Launcher {
                       )
                     }
                     Text(m.fileName + ' · ' + (m.isDirEntry
-                      ? (m.files.toString() + ' 个文件 · ' + formatBytes(m.bytes))
+                      ? (m.files.toString() + ' 文件 · ' + formatBytes(m.bytes))
                       : formatBytes(m.bytes)))
-                      .fontSize(11)
+                      .fontSize(10)
+                      .fontFamily('monospace')
                       .fontColor(this.theme.dim)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1675,40 +2697,92 @@ struct Launcher {
                 .layoutWeight(1)
                 .constraintSize({ minWidth: 0 })
 
-                Row({ space: 8 }) {
-                  Button('×', { type: ButtonType.Normal })
-                    .width(26)
-                    .height(26)
-                    .borderRadius(this.radius.btn)
-                    .fontSize(14)
-                    .fontColor(this.theme.err)
-                    .backgroundColor(this.theme.errSoft)
-                    .onClick(() => { this.removeMod(m.fileName); })
+                Row({ space: 4 }) {
+                  Stack({ alignContent: Alignment.Center }) {
+                    Text('↑')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.theme.fg)
+                  }
+                  .width(24)
+                  .height(24)
+                  .borderRadius(this.radius.btn)
+                  .backgroundColor(this.theme.bgCard)
+                  .border({ width: 1, color: this.theme.borderSoft })
+                  .opacity(idx > 0 ? 1.0 : 0.32)
+                  .enabled(idx > 0)
+                  .onClick(() => {
+                    if (idx > 0) {
+                      this.moveMod(m.fileName, -1);
+                    }
+                  })
+
+                  Stack({ alignContent: Alignment.Center }) {
+                    Text('↓')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.theme.fg)
+                  }
+                  .width(24)
+                  .height(24)
+                  .borderRadius(this.radius.btn)
+                  .backgroundColor(this.theme.bgCard)
+                  .border({ width: 1, color: this.theme.borderSoft })
+                  .opacity(idx < this.modEntries.length - 1 ? 1.0 : 0.32)
+                  .enabled(idx < this.modEntries.length - 1)
+                  .onClick(() => {
+                    if (idx < this.modEntries.length - 1) {
+                      this.moveMod(m.fileName, 1);
+                    }
+                  })
+
+                  Stack({ alignContent: Alignment.Center }) {
+                    Text('×')
+                      .fontSize(13)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.theme.err)
+                  }
+                  .width(24)
+                  .height(24)
+                  .borderRadius(this.radius.btn)
+                  .backgroundColor(this.theme.errSoft)
+                  .border({ width: 1, color: this.theme.border })
+                  .onClick(() => { this.removeMod(m.fileName); })
 
                   Toggle({ type: ToggleType.Switch, isOn: m.enabled })
                     .selectedColor(this.theme.accent)
+                    .scale({ x: 0.86, y: 0.86 })
                     .onChange((on: boolean) => { this.toggleMod(m.fileName, on); })
                 }
                 .alignItems(VerticalAlign.Center)
                 .flexShrink(0)
               }
               .width('100%')
-              .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+              .padding({ left: 10, right: 8, top: 7, bottom: 7 })
               .borderRadius(this.radius.item)
               .backgroundColor(m.enabled ? this.theme.bgCardAlt : this.theme.bgInput)
-              .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
-            }, (m: ModEntry) => m.fileName + '_' + (m.enabled ? '1' : '0') + '_' + (m.hasManifest ? 'j' : 'n'))
+              .border({
+                width: 1,
+                color: m.enabled ? this.theme.borderSoft : this.theme.border
+              })
+              .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+            }, (m: ModEntry, idx: number) => idx.toString() + '_' + m.fileName + '_' +
+              (m.enabled ? '1' : '0') + '_' + (m.hasManifest ? 'j' : 'n') + '_' +
+              m.version + '_' + m.bytes.toString() + '_' + this.modEntries.length.toString())
           }
           .width('100%')
+          .justifyContent(FlexAlign.Start)
+          .alignItems(HorizontalAlign.Start)
           .padding({ bottom: 4 })
         }
         .layoutWeight(1)
+        .align(Alignment.Top)
         .scrollBar(BarState.Auto)
       }
     }
     .layoutWeight(1)
     .height('100%')
-    .padding(14)
+    .padding(11)
     .borderRadius(this.radius.card)
     .backgroundColor(this.theme.bgCard)
     .border({ width: 1, color: this.theme.border })
@@ -1718,30 +2792,31 @@ struct Launcher {
   // Bottom Dock
   @Builder
   launchDock() {
-    Row({ space: 16 }) {
+    Row({ space: 14 }) {
       if (this.busy) {
-        Column({ space: 6 }) {
+        Column({ space: 5 }) {
           Row({ space: 8 }) {
             LoadingProgress()
-              .width(16)
-              .height(16)
+              .width(15)
+              .height(15)
               .color(this.theme.accent)
             Text(this.progressPhase.length > 0 ? this.progressPhase : '处理中')
-              .fontSize(13)
+              .fontSize(12)
               .fontColor(this.theme.accent)
               .fontWeight(FontWeight.Medium)
             if (this.progressStepText.length > 0) {
               this.m3Chip(this.progressStepText, this.theme.onAccentSoft, this.theme.accentSoft)
             }
             Text(this.progressDetail)
-              .fontSize(12)
+              .fontSize(11)
               .fontColor(this.theme.fgSub)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
             if (this.progressPercent >= 0) {
               Text(this.progressPercent.toString() + '%')
-                .fontSize(12)
+                .fontSize(11)
+                .fontFamily('monospace')
                 .fontColor(this.theme.accent)
                 .fontWeight(FontWeight.Medium)
             }
@@ -1755,10 +2830,10 @@ struct Launcher {
             type: ProgressType.Linear
           })
             .width('100%')
-            .height(5)
+            .height(4)
             .color(this.theme.accent)
             .backgroundColor(this.theme.bgTrack)
-            .style({ strokeWidth: 5, enableSmoothEffect: this.animOn })
+            .style({ strokeWidth: 4, enableSmoothEffect: this.animOn })
         }
         .layoutWeight(1)
         .transition(
@@ -1767,32 +2842,32 @@ struct Launcher {
             .animation({ duration: this.animMs(180), curve: Curve.FastOutSlowIn })
         )
       } else {
-        Row({ space: 12 }) {
+        Row({ space: 10 }) {
           Circle({ width: 8, height: 8 })
             .fill(isVersionReady(this.editVersionId) ? this.theme.ok : this.theme.warn)
 
           Column({ space: 2 }) {
             Text(this.statusTip.length > 0
               ? this.statusTip
-              : (isVersionReady(this.editVersionId) ? '准备就绪' : '请导入或一键安装游戏包'))
-              .fontSize(13)
+              : (!this.downloadPermGranted
+                ? '需要授予下载目录权限'
+                : (isVersionReady(this.editVersionId) ? '准备就绪' : '请导入或一键安装游戏包')))
+              .fontSize(12)
               .fontColor(this.theme.fg)
               .fontWeight(FontWeight.Medium)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            Text(channelLabel(this.settings.runtimeChannel) +
-              (this.channelInstalled(this.settings.runtimeChannel)
-                ? ''
-                : (this.channelDownloaded(this.settings.runtimeChannel) ? '（待安装）' : '（未安装）')) +
+            Text((this.isCoreclrInstalled() ? 'CoreCLR (ZIP)' : 'CoreCLR（未安装）') +
               ' · ' +
               (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '未选择游戏包') +
               ' · ' + this.windowModeLabel(this.editWindowMode) +
               (this.editResWidth > 0 ? (' ' + this.currentResolutionSummary()) : '') +
               ' · ' + this.editScale.toFixed(2) + 'x' +
-              (this.modEnabledCount > 0 ? (' · ' + this.modEnabledCount.toString() + ' Mod') : '') +
+              (' · Mod ' + this.modEnabledCount.toString() + '/' + this.modTotalCount.toString()) +
               (' · 槽位 ' + this.settings.activeSaveSlot.toString()))
-              .fontSize(11)
+              .fontSize(10)
+              .fontFamily('monospace')
               .fontColor(this.theme.dim)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1805,22 +2880,22 @@ struct Launcher {
       }
 
       Button({ type: ButtonType.Normal }) {
-        Row({ space: 8 }) {
+        Row({ space: 7 }) {
           if (this.busy) {
             LoadingProgress()
-              .width(16)
-              .height(16)
+              .width(15)
+              .height(15)
               .color(this.theme.dim)
           }
           Text(this.busy ? '准备中…' : '启动游戏')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
             .fontColor(isVersionReady(this.editVersionId) && !this.busy ? this.theme.accentText : this.theme.dim)
         }
       }
-      .height(44)
+      .height(40)
       .borderRadius(this.radius.btn)
-      .padding({ left: 28, right: 28 })
+      .padding({ left: 26, right: 26 })
       .backgroundColor(isVersionReady(this.editVersionId) && !this.busy ? this.theme.accent : this.theme.bgTrack)
       .scale({ x: this.launchPressed ? 0.97 : 1.0, y: this.launchPressed ? 0.97 : 1.0 })
       .animation({ duration: this.animMs(120), curve: Curve.FastOutSlowIn })
@@ -1835,8 +2910,8 @@ struct Launcher {
       .onClick(() => { this.launchGame(); })
     }
     .width('100%')
-    .height(72)
-    .padding({ left: 20, right: 20 })
+    .height(60)
+    .padding({ left: 16, right: 16 })
     .backgroundColor(this.theme.bgDock)
     .border({ width: { top: 1 }, color: this.theme.border })
     .alignItems(VerticalAlign.Center)
@@ -1941,23 +3016,33 @@ struct Launcher {
               .fontSize(18)
               .fontColor(this.theme.fg)
               .fontWeight(FontWeight.Medium)
-            Text('从 ' + DEFAULT_GITHUB_REPO + ' Releases 获取运行时 HAP 与 Diet 精简包')
+            Text('下载并自动部署 3.0 CoreCLR ZIP 运行时与 Diet 精简游戏包')
               .fontSize(12)
               .fontColor(this.theme.fgSub)
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
 
-          if (!this.ocRunning) {
-            Button('×', { type: ButtonType.Normal })
-              .width(30)
-              .height(30)
-              .borderRadius(this.radius.btn)
-              .fontSize(16)
-              .fontColor(this.theme.fgSub)
-              .backgroundColor(this.theme.btnSec)
-              .onClick(() => { this.showOneClick = false; })
+          Row({ space: 8 }) {
+            QuarkBackupButton({
+              theme: this.theme,
+              radius: this.radius,
+              btnHeight: 30,
+              onOpen: () => { this.showQuarkBackup = true; }
+            })
+
+            if (!this.ocRunning) {
+              Button('×', { type: ButtonType.Normal })
+                .width(30)
+                .height(30)
+                .borderRadius(this.radius.btn)
+                .fontSize(16)
+                .fontColor(this.theme.fgSub)
+                .backgroundColor(this.theme.btnSec)
+                .onClick(() => { this.showOneClick = false; })
+            }
           }
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
 
@@ -1983,83 +3068,49 @@ struct Launcher {
         .borderRadius(this.radius.item)
         .backgroundColor(this.theme.bgInput)
 
-        if (this.ocSourceMode === 'custom') {
-          Column({ space: 8 }) {
-            TextInput({
-              text: this.ocCustomRuntimeUrl,
-              placeholder: '运行时 HAP 链接（…/hsl-runtime-aot-unsigned.hap 或 .zip）'
-            })
-              .height(36)
-              .fontSize(12)
-              .fontColor(this.theme.fg)
-              .placeholderColor(this.theme.dim)
-              .backgroundColor(this.theme.bgInput)
-              .borderRadius(this.radius.input)
-              .enabled(!this.ocRunning)
-              .onChange((v: string) => { this.ocCustomRuntimeUrl = v; })
-
-            TextInput({
-              text: this.ocCustomDietUrl,
-              placeholder: 'Diet 包链接（…/SlayTheSpire2.diet.zip 或 .pck）'
-            })
-              .height(36)
-              .fontSize(12)
-              .fontColor(this.theme.fg)
-              .placeholderColor(this.theme.dim)
-              .backgroundColor(this.theme.bgInput)
-              .borderRadius(this.radius.input)
-              .enabled(!this.ocRunning)
-              .onChange((v: string) => { this.ocCustomDietUrl = v; })
-          }
-          .width('100%')
-        }
-
-        // Which runtime HAP to fetch. Only CoreCLR hosts .NET, so the choice is
-        // really "stable/resource mods" vs "DLL mods".
-        if (this.ocInstallRuntime) {
-          Column({ space: 6 }) {
-            Text('运行时频道')
+        Column({ space: 4 }) {
+          Row() {
+            Text('下载源 / 自定义镜像 URL')
               .fontSize(11)
               .fontColor(this.theme.dim)
-              .width('100%')
-            Row({ space: 6 }) {
-              ForEach(RUNTIME_CHANNEL_OPTIONS, (opt: SegmentedOption) => {
-                Button(opt.label, { type: ButtonType.Normal })
-                  .height(30)
-                  .borderRadius(this.radius.btn)
-                  .fontSize(12)
-                  .layoutWeight(1)
-                  .backgroundColor(this.ocRuntimeChannel === opt.id ? this.theme.accentSoft : Color.Transparent)
-                  .fontColor(this.ocRuntimeChannel === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
-                  .enabled(!this.ocRunning)
-                  .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-                  .onClick(() => { this.setOneClickChannel(opt.id); })
-              }, (opt: SegmentedOption) => opt.id)
+              .layoutWeight(1)
+            if (this.ocMirrorUrl.length > 0 && !this.ocRunning) {
+              Text('清空')
+                .fontSize(11)
+                .fontColor(this.theme.accent)
+                .onClick(() => {
+                  this.ocMirrorUrl = '';
+                  this.saveOneClickPrefs();
+                })
             }
-            .width('100%')
-            .padding(3)
-            .borderRadius(this.radius.item)
+          }.width('100%')
+
+          TextInput({
+            text: this.ocMirrorUrl,
+            placeholder: '可选镜像基址或 release.json（如 http://192.168.31.10:8765/）'
+          })
+            .height(36)
+            .padding({ left: 10, right: 10, top: 0, bottom: 0 })
+            .fontSize(12)
+            .fontColor(this.theme.fg)
+            .placeholderColor(this.theme.dim)
             .backgroundColor(this.theme.bgInput)
-            Text(this.ocRuntimeChannel === 'coreclr'
-              ? '测试版（CoreCLR）：支持 C# DLL Mod（Harmony / BaseLib / RitsuLib）'
-              : '稳定版（AOT）：启动快，只支持资源 Mod，不支持 C# DLL Mod')
-              .fontSize(10)
-              .fontColor(this.theme.dim)
-              .width('100%')
-            Text('将下载 ' + defaultRuntimeAsset(this.ocRuntimeChannel))
-              .fontSize(10)
-              .fontColor(this.theme.dim)
-              .width('100%')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
+            .borderRadius(this.radius.input)
+            .enabled(!this.ocRunning)
+            .onChange((v: string) => {
+              this.ocMirrorUrl = v;
+              if (v.trim().length > 0 && this.ocSourceMode !== 'custom') {
+                this.ocSourceMode = 'custom';
+              }
+              this.saveOneClickPrefs();
+            })
         }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
 
         Column({ space: 8 }) {
           this.oneClickStepRow(
-            this.ocRuntimeChannel === 'coreclr' ? '运行时 HAP（测试版 CoreCLR）' : '运行时 HAP（稳定版 AOT）',
+            'CoreCLR 运行时（ZIP）',
             this.ocRuntimeNote,
             this.ocInstallRuntime,
             this.ocRuntimeStatus,
@@ -2159,7 +3210,7 @@ struct Launcher {
       .borderRadius(this.radius.modal)
       .backgroundColor(this.theme.bgCard)
       .border({ width: 1, color: this.theme.border })
-      .shadow({ radius: 24, color: '#60000000', offsetX: 0, offsetY: 8 })
+      .shadow({ radius: 24, color: this.theme.isDark ? '#60000000' : '#28000000', offsetX: 0, offsetY: 8 })
       .transition(
         TransitionEffect.OPACITY
           .combine(TransitionEffect.scale({ x: 0.96, y: 0.96 }))
@@ -2171,19 +3222,57 @@ struct Launcher {
     .alignContent(Alignment.Center)
   }
 
+  @Builder
+  permissionBanner() {
+    Row({ space: 10 }) {
+      Column({ space: 2 }) {
+        Text('需要下载目录权限')
+          .fontSize(12)
+          .fontColor(this.theme.warn)
+          .fontWeight(FontWeight.Medium)
+        Text('授予 Download/HSL 读写权限后即可初始化配置、下载游戏包与导入 Mod')
+          .fontSize(10)
+          .fontColor(this.theme.fgSub)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Button('授予权限', { type: ButtonType.Normal })
+        .height(28)
+        .borderRadius(this.radius.btn)
+        .padding({ left: 12, right: 12 })
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.theme.accentText)
+        .backgroundColor(this.theme.accent)
+        .onClick(() => { this.requestPermFromUi(); })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+    .backgroundColor(this.theme.warnSoft)
+    .border({ width: { bottom: 1 }, color: this.theme.warn })
+    .alignItems(VerticalAlign.Center)
+  }
+
   build() {
     Stack() {
       Column() {
         this.topAppBar()
 
-        Row({ space: 12 }) {
+        if (!this.downloadPermGranted) {
+          this.permissionBanner()
+        }
+
+        Row({ space: 10 }) {
           this.packagesColumn()
           this.configColumn()
           this.modsColumn()
         }
         .width('100%')
         .layoutWeight(1)
-        .padding(14)
+        .padding(10)
         .alignItems(VerticalAlign.Top)
 
         this.launchDock()
@@ -2198,6 +3287,15 @@ struct Launcher {
 
       if (this.showOneClick) {
         this.oneClickModal()
+      }
+
+      if (this.showQuarkBackup) {
+        QuarkBackupModal({
+          theme: this.theme,
+          radius: this.radius,
+          animMs: this.animMs(180),
+          onClose: () => { this.showQuarkBackup = false; }
+        })
       }
     }
     .width('100%')

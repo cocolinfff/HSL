@@ -1,11 +1,11 @@
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import {
   storeInit, resolveLogFile, loadLauncherSettings, listInstances, instanceLogsDir
 } from '../common/Store';
 import {
-  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens, formatBytes
+  ThemePalette, RadiusTokens, resolveThemePalette, getRadiusTokens, formatBytes
 } from '../common/Theme';
 
 interface LogFile {
@@ -25,12 +25,19 @@ const INSTANCE_NAMES: string[] = ['stderr.log', 'stdout.log', 'crash.txt',
 @Entry
 @Component
 struct Logs {
-  @State theme: ThemePalette = getThemePalette('blue');
+  @StorageProp('hslSystemColorMode') @Watch('onColorModeChange') systemColorMode: number =
+    ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
+  @State theme: ThemePalette = resolveThemePalette('crimson', ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
   @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State files: LogFile[] = [];
   @State current: string = '';
   @State content: string = '';
   @State note: string = '';
+
+  onColorModeChange(): void {
+    const s = loadLauncherSettings();
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
+  }
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -40,7 +47,7 @@ struct Logs {
 
   private refresh(): void {
     const s = loadLauncherSettings();
-    this.theme = getThemePalette(s.uiTheme);
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(s.uiRadius);
     const out: LogFile[] = [];
     for (let i = 0; i < NAMES.length; i++) {

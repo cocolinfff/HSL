@@ -1,0 +1,11 @@
+{
+  "id": "HslPerfProbe",
+  "name": "HSL Perf Probe",
+  "author": "HSL",
+  "description": "Diagnostic-only frame-time spike probe: times every rendered frame with Stopwatch and appends SPIKE/HEARTBEAT lines (dt history, GC counts/alloc/pause, generation sizes, Performance.Monitor counters) to user://hsl_perf_probe.log. Observes only; changes no gameplay. Must not ship in a release.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}

@@ -1,173 +1,236 @@
-# 架构
+# 架构（HSL 3.0）
 
-HSL 由**一个启动器**和**若干独立运行时 App**组成。引擎、.NET 运行时和游戏载荷都在运行时
-App 里，启动器只负责数据与启动参数；游戏 PCK 始终原样使用，不复制、不修改。
+HSL 3.0 是**一个 HAP + 一个 ZIP**：
 
 ```
-                    ┌──────────────────────────────────────────┐
-  用户 ────────────▶│ 启动器 HAP   com.x.hsl                    │
-                    │ ArkTS/ArkUI + GameAbility(:game, 遗留)     │
-                    │ loader/elf (hsl_elf) + 本地运行时管理       │
-                    └───────────────┬──────────────────────────┘
-                                    │ startAbility(bundle, parameters)
-                ┌───────────────────┴───────────────────┐
-                ▼                                       ▼
-  ┌──────────────────────────────┐        ┌──────────────────────────────┐
-  │ 稳定版（AOT）                 │        │ 测试版（CoreCLR）             │
-  │ com.x.hsl.runtime.aot        │        │ com.x.hsl.runtime.coreclr    │
-  │ libgodot + sts2.so(NativeAOT)│        │ libgodot + libcoreclr + BCL  │
-  │ 仅资源 Mod，启动快            │        │ 支持 C#/Harmony DLL Mod      │
-  └──────────────────────────────┘        └──────────────────────────────┘
-                └──────────── 共用 ─────────────┘
-       Download/HSL/instances/<id>/{mods,save,logs}  +  游戏 PCK（零拷贝）
+                      ┌─────────────────────────────────────────────────────┐
+   用户 ─────────────▶│ hsl-launcher.hap   com.sts2ohos.hsl          │
+                      │                                                     │
+                      │  EntryAbility（启动器 UI，ArkTS/ArkUI）              │
+                      │  GameAbility （process = ":game"）                  │
+                      │  libs/arm64-v8a/libentry.so  ← 唯一的原生库          │
+                      │      ├─ hsl_runtime.cpp      解包/挂载/环境变量      │
+                      │      ├─ hsl_elf_loader.cpp   进程内 AArch64 ELF 加载 │
+                      │      ├─ audio_cfi_shim.cpp   OHAudio CFI trampoline  │
+                      │      ├─ napi_init.cpp        NAPI + launch.json      │
+                      │      └─ crash_guard.cpp      seccomp/GC/日志轮转     │
+                      └───────────────────────┬─────────────────────────────┘
+                                              │ 解包一次
+                      ┌───────────────────────▼─────────────────────────────┐
+                      │ <filesDir>/runtimes/coreclr/                        │
+                      │   libs/      23 个原生库（strip 过的引擎/CoreCLR/    │
+                      │              FMOD/Spine/libc++_shared/OpenSSL…）     │
+                      │   managed/   187 .dll + 4 .json（sts2.dll、BCL…）    │
+                      │   runtime_manifest.json   引擎 md5 + 每文件 md5      │
+                      │   .ready      size+mtime+条目数+引擎大小 戳记        │
+                      └─────────────────────────────────────────────────────┘
+                                              │ mmap/memcpy/mprotect
+                      ┌───────────────────────▼─────────────────────────────┐
+                      │ 引擎（匿名映射，内核无文件页可执行权限）             │
+                      │ hostfxr → hostpolicy → coreclr → sts2.dll → mods     │
+                      └─────────────────────────────────────────────────────┘
 ```
 
-## 1. 三个 HAP，一份数据
+数据面（游戏包 / 实例 / mod / 存档）在公共 `Download/HSL/`，见 §6。
 
-| HAP | bundle | 内容 | 更新频率 |
-|---|---|---|---|
-| 启动器 | `com.x.hsl` | ArkTS UI、通道管理、mod 导入、`hsl_elf` loader、遗留 `:game` 通道 | 频繁（3.4 MB） |
-| 运行时 AOT | `com.x.hsl.runtime.aot` | `libgodot.so` + FMOD/Spine + NativeAOT 载荷 `sts2.so` | 换引擎时（~220 MB） |
-| 运行时 CoreCLR | `com.x.hsl.runtime.coreclr` | 上面 + .NET 9 自包含载荷（托管 DLL + 原生 CoreCLR 同处 `libs/arm64`） | 换引擎/换 .NET 时（~348 MB） |
+---
 
-- 每个运行时 App 自带引擎，由**系统链接器**直接 `dlopen` HAP `libs/arm64` 里的 `.so`，
-  不经过自研 ELF loader（没有 CFI shadow 与 TLS 移植负担）。
-- 启动器与运行时 App 是**不同 bundle**，沙箱互不可见，因此一切共享数据放在公共
-  `Download/HSL`（见 §4）。
-- 通道由启动器切换（`launcher/.../common/Runtimes.ets`），切换不影响已装 App、
-  存档与 mod。
+## 1. 一个 HAP，两个 ability
 
-状态：AOT 通道与 CoreCLR 通道均已在 MateBook Pro S（MOR-M1，OpenHarmony PC / arm64）
-上跑通原版与 diet PCK，60 FPS；CoreCLR 通道额外验证了 BaseLib / RitsuLib /
-RandomForeseer 等 DLL mod（见 `modding.md`）。
+| ability | 进程 | 职责 |
+|---|---|---|
+| `EntryAbility` | 默认进程 | 启动器 UI：运行时安装、游戏包导入、Mod 管理、设置、日志 |
+| `GameAbility` | `:game`（`module.json5` 的 `"process": ":game"`） | 承载游戏：写 `launch.json`、调 `libentry.so`、跑引擎主循环 |
 
-## 2. Want Protocol v1
+- 两个 ability 在**同一个 bundle、同一个 HAP**，所以桌面只有一个图标，沙箱也只有一个。
+- `module.json5` 的权限只有三条：`INTERNET`、`kernel.ALLOW_WRITABLE_CODE_MEMORY`
+  （JIT 与 ELF 加载必需）、`READ_WRITE_DOWNLOAD_DIRECTORY`（公共 `Download/HSL`）。
+- `GameAbility` 的窗口模式声明为 `fullscreen`；分屏/浮窗由启动器按实例设置处理。
 
-启动器通过 `startAbility({ bundleName, abilityName: 'GameAbility', parameters })`
-拉起运行时，`parameters` 是唯一的控制面：
+## 2. 进程内 AArch64 ELF 加载器（`hsl_elf_loader`）
 
-| 参数 | 含义 |
+### 2.1 为什么需要它
+
+HarmonyOS 内核在 `MAP_XPM` 里校验可执行页的代码签名：**只允许 `dlopen()` HAP
+`libs/<abi>/` 或系统目录下的 `.so`**，从数据目录（`el2`）打开会得到
+`No such file or directory`，即使 `FileAccess::exists()` 为真。因此"引擎不进 HAP"
+只有一条合规路径——自己把 `.so` 映射进**匿名内存**（匿名 RW → RX 是允许的）。
+
+### 2.2 怎么做的
+
+对每个 `.so`：
+
+1. `open(O_RDONLY)` + `mmap(PROT_READ, MAP_PRIVATE, fd)` 只读映射源文件（**没有**
+   `PROT_EXEC`，所以不触发代码签名校验）；
+2. 按 `PT_LOAD` 的 `p_vaddr` 范围算出镜像跨度，`mmap(PROT_READ|PROT_WRITE,
+   MAP_PRIVATE|MAP_ANONYMOUS)` 预留，然后 `memcpy` 每个段的 `p_filesz` 字节（`.bss` 靠
+   `memset` 归零）；
+3. 解析 `PT_DYNAMIC`：`DT_NEEDED` 递归加载、`DT_HASH`/`DT_GNU_HASH` 符号查找、
+   `VERDEF`/`VERNEED`/`VERSYM` 版本过滤；
+4. 重定位：`RELATIVE`、`ABS64`、`GLOB_DAT`、`JUMP_SLOT`、`TLSDESC`、
+   `TLS_DTPMOD64`/`TLS_DTPREL64`/`TLS_TPREL64`、`IRELATIVE`、`COPY`、`NONE`；
+5. 按 `p_flags` 逐段 `mprotect`（`r-x` / `rw-`），`PT_GNU_RELRO` 单独收成 `PROT_READ`；
+6. 按依赖顺序跑 `DT_INIT_ARRAY` / `DT_INIT`。
+
+### 2.3 TLS
+
+- 一个 **32 KiB 的 `thread_local` 静态 TLS 块**（`kTlsBlockSize`，最多 64 个模块）由所有
+  自加载对象共享，`TLSDESC` 解析就是一次指针加法。刻意做小：`libentry.so` 的 `PT_TLS`
+  会被引擎的每个线程各分配一份，128 KiB 会平白吃掉 ~5 MiB RSS。
+- 只拷贝 `PT_TLS.p_filesz`（真正的初始化镜像），其余 `.tbss` 保持清零。`libcoreclr` 的
+  `PT_TLS` 是 `p_filesz=4 / p_memsz=448`——按 `p_memsz` 拷贝会把堆上的邻居踩掉。
+- `TLSDESC` 用一条 **naked thunk**（`hsl_tlsdesc_resolver`）进 C 解析器，避免在编译器
+  生成的 TLS 序列里做函数调用；`__tls_get_addr` 有独立 trampoline（我们的块不是
+  TP 相对的）。
+
+### 2.4 `dl*` interposition 与栈回溯
+
+自加载对象对 `dlopen`/`dlsym`/`dlvsym`/`dlclose`/`dlerror`/`dladdr`/`dl_iterate_phdr`
+的重定位绑定到 `hsl_*` 实现：
+
+- 参数是**自加载的** handle → 我们自己的分层查找；
+- 参数是系统 handle / 未知名字 → 转发给平台实现，所以系统代码调这些函数行为不变；
+- 查找层次：自加载对象 → `libentry.so` 导出 → `RTLD_DEFAULT` → 桩函数。
+
+`dl_iterate_phdr` 会把匿名映射的镜像也报出来，并保留 `PT_GNU_EH_FRAME`，这样 libgcc 的
+unwinder 与 CoreCLR 自己的栈回溯器都能穿过匿名映射。
+
+### 2.5 代价
+
+- 每次启动：`libs/` 全量映射 + 重定位 **约 212 ms**；`.ready` 命中时解包 0 ms。
+- 稳态：**~0%** 开销（所有调用点都是正常间接调用，没有解释层）。
+- 只在 `HSL_ELF_LOADER=1` 时引擎侧才把 `OS_Unix::open_dynamic_library` 等改走
+  `hsl_elf_*`（`engine/patches/elf_loader.py`）；3.0 由 `hsl_runtime.cpp` 无条件设置。
+
+## 3. `audio_cfi_shim`：OHAudio 回调不能落在匿名映射里
+
+`libohaudio.so` 是 CFI 加固库，间接调用音频回调前先走
+`__cfi_slowpath(TypeId, Ptr)`，它读 `CFIShadow[(Ptr >> 17) & ~1]`。`ld-musl` 的
+`init_cfi_shadow()` 用 `mmap(PROT_NONE, 2 GiB)` 预留 shadow 表，只为**链接器自己加载的**
+DSO 物化切片。`hsl_elf_loader` 映射的 `libgodot.so` / `libfmod.so` 不在表里，于是这次
+**读**直接 `SEGV_ACCERR`：
+
+```
+*** FATAL SIGNAL 11 (si_code=2) thread=OS_AudioWriteCB
+#00 ld-musl-aarch64.so.1(__cfi_slowpath+64)
+#01 libohaudio.so(OHAudioRendererModeCallback::OnWriteData+412)
+```
+
+修法：**永远不把自加载的函数指针交给 CFI 加固的系统库**。回调一律注册在 `libentry.so`
+（普通的链接器加载 DSO，shadow 条目表示"本 DSO 无 CFI"，检查立即返回），由 shim 转发到
+引擎/FMOD 的真实回调。两套注册 API 都覆盖：
+
+| 模块 | API |
 |---|---|
-| `instanceId` | 实例 id（日志/诊断用） |
-| `pckPath` | 游戏 PCK 绝对路径（公共目录，零拷贝直读） |
-| `modsDir` | `<instance>/mods`，运行时把 `HSL_MODS_DIR` 指向它 |
-| `saveDir` | `<instance>/save`，`user://` 落在这里 |
-| `logDir` | `<instance>/logs`，引擎与 hostfxr 日志 |
-| `channel` | `aot` / `coreclr`（运行时据此决定 .NET 环境变量与预加载） |
-| `mpHost` | 联机中转地址 `host:port`（见 `multiplayer.md`） |
-| `windowMode` / `resWidth` / `resHeight` / `keepScreenOn` | 窗口与渲染设置 |
+| `libgodot.so` | `OH_AudioStreamBuilder_SetRendererWriteDataCallback`（typed） |
+| `libfmod.so` | `OH_AudioStreamBuilder_SetRendererCallback`（deprecated struct） |
 
-运行时侧 `runtime-host/.../gameability/GameAbility.ets` 把参数写成
-`<module files>/launch.json`，`napi_init.cpp` 读取后设置 `HSL_*` 环境变量再进引擎：
+另外也覆盖 capturer 回调（同样的间接调用）。shim 打印的证据行会给出回调地址落在哪个
+VMA，方便区分"匿名映射"与"DSO"。
 
-| 环境变量 | 作用 |
-|---|---|
-| `HSL_CL_ARGS_FILE` | 引擎命令行来源（`--main-pack <pck>`、`--print-fps`、`--force-steam=off`） |
-| `HSL_MODS_DIR` | mod 目录（`<instance>/mods`） |
-| `HSL_USER_DATA_DIR` | `user://` 根（`<instance>/save`） |
-| `HSL_EXEC_PATH` | 伪造可执行路径，游戏据此推导 mods / 存档目录 |
-| `HSL_LOG_DIR` | 日志目录 |
-| `HSL_MANAGED_DIR` / `HSL_DOTNET_LIBS` | 托管目录与 .NET 原生库目录（同一个 `libs/arm64`） |
-| `HSL_FORCE_DOTNET` | 强制进入 `GDMono::initialize()`（CoreCLR 通道） |
-| `HSL_DOTNET_TRACE` | `=1` 打开 hostfxr trace（写到 `<logDir>/hostfxr.log`） |
+## 4. 运行时目录、解包与 `.ready`
 
-## 3. 零拷贝 PCK 与 mod 目录
-
-游戏数据只有一份：`Download/HSL/games/<versionId>/game.pck`（或用户放在公共目录的
-任意 PCK）。启动器把路径直接交给运行时，**不做沙箱复制**——`hsl_elf` 时代为 `:game`
-进程准备的 `games/dev/game.pck` 缓存仍保留在 `Store.resolveVersionPck()` 的回退分支里，
-仅用于旧布局。
-
-实例目录（公共、启动器与运行时都能读写）：
+- 目录：`<filesDir>/runtimes/<channel>`，3.0 只有 `coreclr`。
+- zip 来源顺序：`launch.json` 指定的路径 → `Download/HSL/coreclr/hsl-runtime-coreclr.zip`
+  → `Download/HSL/hsl-runtime-coreclr.zip` → `filesDir/hsl-runtime-coreclr.zip`。
+- **原子解包**：先解到 `<dir>.unpack`，成功后 `rename` 覆盖 `<dir>`；中途被杀或 el2 配额
+  用尽，旧运行时仍然可用。
+- **`.ready` 戳记**：记录 zip 的 `size`+`mtime`、条目数、`libs/libgodot.so` 大小。命中即
+  "两次 `stat()` + 一次小文件读"直接进入映射；不命中（zip 换了、被截断、条目数不对）才
+  重新解包。
+- 启动日志固定写在 `<filesDir>/runtime_boot.log`：
 
 ```
-Download/HSL/instances/<id>/
-  instance.json        名称、版本、渲染设置、mpHost、控制台开关
-  mods/                启用的 mod（目录型 mod 保留内部结构）
-  mods-disabled/       禁用的 mod（运行时只扫 mods/，这就是开关）
-  save/                user:// 数据（存档、vulkan/、shader_cache/）
-  logs/                stderr.log / stdout.log / crash.txt / hostfxr.log
-  release_info.json    游戏版本信息（mod 校验与版本号显示依赖它）
+[hsl-rt] runtime=... zip=... cached=1|0
+[hsl-rt] extract_ms=... files=...
+[hsl-rt] lib libgodot.so mapped in ... ms span=... unresolved=0
+[hsl-rt] engine ready: godot_init=0x... total_boot_ms=...
 ```
 
-启动器 → 运行时的数据流是单向的：启动器写 Want 参数与实例目录，运行时只读参数、
-读写实例目录。
+## 5. 启动契约
 
-## 4. 为什么数据必须在公共目录
+`GameAbility` 把参数写成 `<module files>/launch.json`，`napi_init.cpp` 读它并转成环境变量；
+`hsl_runtime.cpp` 再补运行时侧的一组：
 
-| 位置 | 启动器 | 运行时 HAP | 说明 |
-|---|---|---|---|
-| 各自沙箱（`/data/storage/el2/base/...`） | ✅ | ❌ | 不同 bundle，互相不可见 |
-| `Download/HSL`（`Environment.getUserDownloadDir()`） | ✅ | ✅ | 需要 `ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY` |
+| 来源 | 名称 | 作用 |
+|---|---|---|
+| `launch.json` | `pckPath` / `modsDir` / `saveDir` / `logDir` | 游戏包、mod、`user://`、日志目录 |
+| `launch.json` | `channel` | `coreclr`（3.0 唯一频道） |
+| `launch.json` | `mpHost` / `mpPort` / `mpClientId` | 联机地址，折叠成 `HSL_MP_*` / `HSTS_MP_*` |
+| `launch.json` | `clArgs` | 逐字 argv（`--main-pack`、`--force-steam=off`…） |
+| 环境变量 | `HSL_MODS_DIR` / `HSL_USER_DATA_DIR` / `HSL_EXEC_PATH` / `HSL_LOG_DIR` | 引擎补丁读的路径 |
+| 环境变量 | `HSL_MANAGED_DIR` / `HSL_DOTNET_LIBS` / `HSL_PACK_LIBS` | 托管目录与原生库目录（同一个 `runtimes/coreclr/libs`） |
+| 环境变量 | `HSL_ELF_LOADER=1` | 引擎的 `dlopen` 走 `hsl_elf_*` |
+| 环境变量 | `MONOMOD_HelperDropPath` | 指向解包出来的 `libs/libmm_exhelper.so` |
+| 环境变量 | `DOTNET_*` / `COMPlus_*` | 见 `modding.md` §5.5；GC 上限由 `crash_guard.cpp` 先设 |
 
-因此 `Store.instancesDir()` 指向公共树的 `instances/`，而不是启动器沙箱。
-唯一例外是 PCK 本身：ArkTS 的 `fs.statSync` 对 ≥1 GiB 文件返回错误（见
-`ohos-quirks.md`），所以"文件是否存在"用原生 `stat`（`libentry.hslPathSize`）判断。
+## 6. 目录布局
 
-## 5. dlopen 边界：HAP `libs/arm64`
-
-OpenHarmony 只允许从 HAP 的 `libs/<abi>` 或系统目录 `dlopen`；从数据目录
-`/data/storage/el2/base/...` 打开 `.so` 会得到 `No such file or directory`（即使
-`FileAccess::exists()` 为真，内核 MAP_XPM 校验代码签名）。
-
-由此决定了两件事：
-
-1. **CoreCLR 通道的托管 DLL 与原生 .NET 库同处 `libs/arm64`**：hostfxr 要求托管程序集
-   与运行时同目录，而 `libcoreclr.so`/`libSystem.*.so` 又只能从 `libs` 加载。
-   `build/hsl/dotnet/` 是唯一暂存源，`build_runtime_hap.py` 整目录拷进
-   `entry/libs/arm64-v8a`。
-2. **原生库的 `DT_NEEDED` 必须能在 OHOS 解析**：musl 的
-   `libc.musl-aarch64.so.1` 被改写为 `libc.so`（见 `building.md`）。
-
-`loader/elf`（`hsl_elf`）是一条遗留路径：把 runtime pack 里的 `.so` 映射进匿名内存，
-给"引擎不进 HAP"的打包方案用（`--packed-engine`）。它需要处理 TLS/TLSDESC/IFUNC 与
-CFI 回调墙（见 `ohos-quirks.md`），当前主线不再依赖它。
-
-## 6. `HSL_GameThread`：8 MB 专用游戏线程
-
-ArkUI 的 `OS_VSyncThread` 栈很小。CoreCLR 在 FMOD/Spine 就绪后做一次较大的
-`alloca`（JIT/EE 初始化）会直接踩 guard page：
+### 6.1 公共 `Download/HSL/`（用户可见、两个 ability 共享）
 
 ```
-*** FATAL SIGNAL 11 ... si_code=2 addr == sp  libcoreclr+0x63077c
+Download/HSL/
+  games/<id>/game.pck          游戏包（原版 / Diet / 用户自己导入）
+  instances/<id>/
+    instance.json              名称、版本、渲染设置、mpHost、控制台开关
+    mods/                      启用的 mod（运行时只扫这里，这就是开关）
+    mods-disabled/             禁用的 mod
+    save/                      user://（存档、vulkan/、shader_cache/）
+    logs/                      stdout.log / stderr.log / crash.txt / hostfxr.log
+    release_info.json          游戏版本信息（联机与 mod 校验依赖它）
+  saves/slot<N>/<profile>/saves/  存档槽（多槽并存的"当前进度/当前局"）
+  mods/                        全局 mod 池
+  inbox/                       拖拽/批量导入的暂存
+  coreclr/hsl-runtime-coreclr.zip   可选的手动投放点
 ```
 
-`engine/patches/hsl_ohos_runtime.py` 在 `platform/openharmony/bridge_openharmony.cpp`
-里把整个 `godot_step` 循环搬到一条 8 MB 栈的 `HSL_GameThread`
-（`pthread_setname_np(..., "HSL_GameThread")`），ArkUI 线程只负责投递窗口/输入事件。
-这条修复同时消除了 AOT 通道偶发的栈溢出，是 CoreCLR 能跑长局的必要条件。
-
-## 7. 运行时内部结构
-
-### 7.1 AOT 通道
-
-`libgodot.so`（引擎）在 `libs/arm64`；游戏逻辑是 `sts2.so`，一个 **NativeAOT** 镜像：
-没有 `AssemblyLoadContext`、没有 JIT、没有 `Reflection.Emit`。所以 AOT 通道只能跑
-资源类 mod（PCK 覆盖 / autoload 脚本），不能跑 DLL mod。
-
-### 7.2 CoreCLR 通道
+### 6.2 应用沙箱 `<filesDir>/`
 
 ```
-libhostfxr.so → libhostpolicy.so → libcoreclr.so (+ libclrjit / libclrgc)
-   ↓  deps.json / runtimeconfig.json（RID = linux-musl-arm64）
-libs/arm64/sts2.dll + GodotSharp.dll + BCL（171 个框架程序集）+ mod DLL
+files/
+  runtimes/coreclr/{libs,managed,runtime_manifest.json,.ready}
+  games/<id>/game.pck          内部缓存副本（导入时生成）
+  tmp/                         CoreCLR/hostfxr 的 TMPDIR
+  runtime_boot.log             运行时启动日志
+  launch.json                  GameAbility 写的启动参数
 ```
 
-- 引擎照样是 `libgodot.so`，只是 `GDMono` 走托管分支（`HSL_FORCE_DOTNET=1`）。
-- 环境变量（`TMPDIR`/`HOME`、`DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`、
-  `DOTNET_EnableDiagnostics=0`、`DOTNET_EnableWriteXorExecute=0`、workstation GC）
-  由 `napi_init.cpp` 注入，理由见 `ohos-quirks.md` 与 `modding.md`。
-- 顺序：hostfxr 解析 deps → 加载 coreclr → 托管 `sts2.dll` → `GodotPlugins` →
-  `ModManager` 扫描 `<modsDir>` → 各 mod `Harmony.PatchAll`。
+> 公共目录有两个路径视角：应用内 `Environment.getUserDownloadDir()` 给出
+> `/storage/Users/currentUser/Download/HSL`，`hdc shell` 看到的是
+> `/storage/media/100/local/files/Docs/Download/HSL`。传错的表现是
+> `Couldn't load project data at path "."`。
 
-### 7.3 `.NET` 载荷的来源
+## 7. `HSL_GameThread`：8 MB 专用游戏线程
+
+ArkUI 的 `OS_VSyncThread` 栈太小，CoreCLR 在 FMOD/Spine 就绪后的 `alloca` 会踩 guard page
+（`SIGSEGV ... addr == sp`，`libcoreclr+0x63077c`）。`engine/patches/hsl_ohos_runtime.py` 把
+整个 `main_loop_iterate`/`godot_step` 搬到一条 8 MB 栈的线程
+（`pthread_setname_np("HSL_GameThread")`），ArkUI 线程只投递窗口与输入事件。这是 CoreCLR
+能跑长局的必要条件，排查时用
+
+```bash
+hdc shell "ps -T -p $(pidof com.sts2ohos.hsl)"
+```
+
+## 8. .NET 载荷从哪来
 
 | 来源 | 内容 |
 |---|---|
-| 官方 `Microsoft.NETCore.App.Runtime.linux-musl-arm64` 9.0.x | 171 个 arm64 框架程序集 + `libSystem.*.so`（`build/hsl/fx-arm64/`） |
+| 官方 `Microsoft.NETCore.App.Runtime.linux-musl-arm64` 9.0.x | arm64 框架程序集 + `libSystem.*.so`（`build/hsl/fx-arm64/`） |
 | 打过补丁的 CoreCLR（`loader/coreclr/ohos-coreclr.patch`） | `libcoreclr/libclrjit/libclrgc/libhostfxr/libhostpolicy`（`build/hsl/runtime/native/`） |
-| Steam `data_sts2_windows_x86_64/` | 游戏与第三方托管 DLL（`build/managed-game/`，IL 与架构无关） |
+| Steam `data_sts2_windows_x86_64/` | 游戏与第三方托管 DLL（IL 与架构无关，`build/managed-game/`） |
 | Alpine crossrootfs | `libstdc++.so.6`、`libgcc_s.so.1`、`libcrypto.so.3`、`libssl.so.3` |
 
-三者在 `scripts/stage_dotnet.py` 里合成一个自包含目录，由 `fix_deps.py` 改写成
-`linux-musl-arm64` 的 deps，再由 `build_runtime_hap.py` 打包（详见 `building.md`）。
+四者在 `scripts/stage_dotnet.py` 里合成一个自包含目录（`fix_deps.py` 之后改写 deps），再由
+`build_runtime_hap.py --channel coreclr` 打成一个**内部载荷载体 HAP**——它只是
+`build_runtime_zip.py` 的输入（`unpack_hap()`），**从不发布**。详见 `building.md`。
+
+## 9. 与 2.x 的差异
+
+| 2.x | 3.0 |
+|---|---|
+| 启动器 HAP + 运行时 AOT HAP + 运行时 CoreCLR HAP | 一个启动器 HAP + 一个运行时 ZIP |
+| 引擎在 HAP `libs/` 里，由系统链接器 `dlopen` | 引擎在 el2，由 `hsl_elf_loader` 映射进匿名内存 |
+| AOT（NativeAOT `sts2.so`）与 CoreCLR 双通道 | 只有 CoreCLR |
+| 跨 bundle `startAbility` + Want 参数 | 同一 HAP 的 `:game` 进程 + `launch.json` |
+| 引擎由系统链接器加载，回调天然在 CFI shadow 里 | 引擎在匿名映射里，回调必须经 `audio_cfi_shim` 转发 |

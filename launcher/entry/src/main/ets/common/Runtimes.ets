@@ -1,230 +1,235 @@
 /**
- * Runtime channels.
+ * HSL 3.0 ZIP CoreCLR Runtime manager.
  *
- * Under plan 2 every runtime is a separate app bundle (the engine lives in that
- * app and is loaded by the system linker). The launcher therefore does not load
- * an engine itself: it only reports which runtime apps are present, lets the
- * user pick one, and accepts an install package (.hap, or a .zip containing one).
- *
- * Note on installing: a normal (non-system) app is not allowed to install
- * bundles on OpenHarmony, so `importRuntimePackage()` does everything it can
- * locally -- validate the HAP, unpack it, drop it in a shared folder -- and the
- * caller shows the remaining step to the user.
+ * HSL 3.0 uses a single HAP (`com.sts2ohos.hsl`) with an in-sandbox ZIP runtime
+ * at `<ctx.filesDir>/runtimes/coreclr` containing `libs/libgodot.so`, `managed/`,
+ * `runtime_manifest.json`, and `.ready`. Launching starts in-app `GameAbility`
+ * inside this same bundle (`process: ":game"`).
  */
-import { bundleManager, common } from '@kit.AbilityKit';
+import { common } from '@kit.AbilityKit';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { zlib } from '@kit.BasicServicesKit';
-import { sharedRoot } from './Store';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { sandboxRoot, removeTree } from './Store';
+import { ProgressCallback } from './Theme';
 
 export interface RuntimeChannel {
-  channel: string;   // 'aot' | 'coreclr' | 'beta'
-  bundle: string;
+  channel: string;   // 'coreclr'
   label: string;
   detail: string;
   installed: boolean;
-  // A HAP can be downloaded/imported long before the user installs it through
-  // HoKit: `downloaded` is "a package is staged on disk", `installed` is "the OS
-  // actually reports this bundle". Never conflate the two.
-  downloaded: boolean;
+  isZipRuntime: boolean;
+  runtimeDir: string;
   versionName: string;
-  versionCode: number;
-  hapPath: string;   // last imported package, if any
+  installedAt: number;
+  sha256: string;
 }
 
 export interface RuntimeImportResult {
   ok: boolean;
   channel: string;
-  bundle: string;
   versionName: string;
-  hapPath: string;
   installed: boolean;
+  runtimeDir: string;
   message: string;
 }
 
-const LAUNCHER_BUNDLE: string = 'com.sts2ohos.hsl';
-
-// Two shipping channels (+ one legacy alias). The labels and capability notes
-// are user-visible, so they say what actually differs: only CoreCLR can load
-// C# DLL mods (Harmony/BaseLib/RitsuLib), AOT is the stable resource-mod channel.
-const DESCRIPTORS: string[][] = [
-  ['aot', 'aot', '稳定版（AOT）',
-    '内置 NativeAOT 运行时，启动快、只支持资源类 Mod（.pck），不支持 C# DLL Mod'],
-  ['coreclr', 'coreclr', '测试版（CoreCLR / DLL Mod）',
-    '完整 .NET 9 CoreCLR，支持 C# DLL Mod：Harmony / BaseLib / RitsuLib / 随机数预测等'],
-  ['beta', 'beta', '测试版（旧 beta 通道）',
-    '预发布 AOT 引擎，功能最新但可能不稳定；不支持 DLL Mod']
-];
-
-export function runtimesRoot(): string {
-  return sharedRoot() + '/runtimes';
+export interface ZipRuntimeReadyRecord {
+  channel: string;
+  version: string;
+  sha256: string;
+  installedAt: number;
 }
 
-export function packagesDir(): string {
-  return runtimesRoot() + '/packages';
+export interface LaunchTarget {
+  ok: boolean;
+  bundleName: string;
+  abilityName: string;
+  runtimeDir: string;
+  channel: string;
+  message: string;
 }
 
-export function channelBundle(channel: string): string {
-  return LAUNCHER_BUNDLE + '.runtime.' + channel;
+export const CORECLR_CHANNEL: string = 'coreclr';
+
+export function zipRuntimeBaseDir(ctx?: common.Context): string {
+  const base: string = ctx !== undefined ? ctx.filesDir : sandboxRoot();
+  return base + '/runtimes';
 }
 
-// Only the CoreCLR channel hosts a managed runtime, so DLL/Harmony mods load
-// there. Used by the launcher to warn before launching AOT with DLL mods on.
-export function channelSupportsDll(channel: string): boolean {
-  return channel === 'coreclr';
+export function zipRuntimeDir(ctx?: common.Context, channel: string = CORECLR_CHANNEL): string {
+  const ch: string = channel.length > 0 ? channel : CORECLR_CHANNEL;
+  return zipRuntimeBaseDir(ctx) + '/' + ch;
 }
 
-export function channelLabel(channel: string): string {
-  for (const d of DESCRIPTORS) {
-    if (d[0] === channel) {
-      return d[2];
+// HSL 3.0 natively hosts .NET 9 CoreCLR, so C# DLL mods are always supported.
+export function channelSupportsDll(channel?: string): boolean {
+  return channel === undefined || channel.length === 0 || channel === CORECLR_CHANNEL;
+}
+
+export function channelLabel(channel?: string): string {
+  return 'CoreCLR 运行时（ZIP）';
+}
+
+export function channelShortLabel(channel?: string): string {
+  return 'CoreCLR (ZIP)';
+}
+
+function fileExists(path: string): boolean {
+  try {
+    fs.statSync(path);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function fileSize(path: string): number {
+  try {
+    return fs.statSync(path).size;
+  } catch (e) {
+    return -1;
+  }
+}
+
+function isDirPath(path: string): boolean {
+  try {
+    return fs.statSync(path).isDirectory();
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Returns true if the 3.0 CoreCLR ZIP runtime at `<filesDir>/runtimes/coreclr`
+ * has `libs/libgodot.so`, `managed/sts2.dll`, and `.ready` or `runtime_manifest.json`.
+ */
+export function isZipRuntimeReady(ctx?: common.Context, channel: string = CORECLR_CHANNEL): boolean {
+  const dir: string = zipRuntimeDir(ctx, channel);
+  if (fileSize(dir + '/libs/libgodot.so') <= 0) {
+    return false;
+  }
+  if (fileSize(dir + '/managed/sts2.dll') <= 0) {
+    return false;
+  }
+  return fileExists(dir + '/.ready') || fileExists(dir + '/runtime_manifest.json');
+}
+
+export function readZipRuntimeInfo(ctx?: common.Context, channel: string = CORECLR_CHANNEL): ZipRuntimeReadyRecord {
+  const dir: string = zipRuntimeDir(ctx, channel);
+  const out: ZipRuntimeReadyRecord = {
+    channel: CORECLR_CHANNEL,
+    version: '',
+    sha256: '',
+    installedAt: 0
+  };
+  const readyRaw: string = readText(dir + '/.ready');
+  if (readyRaw.length > 0) {
+    try {
+      const parsed = JSON.parse(readyRaw) as Record<string, Object>;
+      if (typeof parsed['version'] === 'string') {
+        out.version = parsed['version'] as string;
+      }
+      if (typeof parsed['sha256'] === 'string') {
+        out.sha256 = parsed['sha256'] as string;
+      }
+      if (typeof parsed['installedAt'] === 'number') {
+        out.installedAt = parsed['installedAt'] as number;
+      }
+    } catch (e) {
+      out.version = readyRaw.trim();
     }
   }
-  return channel;
-}
-
-export function runtimeChannels(): RuntimeChannel[] {
-  const out: RuntimeChannel[] = [];
-  for (const d of DESCRIPTORS) {
-    out.push({
-      channel: d[0],
-      bundle: channelBundle(d[0]),
-      label: d[2],
-      detail: d[3],
-      installed: false,
-      downloaded: false,
-      versionName: '',
-      versionCode: 0,
-      hapPath: ''
-    });
+  if (out.version.length === 0) {
+    const manifestRaw: string = readText(dir + '/runtime_manifest.json');
+    if (manifestRaw.length > 0) {
+      try {
+        const doc = JSON.parse(manifestRaw) as Record<string, Object>;
+        if (typeof doc['version'] === 'string') {
+          out.version = doc['version'] as string;
+        } else if (typeof doc['versionName'] === 'string') {
+          out.version = doc['versionName'] as string;
+        }
+      } catch (e) {
+      }
+    }
+  }
+  if (out.installedAt <= 0) {
+    try {
+      const st = fs.statSync(dir + '/libs/libgodot.so');
+      if (st.mtime > 0) {
+        out.installedAt = Math.round(st.mtime * 1000);
+      }
+    } catch (e) {
+    }
   }
   return out;
 }
 
-export function findChannel(channel: string): RuntimeChannel | undefined {
-  for (const c of runtimeChannels()) {
-    if (c.channel === channel) {
-      return c;
-    }
-  }
-  return undefined;
+export function detectCoreclrRuntime(ctx?: common.Context): RuntimeChannel {
+  const dir: string = zipRuntimeDir(ctx, CORECLR_CHANNEL);
+  const ready: boolean = isZipRuntimeReady(ctx, CORECLR_CHANNEL);
+  const info: ZipRuntimeReadyRecord = ready
+    ? readZipRuntimeInfo(ctx, CORECLR_CHANNEL)
+    : { channel: CORECLR_CHANNEL, version: '', sha256: '', installedAt: 0 };
+  return {
+    channel: CORECLR_CHANNEL,
+    label: 'CoreCLR 运行时（ZIP）',
+    detail: '内置加载 .NET 9 CoreCLR，支持全部原版与 C# DLL Mod（Harmony / BaseLib / RitsuLib）',
+    installed: ready,
+    isZipRuntime: true,
+    runtimeDir: dir,
+    versionName: ready ? (info.version.length > 0 ? info.version : '3.0-zip') : '',
+    installedAt: info.installedAt,
+    sha256: info.sha256
+  };
 }
 
-/** Fills in install state for one channel. Never throws. */
-export function detectChannel(ch: RuntimeChannel): void {
-  try {
-    const info = bundleManager.getBundleInfoSync(ch.bundle,
-      bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
-    ch.installed = true;
-    ch.versionName = info.versionName;
-    ch.versionCode = info.versionCode;
-    return;
-  } catch (e) {
-    ch.installed = false;
-  }
-  // `getBundleInfoSync()` can be refused for non-system apps on some builds, so
-  // fall back to the record we only ever write after the OS probe succeeded
-  // (installed.json). Older builds wrote it on download as well, which produced
-  // false "已安装" badges - see importRuntimePackage() for the repair.
-  try {
-    const meta = stripBom(fs.readTextSync(runtimesRoot() + '/' + ch.channel + '/installed.json'));
-    const parsed = JSON.parse(meta) as RuntimeRecord;
-    if (parsed.versionName !== undefined && parsed.versionName.length > 0) {
-      ch.installed = true;
-      ch.versionName = parsed.versionName;
-      ch.versionCode = parsed.versionCode;
-    }
-  } catch (e) {
-    // nothing recorded
-  }
-}
-
-export function detectAll(): RuntimeChannel[] {
-  const list: RuntimeChannel[] = runtimeChannels();
-  for (const ch of list) {
-    ch.hapPath = findPackage(ch.channel);
-    ch.downloaded = ch.hapPath.length > 0;
-    detectChannel(ch);
-  }
-  return list;
-}
-
-function findPackage(channel: string): string {
-  const dir: string = packagesDir() + '/' + channel;
-  try {
-    const names = fs.listFileSync(dir);
-    for (const n of names) {
-      if (n.endsWith('.hap')) {
-        return dir + '/' + n;
-      }
-    }
-  } catch (e) {
-    // no package yet
-  }
-  return '';
+export function detectAll(ctx?: common.Context): RuntimeChannel[] {
+  return [detectCoreclrRuntime(ctx)];
 }
 
 /**
- * Record that a channel really is installed.
- *
- * `bundleManager.getBundleInfoSync(otherBundle)` needs a system permission and
- * fails with `8521226` on a normal (non `-g`) install, so the OS probe can never
- * confirm a runtime HAP by itself. A successful `startAbility()` into that bundle
- * is the strongest signal available, and the Launcher calls this right after it.
- * Falls back to `downloaded.json` (or a minimal record) so the badge survives
- * app restarts. Never throws.
+ * Resolves the 3.0 in-app `GameAbility` launch target inside THIS bundle (`com.sts2ohos.hsl`).
  */
-export function markChannelInstalled(channel: string): void {
-  if (channel.length === 0) {
-    return;
-  }
-  try {
-    const dir: string = runtimesRoot() + '/' + channel;
-    ensureDir(dir);
-    const record: RuntimeRecord = {
-      bundle: channelBundle(channel),
-      versionName: '已安装',
-      versionCode: 1,
-      hapPath: findPackage(channel)
+export function resolveLaunchTarget(ctx: common.UIAbilityContext): LaunchTarget {
+  const dir: string = zipRuntimeDir(ctx, CORECLR_CHANNEL);
+  if (isZipRuntimeReady(ctx, CORECLR_CHANNEL)) {
+    return {
+      ok: true,
+      bundleName: ctx.applicationInfo.name,
+      abilityName: 'GameAbility',
+      runtimeDir: dir,
+      channel: CORECLR_CHANNEL,
+      message: ''
     };
-    try {
-      const raw: string = stripBom(fs.readTextSync(dir + '/downloaded.json'));
-      const parsed = JSON.parse(raw) as RuntimeRecord;
-      if (parsed.bundle !== undefined && parsed.bundle.length > 0) {
-        record.bundle = parsed.bundle;
-      }
-      if (parsed.versionName !== undefined && parsed.versionName.length > 0) {
-        record.versionName = parsed.versionName;
-      }
-      if (typeof parsed.versionCode === 'number' && parsed.versionCode > 0) {
-        record.versionCode = parsed.versionCode;
-      }
-      if (parsed.hapPath !== undefined && parsed.hapPath.length > 0) {
-        record.hapPath = parsed.hapPath;
-      }
-    } catch (e) {
-      // no download record yet: the minimal record is enough
-    }
-    writeRecord(dir + '/installed.json', record);
-  } catch (e) {
-    // best effort only - the UI must never break because of this
   }
+  return {
+    ok: false,
+    bundleName: '',
+    abilityName: '',
+    runtimeDir: dir,
+    channel: CORECLR_CHANNEL,
+    message: '尚未安装 CoreCLR 运行时，请点击「一键安装」或导入 hsl-runtime-coreclr.zip'
+  };
 }
 
-function writeRecord(path: string, record: RuntimeRecord): void {
-  const w = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+function writeTextAtomic(path: string, text: string): void {
+  const tmp: string = path + '.tmp';
+  const w = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
   try {
-    fs.writeSync(w.fd, JSON.stringify(record));
+    fs.writeSync(w.fd, text);
   } finally {
     fs.closeSync(w);
   }
+  fs.renameSync(tmp, path);
 }
 
 function ensureDir(path: string): void {
   try {
     fs.mkdirSync(path, true);
   } catch (e) {
-    // already exists
   }
 }
 
@@ -241,8 +246,6 @@ function copyFile(src: string, dst: string, fallbackSrc?: string): void {
   for (let i = 0; i < candidates.length; i++) {
     let input: fs.File | undefined = undefined;
     try {
-      // The picker URI carries the temporary read grant; the plain path only
-      // works for locations the app can already read (Download/HSL, sandbox).
       input = fs.openSync(candidates[i], fs.OpenMode.READ_ONLY);
       const output: fs.File = fs.openSync(dst,
         fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
@@ -263,11 +266,18 @@ function copyFile(src: string, dst: string, fallbackSrc?: string): void {
   throw new Error('cannot read ' + src + ': ' + lastError);
 }
 
-// zlib.decompressFile() is async: awaiting it is mandatory, otherwise the
-// caller reads a half-extracted directory (a 62 MB zip looked "empty").
-async function unzip(zipPath: string, outDir: string): Promise<void> {
-  ensureDir(outDir);
-  await zlib.decompressFile(zipPath, outDir);
+function copyTreeSync(src: string, dst: string): void {
+  ensureDir(dst);
+  const names: string[] = fs.listFileSync(src);
+  for (let i = 0; i < names.length; i++) {
+    const from: string = src + '/' + names[i];
+    const to: string = dst + '/' + names[i];
+    if (isDirPath(from)) {
+      copyTreeSync(from, to);
+    } else {
+      fs.copyFileSync(from, to);
+    }
+  }
 }
 
 function stripBom(raw: string): string {
@@ -290,191 +300,267 @@ function readText(path: string): string {
   }
 }
 
-interface RuntimeRecord {
-  bundle: string;
-  versionName: string;
-  versionCode: number;
-  hapPath: string;
+async function computeFileSha256(path: string): Promise<string> {
+  const md = cryptoFramework.createMd('SHA256');
+  const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+  const size: number = fs.statSync(path).size;
+  const buf = new ArrayBuffer(2 * 1024 * 1024);
+  let pos: number = 0;
+  try {
+    while (pos < size) {
+      const n: number = fs.readSync(file.fd, buf, { offset: pos, length: buf.byteLength });
+      if (n <= 0) {
+        break;
+      }
+      await md.update({ data: new Uint8Array(buf.slice(0, n)) });
+      pos += n;
+    }
+  } finally {
+    fs.closeSync(file);
+  }
+  const digest = await md.digest();
+  let hex: string = '';
+  for (let i = 0; i < digest.data.length; i++) {
+    const b: number = digest.data[i];
+    hex += (b < 16 ? '0' : '') + b.toString(16);
+  }
+  return hex;
 }
 
-interface HapMeta {
-  bundle: string;
-  versionName: string;
-  versionCode: number;
-}
-
-/** Reads app.bundleName/versionCode/versionName out of a HAP's module.json. */
-async function readHapMeta(hapPath: string, workDir: string): Promise<HapMeta> {
-  const meta: HapMeta = { bundle: '', versionName: '', versionCode: 0 };
-  const unpacked: string = workDir + '/unpacked';
-  try {
-    await unzip(hapPath, unpacked);
-  } catch (e) {
-    return meta;
-  }
-  const raw: string = readText(unpacked + '/module.json');
-  if (raw.length === 0) {
-    return meta;
+function locateZipRuntimeRoot(extractedDir: string): string {
+  if (fileSize(extractedDir + '/libs/libgodot.so') > 0) {
+    return extractedDir;
   }
   try {
-    const doc = JSON.parse(raw) as Record<string, Object>;
-    const app = doc['app'] as Record<string, Object> | undefined;
-    if (app !== undefined) {
-      const b = app['bundleName'];
-      if (typeof b === 'string') {
-        meta.bundle = b;
-      }
-      const vc = app['versionCode'];
-      if (typeof vc === 'number') {
-        meta.versionCode = vc;
-      }
-      const vn = app['versionName'];
-      if (typeof vn === 'string') {
-        meta.versionName = vn;
+    const names: string[] = fs.listFileSync(extractedDir);
+    for (let i = 0; i < names.length; i++) {
+      const sub: string = extractedDir + '/' + names[i];
+      if (isDirPath(sub) && fileSize(sub + '/libs/libgodot.so') > 0) {
+        return sub;
       }
     }
   } catch (e) {
-    // unparsable metadata
   }
-  return meta;
+  return '';
+}
+
+function readManifestVersion(payloadRoot: string): string {
+  const manifestRaw: string = readText(payloadRoot + '/runtime_manifest.json');
+  if (manifestRaw.length > 0) {
+    try {
+      const doc = JSON.parse(manifestRaw) as Record<string, Object>;
+      if (typeof doc['version'] === 'string' && (doc['version'] as string).length > 0) {
+        return doc['version'] as string;
+      }
+      if (typeof doc['versionName'] === 'string' && (doc['versionName'] as string).length > 0) {
+        return doc['versionName'] as string;
+      }
+    } catch (e) {
+    }
+  }
+  return '3.0-zip';
+}
+
+function installExtractedRuntimeTree(
+  ctx: common.Context | undefined,
+  payloadRoot: string,
+  sha256: string,
+  onStep?: (msg: string) => void,
+  onProgress?: ProgressCallback
+): RuntimeImportResult {
+  if (fileSize(payloadRoot + '/libs/libgodot.so') <= 0) {
+    return {
+      ok: false, channel: CORECLR_CHANNEL, versionName: '',
+      installed: false, runtimeDir: '',
+      message: '运行时包缺少 libs/libgodot.so'
+    };
+  }
+  if (fileSize(payloadRoot + '/managed/sts2.dll') <= 0) {
+    return {
+      ok: false, channel: CORECLR_CHANNEL, versionName: '',
+      installed: false, runtimeDir: '',
+      message: '运行时包缺少 managed/sts2.dll'
+    };
+  }
+
+  const version: string = readManifestVersion(payloadRoot);
+  const baseRoot: string = zipRuntimeBaseDir(ctx);
+  ensureDir(baseRoot);
+  const targetDir: string = zipRuntimeDir(ctx, CORECLR_CHANNEL);
+  const backupDir: string = baseRoot + '/.' + CORECLR_CHANNEL + '-old-' + Date.now().toString(36);
+
+  if (onStep !== undefined) {
+    onStep('部署 CoreCLR 运行时…');
+  }
+  if (onProgress !== undefined) {
+    onProgress({ phase: '部署运行时', detail: '写入沙盒目录…', percent: 90 });
+  }
+
+  let movedOld: boolean = false;
+  try {
+    if (fileExists(targetDir)) {
+      try {
+        fs.renameSync(targetDir, backupDir);
+        movedOld = true;
+      } catch (e) {
+        removeTree(targetDir);
+      }
+    }
+    try {
+      fs.renameSync(payloadRoot, targetDir);
+    } catch (e) {
+      copyTreeSync(payloadRoot, targetDir);
+    }
+    const readyRec: ZipRuntimeReadyRecord = {
+      channel: CORECLR_CHANNEL,
+      version: version,
+      sha256: sha256,
+      installedAt: Date.now()
+    };
+    writeTextAtomic(targetDir + '/.ready', JSON.stringify(readyRec, null, 2));
+    if (movedOld) {
+      removeTree(backupDir);
+    }
+  } catch (e) {
+    if (movedOld && !fileExists(targetDir) && fileExists(backupDir)) {
+      try { fs.renameSync(backupDir, targetDir); } catch (re) { }
+    }
+    const errMsg: string = e instanceof Error ? e.message : JSON.stringify(e);
+    return {
+      ok: false, channel: CORECLR_CHANNEL, versionName: '',
+      installed: false, runtimeDir: '',
+      message: '部署运行时失败：' + errMsg
+    };
+  }
+
+  if (onProgress !== undefined) {
+    onProgress({ phase: '运行时就绪', detail: 'CoreCLR ZIP 已安装', percent: 100 });
+  }
+  return {
+    ok: true,
+    channel: CORECLR_CHANNEL,
+    versionName: version,
+    installed: true,
+    runtimeDir: targetDir,
+    message: '已安装 CoreCLR 运行时（' + version + '）'
+  };
 }
 
 /**
- * Accepts a runtime install package: a `.hap`, or a `.zip` that contains one.
- * The package is validated, unpacked and stored under
- * `<shared>/HSL/runtimes/packages/<channel>/`.
+ * Installs `hsl-runtime-coreclr.zip` directly into `<filesDir>/runtimes/coreclr`:
+ * decompresses via `@ohos.zlib` into a staging dir, verifies `libs/libgodot.so`
+ * and `managed/sts2.dll` (plus optional SHA-256), atomically swaps into place,
+ * and writes `.ready`.
  */
-export async function importRuntimePackage(uri: string, fileName: string,
-  onStep?: (msg: string) => void): Promise<RuntimeImportResult> {
+export async function installRuntimeZip(
+  ctx: common.Context | undefined,
+  zipPath: string,
+  expectedSha256?: string,
+  onStep?: (msg: string) => void,
+  onProgress?: ProgressCallback
+): Promise<RuntimeImportResult> {
   const fail = (msg: string): RuntimeImportResult => {
     return {
-      ok: false, channel: '', bundle: '', versionName: '', hapPath: '',
-      installed: false, message: msg
+      ok: false, channel: CORECLR_CHANNEL, versionName: '',
+      installed: false, runtimeDir: '', message: msg
     };
   };
-  const work: string = runtimesRoot() + '/import-tmp';
-  ensureDir(work);
-  const lower: string = fileName.toLowerCase();
-  if (!lower.endsWith('.hap') && !lower.endsWith('.zip')) {
-    return fail('只支持 .hap 或含 .hap 的 .zip');
-  }
-  if (onStep !== undefined) {
-    onStep('读取安装包…');
-  }
-  const staged: string = work + '/' + fileName;
-  let pathForm: string = uri;
-  if (uri.startsWith('file://')) {
-    try {
-      pathForm = new fileUri.FileUri(uri).path;
-    } catch (e) {
-      pathForm = uri;
-    }
-  }
-  try {
-    copyFile(uri, staged, pathForm);
-  } catch (e) {
-    return fail('复制安装包失败');
-  }
 
-  let hapPath: string = staged;
-  if (lower.endsWith('.zip')) {
-    if (onStep !== undefined) {
-      onStep('解压 zip…');
-    }
-    const out: string = work + '/zip';
-    try {
-      await unzip(staged, out);
-    } catch (e) {
-      return fail('解压 zip 失败');
-    }
-    hapPath = '';
-    try {
-      const names = fs.listFileSync(out);
-      for (const n of names) {
-        if (n.toLowerCase().endsWith('.hap')) {
-          hapPath = out + '/' + n;
-          break;
-        }
+  const baseRoot: string = zipRuntimeBaseDir(ctx);
+  ensureDir(baseRoot);
+  const stamp: string = Date.now().toString(36);
+  const staging: string = baseRoot + '/.staging-' + stamp;
+  let stagedZip: string = '';
+
+  try {
+    let actualZip: string = zipPath;
+    let needsStage: boolean = zipPath.startsWith('file://');
+    if (!needsStage) {
+      try {
+        const probe = fs.openSync(zipPath, fs.OpenMode.READ_ONLY);
+        fs.closeSync(probe);
+      } catch (e) {
+        needsStage = true;
       }
-    } catch (e) {
-      return fail('zip 内没有 .hap');
     }
-    if (hapPath.length === 0) {
-      return fail('zip 内没有 .hap');
-    }
-  }
-
-  if (onStep !== undefined) {
-    onStep('校验安装包…');
-  }
-  const meta: HapMeta = await readHapMeta(hapPath, work);
-  if (meta.bundle.length === 0) {
-    return fail('安装包缺少 module.json（不是有效的 HAP）');
-  }
-  if (!meta.bundle.startsWith(LAUNCHER_BUNDLE + '.runtime.')) {
-    return fail('这不是 HSL 运行时安装包（' + meta.bundle + '）');
-  }
-  const channel: string = meta.bundle.substring((LAUNCHER_BUNDLE + '.runtime.').length);
-  const targetDir: string = packagesDir() + '/' + channel;
-  ensureDir(targetDir);
-  const target: string = targetDir + '/' + fileName.replace(/\.zip$/i, '.hap');
-  try {
-    copyFile(hapPath, target);
-  } catch (e) {
-    return fail('保存安装包失败');
-  }
-
-  const ch = findChannel(channel);
-  let installed: boolean = false;
-  if (ch !== undefined) {
-    detectChannel(ch);
-    installed = ch.installed;
-    const record: RuntimeRecord = {
-      bundle: meta.bundle,
-      versionName: meta.versionName,
-      versionCode: meta.versionCode,
-      hapPath: target
-    };
-    const channelDir: string = runtimesRoot() + '/' + channel;
-    const installedPath: string = channelDir + '/installed.json';
-    const downloadedPath: string = channelDir + '/downloaded.json';
-    try {
-      ensureDir(channelDir);
-      // A staged package is never an installation: only record installed.json
-      // once the OS reports the bundle, otherwise the UI (and detectChannel's
-      // fallback) would claim "已安装" for a HAP that still needs HoKit signing.
-      writeRecord(downloadedPath, record);
-      if (installed) {
-        writeRecord(installedPath, record);
-      } else {
-        // Repair the false positive left behind by older builds (unlink only
-        // succeeds when the file exists).
+    if (needsStage) {
+      if (onStep !== undefined) {
+        onStep('读取运行时压缩包…');
+      }
+      if (onProgress !== undefined) {
+        onProgress({ phase: '读取运行时', detail: '正在复制压缩包…', percent: 10 });
+      }
+      stagedZip = baseRoot + '/.tmp-' + stamp + '.zip';
+      let fallbackPath: string = zipPath;
+      if (zipPath.startsWith('file://')) {
         try {
-          fs.unlinkSync(installedPath);
+          fallbackPath = new fileUri.FileUri(zipPath).path;
         } catch (e) {
         }
       }
+      copyFile(zipPath, stagedZip, fallbackPath);
+      actualZip = stagedZip;
+    }
+
+    let actualSha256: string = '';
+    const wantSha: string = expectedSha256 !== undefined ? expectedSha256.trim().toLowerCase() : '';
+    try {
+      if (wantSha.length > 0) {
+        if (onStep !== undefined) {
+          onStep('校验 SHA-256…');
+        }
+        if (onProgress !== undefined) {
+          onProgress({ phase: '校验运行时', detail: '验证文件完整性…', percent: 25 });
+        }
+      }
+      actualSha256 = await computeFileSha256(actualZip);
+      if (wantSha.length > 0 && actualSha256.toLowerCase() !== wantSha) {
+        return fail('运行时 SHA-256 校验不匹配');
+      }
     } catch (e) {
-      // best effort
+      if (wantSha.length > 0) {
+        return fail('无法校验运行时 SHA-256');
+      }
+    }
+
+    if (onStep !== undefined) {
+      onStep('解压运行时包…');
+    }
+    if (onProgress !== undefined) {
+      onProgress({ phase: '解压运行时', detail: '正在解压到沙盒…', percent: 55 });
+    }
+    ensureDir(staging);
+    await zlib.decompressFile(actualZip, staging);
+
+    const payloadRoot: string = locateZipRuntimeRoot(staging);
+    if (payloadRoot.length === 0) {
+      return fail('压缩包缺少 libs/libgodot.so');
+    }
+
+    return installExtractedRuntimeTree(ctx, payloadRoot, actualSha256, onStep, onProgress);
+  } catch (e) {
+    const errMsg: string = e instanceof Error ? e.message : JSON.stringify(e);
+    return fail('安装运行时失败：' + errMsg);
+  } finally {
+    removeTree(staging);
+    if (stagedZip.length > 0) {
+      removeTree(stagedZip);
     }
   }
+}
 
-  try {
-    fs.rmdirSync(work);
-  } catch (e) {
-    // ignore
-  }
-
-  if (installed) {
+/**
+ * Manual runtime package import (3.0 `.zip` only, e.g. `hsl-runtime-coreclr.zip`).
+ */
+export async function importRuntimePackage(uri: string, fileName: string,
+  onStep?: (msg: string) => void, ctx?: common.Context): Promise<RuntimeImportResult> {
+  const lower: string = fileName.toLowerCase();
+  if (!lower.endsWith('.zip')) {
     return {
-      ok: true, channel, bundle: meta.bundle, versionName: meta.versionName,
-      hapPath: target, installed: true,
-      message: '已安装 ' + meta.versionName + '（' + channel + '）'
+      ok: false, channel: CORECLR_CHANNEL, versionName: '',
+      installed: false, runtimeDir: '',
+      message: 'HSL 3.0 仅支持运行时 .zip（如 hsl-runtime-coreclr.zip）'
     };
   }
-  return {
-    ok: true, channel, bundle: meta.bundle, versionName: meta.versionName,
-    hapPath: target, installed: false,
-    message: '安装包已就绪：' + target
-  };
+  return await installRuntimeZip(ctx, uri, undefined, onStep);
 }

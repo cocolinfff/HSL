@@ -1,0 +1,11 @@
+{
+  "id": "HslRedrawCount",
+  "name": "HSL Redraw Counter",
+  "author": "HSL",
+  "description": "Measurement only: counts CanvasItem.QueueRedraw() calls made from managed code, per frame, and reports them every 600 frames. No behaviour change. Answers whether the ~74k SpineMesh2D deferred calls per window originate in C# (patchable by a mod) or in native code (engine-side). Arms only when user://hsl_redrawcount.on exists.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}

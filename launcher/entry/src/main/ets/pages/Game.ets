@@ -33,6 +33,11 @@ import { resourceManager } from '@kit.LocalizationKit';
 import { window } from '@kit.ArkUI';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { KeyCode } from '@kit.InputKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+
+const DOMAIN: number = 0x3301;
+const TAG: string = 'HSLGame';
 
 class PluginXComponentController extends XComponentController {
   ctx: common.UIAbilityContext
@@ -78,6 +83,9 @@ struct Index {
   resMgr = this.context.resourceManager
   mainWindow: window.Window = this.context.windowStage.getMainWindowSync()
   controller: XComponentController = new PluginXComponentController(this.context, this.resMgr)
+  @State permissionDenied: boolean = false
+  private setupStarted: boolean = false
+  private setupDone: boolean = false
 
   aboutToAppear() {
     this.mainWindow.on('windowSizeChange', (size: Size) => {
@@ -124,8 +132,110 @@ struct Index {
     });
   }
 
+  ensurePermissionAndSetup() {
+    if (this.setupStarted) {
+      return
+    }
+    this.setupStarted = true
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager()
+    const tokenId: number = this.context.applicationInfo.accessTokenId
+    const wanted: Array<Permissions> = []
+    try {
+      const raw = this.context.resourceManager.getStringSync($r('app.string.user_permissions'))
+      raw.split(',').forEach((value: string) => {
+        const trimmed = value.trim()
+        if (trimmed.length > 0) {
+          wanted.push(trimmed as Permissions)
+        }
+      })
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'read user_permissions failed: %{public}s', JSON.stringify(err))
+    }
+    const download: Permissions = 'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY'
+    let hasDownload = false
+    wanted.forEach((perm: Permissions) => {
+      if (perm === download) {
+        hasDownload = true
+      }
+    })
+    if (!hasDownload) {
+      wanted.push(download)
+    }
+    const missing: Array<Permissions> = []
+    wanted.forEach((perm: Permissions) => {
+      let granted = false
+      try {
+        granted = atManager.checkAccessTokenSync(tokenId, perm) === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED
+      } catch (err) {
+        granted = false
+      }
+      if (!granted) {
+        missing.push(perm)
+      }
+    })
+    if (missing.length === 0) {
+      this.finishSetup(wanted)
+      return
+    }
+    atManager.requestPermissionsFromUser(this.context, missing).then((data) => {
+      const allowed: Array<Permissions> = []
+      for (let i = 0; i < data.authResults.length; i++) {
+        if (data.authResults[i] === 0) {
+          allowed.push(missing[i])
+        }
+      }
+      let downloadOk = missing.indexOf(download) < 0
+      allowed.forEach((perm: Permissions) => {
+        if (perm === download) {
+          downloadOk = true
+        }
+      })
+      if (downloadOk) {
+        this.permissionDenied = false
+        this.finishSetup(wanted)
+      } else {
+        this.permissionDenied = true
+      }
+    }).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'requestPermissionsFromUser failed: %{public}s', JSON.stringify(err))
+      this.permissionDenied = true
+    })
+  }
+
+  retryPermission() {
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager()
+    const download: Permissions = 'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY'
+    atManager.requestPermissionOnSetting(this.context, [download]).then((result: Array<abilityAccessCtrl.GrantStatus>) => {
+      const granted = result.length > 0 && result[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED
+      if (granted) {
+        this.setupStarted = false
+        this.setupDone = false
+        this.permissionDenied = false
+        this.ensurePermissionAndSetup()
+      } else {
+        this.permissionDenied = true
+      }
+    }).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'requestPermissionOnSetting failed: %{public}s', JSON.stringify(err))
+    })
+  }
+
+  finishSetup(allowed: Array<Permissions>) {
+    if (this.setupDone) {
+      return
+    }
+    this.setupDone = true
+    const names: Array<string> = []
+    allowed.forEach((perm: Permissions) => names.push(perm as string))
+    hilog.info(DOMAIN, TAG, 'plugin.setup allowed=%{public}s', names.join(','))
+    // Defer one macrotask so the XComponent surface is attached before godot_init.
+    setTimeout(() => {
+      plugin.setup(names.join(','))
+    }, 0)
+  }
+
   build() {
-    Row() {
+    Stack() {
       XComponent({
         id: "window",
         type: XComponentType.SURFACE,
@@ -134,31 +244,7 @@ struct Index {
         .onLoad(() => {
           const rect = this.mainWindow.getWindowProperties().windowRect
           this.setXComponentSurfaceRect(rect)
-
-          let user_permissions =
-            this.context.resourceManager.getStringSync($r("app.string.user_permissions"));
-          let user_permissions_list: Array<Permissions> = [];
-          user_permissions.split(",").forEach((value) => {
-            user_permissions_list.push(value.trim() as Permissions)
-          })
-          if (user_permissions_list.length > 0) {
-            let atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
-            atManager.requestPermissionsFromUser(this.context, user_permissions_list).then((data) => {
-              let grantStatus: Array<number> = data.authResults;
-              let length: number = grantStatus.length;
-              let allowed_permissions: Array<string> = []
-              for (let i = 0; i < length; i++) {
-                if (grantStatus[i] === 0) {
-                  allowed_permissions.push(user_permissions_list[i])
-                }
-              }
-              plugin.setup(allowed_permissions.join(","))
-            }).catch(() => {
-              plugin.setup("")
-            })
-          } else {
-            plugin.setup("")
-          }
+          this.ensurePermissionAndSetup()
         })
         .onTouch((event) => {
           let events: plugin.SimplifiedTouchEvent[] = [];
@@ -258,6 +344,30 @@ struct Index {
         .width('100%')
         .height('100%')
         .expandSafeArea([SafeAreaType.SYSTEM])
+      if (this.permissionDenied) {
+        Column() {
+          Text('需要「下载目录」读写权限')
+            .fontSize(22)
+            .fontColor('#FFFFFF')
+            .fontWeight(FontWeight.Bold)
+            .margin({ bottom: 12 })
+          Text('读取 Download/HSL 中的游戏数据需要该权限，否则会黑屏。')
+            .fontSize(15)
+            .fontColor('#CCCCCC')
+            .textAlign(TextAlign.Center)
+            .margin({ bottom: 20 })
+          Button('授权并继续')
+            .fontSize(16)
+            .backgroundColor('#CF0A2C')
+            .onClick(() => {
+              this.retryPermission()
+            })
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor('#E6000000')
+      }
     }
     .width('100%')
     .height('100%')

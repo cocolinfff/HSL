@@ -11,6 +11,7 @@ import {
 import { importModsInto, ModImportResult } from './ModImport';
 import { copyFileWithProgress } from './GameStorage';
 import { installRuntimeZip, setActiveRuntime } from './Runtime';
+import { installRuntimeZip as installRuntimeZip30, RuntimeImportResult } from './Runtimes';
 import { ProgressCallback } from './Theme';
 
 // Drag-drop entry point for the launcher window.
@@ -310,6 +311,11 @@ async function dropOne(
   }
 
   try {
+    if (zipHasEntry(zipPath, 'libs/libgodot.so') || zipHasEntry(zipPath, 'runtime_manifest.json')) {
+      const rtRes: RuntimeImportResult = await installRuntimeZip30(
+        undefined, zipPath, undefined, onStep, onProgress);
+      return rtRes.message;
+    }
     if (zipHasEntry(zipPath, 'runtime.json')) {
       const res = await installRuntimeZip(zipPath, 'drop:' + fileName, onStep, onProgress);
       if (res.ok && res.pack !== undefined) {

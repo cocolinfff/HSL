@@ -1,0 +1,11 @@
+{
+  "id": "HslGcTune",
+  "name": "HSL GC Tune",
+  "author": "HSL",
+  "description": "Removes the game's five explicit blocking GC.Collect() calls inside PreloadManager (they caused 13 gen2 collections and 64-104 ms main-thread pauses at only ~4 MB/s of allocation). Transpiler drops the call instruction from the compiler-generated state machines; collection still happens naturally. Arms only when user://hsl_gctune.on exists.",
+  "version": "1.0.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "dependencies": []
+}

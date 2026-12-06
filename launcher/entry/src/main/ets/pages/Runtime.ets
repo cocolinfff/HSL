@@ -1,28 +1,39 @@
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
+import { DownloadCancelToken } from '../common/Runtime';
 import {
-  RuntimeChannel, RuntimeImportResult, detectAll, importRuntimePackage,
-  channelLabel, channelSupportsDll
+  RuntimeChannel, RuntimeImportResult, detectAll, importRuntimePackage, CORECLR_CHANNEL
 } from '../common/Runtimes';
 import {
-  storeInit, loadLauncherSettings, saveLauncherSettings, LauncherSettings, filesDir
+  storeInit, loadLauncherSettings, saveLauncherSettings, LauncherSettings
 } from '../common/Store';
 import {
-  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens, formatBytes
+  UpdateCheckResult, ComponentUpdateInfo, checkAllUpdates, updateRuntimeFromCheck,
+  copyTextToClipboard, GITHUB_RELEASES_PAGE_URL
+} from '../common/UpdateCheck';
+import {
+  ThemePalette, RadiusTokens, resolveThemePalette, getRadiusTokens, formatDateTime,
+  formatBytes, ProgressInfo
 } from '../common/Theme';
 
 @Entry
 @Component
 struct RuntimePage {
-  @State theme: ThemePalette = getThemePalette('blue');
+  @StorageProp('hslSystemColorMode') @Watch('onColorModeChange') systemColorMode: number =
+    ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
+  @State theme: ThemePalette = resolveThemePalette('crimson', ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
   @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State channels: RuntimeChannel[] = [];
-  @State active: string = 'aot';
   @State status: string = '';
   @State busy: boolean = false;
   @State detail: string = '';
+  @State checking: boolean = false;
+  @State updating: boolean = false;
+  @State updateResult: UpdateCheckResult | undefined = undefined;
+  @State updateProgress: ProgressInfo = { phase: '', detail: '', percent: -1 };
+  private cancelToken: DownloadCancelToken = { cancelled: false };
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -30,28 +41,117 @@ struct RuntimePage {
     this.refresh();
   }
 
+  aboutToDisappear(): void {
+    if (this.updating) {
+      if (this.cancelToken.abort !== undefined) {
+        this.cancelToken.abort();
+      } else {
+        this.cancelToken.cancelled = true;
+      }
+    }
+  }
+
+  onColorModeChange(): void {
+    const s: LauncherSettings = loadLauncherSettings();
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
+  }
+
   onPageShow(): void {
     this.refresh();
   }
 
   private refresh(): void {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const s: LauncherSettings = loadLauncherSettings();
-    this.theme = getThemePalette(s.uiTheme);
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(s.uiRadius);
-    this.active = s.runtimeChannel;
-    this.channels = detectAll();
+    this.channels = detectAll(ctx);
   }
 
-  private select(channel: string): void {
-    try {
-      const s: LauncherSettings = loadLauncherSettings();
-      s.runtimeChannel = channel;
-      saveLauncherSettings(s);
-      this.refresh();
-      this.status = '已切换到 ' + channelLabel(channel);
-    } catch (e) {
-      this.status = '切换失败';
+  private async checkUpdates(): Promise<void> {
+    if (this.busy || this.checking || this.updating) {
+      return;
     }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.checking = true;
+    const res: UpdateCheckResult = await checkAllUpdates(ctx);
+    this.checking = false;
+    this.updateResult = res;
+    this.refresh();
+    this.getUIContext().getPromptAction().showToast({ message: res.message });
+  }
+
+  private async updateRuntime(): Promise<void> {
+    if (this.busy || this.checking || this.updating || this.updateResult === undefined) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.cancelToken = { cancelled: false };
+    this.updating = true;
+    this.updateProgress = { phase: '准备下载运行时', detail: '正在连接…', percent: -1 };
+    const res: RuntimeImportResult = await updateRuntimeFromCheck(
+      ctx,
+      this.updateResult.runtime,
+      (p: ProgressInfo) => { this.updateProgress = p; },
+      this.cancelToken
+    );
+    this.updating = false;
+    if (res.ok) {
+      const s: LauncherSettings = loadLauncherSettings();
+      s.runtimeChannel = CORECLR_CHANNEL;
+      saveLauncherSettings(s);
+      this.detail = '安装路径：' + res.runtimeDir + '\nCoreCLR 运行时已更新，返回主界面即可直接启动游戏。';
+      this.refresh();
+      AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+      const prev: UpdateCheckResult = this.updateResult;
+      const latestLocalSha: string = this.channels.length > 0 ? this.channels[0].sha256 : '';
+      const updatedRt: ComponentUpdateInfo = {
+        status: 'up_to_date',
+        localVersion: res.versionName,
+        localCode: 0,
+        localSha256: latestLocalSha,
+        remoteVersion: prev.runtime.remoteVersion,
+        remoteCode: 0,
+        remoteSha256: prev.runtime.remoteSha256,
+        downloadUrls: prev.runtime.downloadUrls,
+        assetName: prev.runtime.assetName,
+        assetSize: prev.runtime.assetSize,
+        summary: '已更新至 ' + res.versionName
+      };
+      this.updateResult = {
+        ok: prev.ok,
+        checkedAt: prev.checkedAt,
+        source: prev.source,
+        releaseTag: prev.releaseTag,
+        releaseName: prev.releaseName,
+        releaseUrl: prev.releaseUrl,
+        releaseNotes: prev.releaseNotes,
+        publishedAt: prev.publishedAt,
+        launcher: prev.launcher,
+        runtime: updatedRt,
+        message: prev.message
+      };
+    }
+    this.status = res.message;
+    this.getUIContext().getPromptAction().showToast({ message: res.message });
+  }
+
+  private cancelRuntimeUpdate(): void {
+    if (this.cancelToken.abort !== undefined) {
+      this.cancelToken.abort();
+    } else {
+      this.cancelToken.cancelled = true;
+    }
+  }
+
+  private async copyReleasePage(): Promise<void> {
+    const url: string = (this.updateResult !== undefined && this.updateResult.releaseUrl.length > 0)
+      ? this.updateResult.releaseUrl
+      : GITHUB_RELEASES_PAGE_URL;
+    const ok: boolean = await copyTextToClipboard(url);
+    this.getUIContext().getPromptAction().showToast({
+      message: ok ? '已复制发布页链接' : '复制失败，请手动查看 GitHub Releases'
+    });
   }
 
   private async pick(): Promise<void> {
@@ -66,15 +166,12 @@ struct RuntimePage {
       const opt = new picker.DocumentSelectOptions();
       opt.maxSelectNumber = 1;
       opt.selectMode = picker.DocumentSelectMode.FILE;
-      opt.fileSuffixFilters = ['.hap', '.zip'];
+      opt.fileSuffixFilters = ['.zip'];
       const uris: string[] = await p.select(opt);
       if (uris.length === 0) {
         return;
       }
       const fu = new fileUri.FileUri(uris[0]);
-      // Keep the picker URI: its temporary read grant covers Desktop/Documents,
-      // where the bare path is not readable. importRuntimePackage() falls back
-      // to fu.path if the URI cannot be opened.
       uri = uris[0];
       name = fu.name;
     } catch (e) {
@@ -84,76 +181,97 @@ struct RuntimePage {
     }
 
     this.busy = true;
-    this.status = '正在安装运行时…';
+    this.status = '正在解压并部署 CoreCLR 运行时…';
     const res: RuntimeImportResult = await importRuntimePackage(uri, name, (msg: string) => {
       this.status = msg;
-    });
+    }, ctx);
     this.busy = false;
     this.status = res.message;
-    this.detail = res.ok && !res.installed
-      ? ('安装包位置：' + res.hapPath + '\n本机尚未安装该运行时。普通应用无法自行安装系统应用包，请用系统方式安装后回到本页刷新（开发机可用 hdc：bm install -p <该路径>）。')
-      : '';
+    if (res.ok) {
+      const s: LauncherSettings = loadLauncherSettings();
+      s.runtimeChannel = CORECLR_CHANNEL;
+      saveLauncherSettings(s);
+      this.detail = '安装路径：' + res.runtimeDir + '\nCoreCLR 运行时已就绪，返回主界面即可直接启动游戏。';
+    } else {
+      this.detail = '';
+    }
+    AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
     this.getUIContext().getPromptAction().showToast({ message: res.message });
     this.refresh();
   }
 
+  private statusBadgeText(c: RuntimeChannel): string {
+    if (!c.installed) {
+      return '未安装';
+    }
+    if (c.versionName.length > 0 && c.installedAt > 0) {
+      return '已安装 · ' + c.versionName + ' · ' + formatDateTime(c.installedAt);
+    }
+    if (c.versionName.length > 0) {
+      return '已安装 · ' + c.versionName;
+    }
+    return '已安装';
+  }
+
   @Builder
   channelCard(c: RuntimeChannel) {
-    Row() {
-      Circle({ width: 8, height: 8 })
-        .fill(c.installed ? (c.channel === this.active ? this.theme.accent : this.theme.ok) : this.theme.dim)
-        .margin({ right: 12 })
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        Circle({ width: 9, height: 9 })
+          .fill(c.installed ? this.theme.ok : this.theme.warn)
 
-      Column({ space: 4 }) {
-        Row({ space: 8 }) {
-          Text(c.label).fontSize(14)
-            .fontColor(c.channel === this.active ? this.theme.onAccentSoft : this.theme.fg)
-            .fontWeight(FontWeight.Medium)
-          Text(c.installed
-            ? ('已安装 ' + c.versionName)
-            : (c.downloaded ? '已下载（待安装）' : '未安装'))
-            .fontSize(11)
-            .fontColor(c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim))
-            .backgroundColor(c.installed ? this.theme.okSoft : (c.downloaded ? this.theme.warnSoft : this.theme.bgInput))
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-            .borderRadius(this.radius.chip)
-          if (c.channel === this.active) {
-            Text('使用中').fontSize(10).fontColor(this.theme.accent).backgroundColor(this.theme.bgCard)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 }).borderRadius(this.radius.chip)
+        Column({ space: 4 }) {
+          Row({ space: 8 }) {
+            Text(c.label)
+              .fontSize(14)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Medium)
+            Text(this.statusBadgeText(c))
+              .fontSize(11)
+              .fontColor(c.installed ? this.theme.ok : this.theme.warn)
+              .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(this.radius.chip)
           }
+          Row({ space: 6 }) {
+            Text('支持全部原版与 C# DLL Mod / Harmony')
+              .fontSize(10)
+              .fontColor(this.theme.ok)
+              .backgroundColor(this.theme.okSoft)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(this.radius.chip)
+            Text('3.0 单包内置加载')
+              .fontSize(10)
+              .fontColor(this.theme.info)
+              .backgroundColor(this.theme.infoSoft)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(this.radius.chip)
+          }
+          Text(c.detail).fontSize(11).fontColor(this.theme.dim)
         }
-        Row({ space: 6 }) {
-          Text(channelSupportsDll(c.channel) ? '支持 C# DLL Mod / Harmony' : '仅资源 Mod（.pck）')
-            .fontSize(10)
-            .fontColor(channelSupportsDll(c.channel) ? this.theme.ok : this.theme.dim)
-            .backgroundColor(channelSupportsDll(c.channel) ? this.theme.okSoft : this.theme.bgInput)
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-            .borderRadius(this.radius.chip)
-        }
-        Text(c.detail).fontSize(11).fontColor(this.theme.dim)
-        if (c.hapPath.length > 0) {
-          Text('安装包 ' + formatBytes(0)).fontSize(10).fontColor(this.theme.dim).visibility(Visibility.None)
-        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
       }
-      .alignItems(HorizontalAlign.Start).layoutWeight(1)
+      .width('100%')
 
-      Button(c.channel === this.active ? '当前' : '使用', { type: ButtonType.Normal })
-        .backgroundColor(c.channel === this.active ? this.theme.btnSec : this.theme.accent)
-        .fontColor(c.channel === this.active ? this.theme.dim : this.theme.accentText)
-        .fontSize(12).height(32).borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
-        .enabled(c.channel !== this.active)
-        .onClick(() => { this.select(c.channel); })
+      Text('沙盒目录：' + c.runtimeDir)
+        .fontSize(10)
+        .fontFamily('monospace')
+        .fontColor(this.theme.dim)
+        .wordBreak(WordBreak.BREAK_ALL)
+        .width('100%')
     }
     .width('100%')
-    .padding(12)
+    .padding(14)
     .borderRadius(this.radius.item)
-    .backgroundColor(c.channel === this.active ? this.theme.accentSoft : this.theme.bgCardAlt)
+    .backgroundColor(c.installed ? this.theme.bgCardAlt : this.theme.bgInput)
+    .border({ width: 1, color: c.installed ? this.theme.borderSoft : this.theme.border })
   }
 
   build() {
     Column() {
       Row() {
-        Text('运行时').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+        Text('CoreCLR 运行时').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
         Button('返回', { type: ButtonType.Normal })
           .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
           .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
@@ -168,20 +286,139 @@ struct RuntimePage {
       Scroll() {
         Column({ space: 14 }) {
           Column({ space: 10 }) {
-            Row() {
-              Text('安装运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
-              Button('安装包（.hap / .zip）', { type: ButtonType.Normal })
+            Row({ space: 8 }) {
+              Text('安装 CoreCLR 运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+              Button(this.checking ? '检查中…' : '检查更新', { type: ButtonType.Normal })
+                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
+                .fontSize(12).height(34)
+                .borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
+                .enabled(!this.busy && !this.checking && !this.updating)
+                .onClick(() => { this.checkUpdates(); })
+              Button('导入 (.zip)', { type: ButtonType.Normal })
                 .backgroundColor(this.theme.accent).fontColor(this.theme.accentText)
                 .fontWeight(FontWeight.Medium).fontSize(12).height(34)
                 .borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
-                .enabled(!this.busy)
+                .enabled(!this.busy && !this.checking && !this.updating)
                 .onClick(() => { this.pick(); })
             }.width('100%')
 
-            Text('运行时是独立的应用包：稳定版（AOT，只支持资源 Mod）与测试版（CoreCLR，支持 C# DLL Mod）。' +
-              '导入的 .hap 需要先用 HoKit 或开发者证书签名并在系统中安装，「已下载（待安装）」表示文件已就绪。' +
-              '安装后在下面切换即可；存档与 Mod 目录在各通道之间共享（Download/HSL/instances/<实例>）。')
+            Text('HSL 3.0 采用单包 + ZIP 运行时架构：选择 hsl-runtime-coreclr.zip 后会自动解压至应用沙盒并立即生效，无需额外签名或安装独立运行时应用。也可点击「检查更新」或前往「导入与安装 / 一键安装」直接在线下载部署。')
               .fontSize(11).fontColor(this.theme.dim).width('100%')
+
+            if (this.updateResult !== undefined) {
+              Column({ space: 8 }) {
+                Row({ space: 8 }) {
+                  Text('CoreCLR 运行时更新')
+                    .fontSize(12).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+                  if (this.updateResult.ok) {
+                    Text(this.updateResult.runtime.status === 'update_available'
+                      ? '有新版本'
+                      : (this.updateResult.runtime.status === 'not_installed'
+                        ? '未安装'
+                        : (this.updateResult.runtime.status === 'up_to_date' ? '已是最新' : '未获取')))
+                      .fontSize(11)
+                      .fontColor(this.updateResult.runtime.status === 'update_available'
+                        ? this.theme.accent
+                        : (this.updateResult.runtime.status === 'up_to_date' ? this.theme.ok : this.theme.warn))
+                      .backgroundColor(this.updateResult.runtime.status === 'update_available'
+                        ? this.theme.accentSoft
+                        : (this.updateResult.runtime.status === 'up_to_date' ? this.theme.okSoft : this.theme.warnSoft))
+                      .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                      .borderRadius(this.radius.chip)
+                  }
+                }.width('100%').alignItems(VerticalAlign.Center)
+
+                Text(this.updateResult.ok ? this.updateResult.runtime.summary : this.updateResult.message)
+                  .fontSize(11)
+                  .fontColor(this.updateResult.ok ? this.theme.fgSub : this.theme.err)
+                  .width('100%')
+
+                if (this.updateResult.ok &&
+                  (this.updateResult.runtime.status === 'update_available' ||
+                    this.updateResult.runtime.status === 'not_installed')) {
+                  Row({ space: 8 }) {
+                    Button(
+                      this.updating
+                        ? '正在更新…'
+                        : (this.updateResult.runtime.status === 'not_installed' ? '立即安装运行时' : '立即更新运行时'),
+                      { type: ButtonType.Normal }
+                    )
+                      .height(30).borderRadius(this.radius.btn).fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(this.theme.accentText).backgroundColor(this.theme.accent)
+                      .padding({ left: 12, right: 12 })
+                      .enabled(!this.busy && !this.checking && !this.updating)
+                      .onClick(() => { this.updateRuntime(); })
+
+                    if (this.updateResult.runtime.assetSize > 0) {
+                      Text(formatBytes(this.updateResult.runtime.assetSize))
+                        .fontSize(11).fontColor(this.theme.dim)
+                    }
+                  }.width('100%').alignItems(VerticalAlign.Center)
+                }
+
+                if (this.updating) {
+                  Column({ space: 6 }) {
+                    Row({ space: 8 }) {
+                      Text(this.updateProgress.phase.length > 0 ? this.updateProgress.phase : '处理中…')
+                        .fontSize(11).fontColor(this.theme.accent).fontWeight(FontWeight.Medium).layoutWeight(1)
+                      if (this.updateProgress.percent >= 0) {
+                        Text(this.updateProgress.percent.toString() + '%')
+                          .fontSize(11).fontColor(this.theme.fgSub)
+                      }
+                      Button('取消', { type: ButtonType.Normal })
+                        .height(24).borderRadius(this.radius.btn).fontSize(10)
+                        .fontColor(this.theme.err).backgroundColor(this.theme.errSoft)
+                        .padding({ left: 8, right: 8 })
+                        .onClick(() => { this.cancelRuntimeUpdate(); })
+                    }.width('100%').alignItems(VerticalAlign.Center)
+
+                    Progress({
+                      value: this.updateProgress.percent >= 0 ? this.updateProgress.percent : 35,
+                      total: 100,
+                      type: ProgressType.Linear
+                    })
+                      .width('100%').height(5).color(this.theme.accent).backgroundColor(this.theme.bgTrack)
+                      .style({ strokeWidth: 5, enableSmoothEffect: true })
+
+                    if (this.updateProgress.detail.length > 0) {
+                      Text(this.updateProgress.detail)
+                        .fontSize(10).fontColor(this.theme.dim)
+                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+                    }
+                  }
+                  .width('100%')
+                  .padding(10)
+                  .borderRadius(this.radius.item)
+                  .backgroundColor(this.theme.bgInput)
+                }
+
+                if (this.updateResult.ok && this.updateResult.launcher.status === 'update_available') {
+                  Row({ space: 8 }) {
+                    Text('启动器也有新版本 v' + this.updateResult.launcher.remoteVersion +
+                      '（当前 v' + this.updateResult.launcher.localVersion + ' (' +
+                      this.updateResult.launcher.localCode.toString() + ')）')
+                      .fontSize(11).fontColor(this.theme.onAccentSoft).layoutWeight(1)
+                    Button('复制发布页', { type: ButtonType.Normal })
+                      .height(26).borderRadius(this.radius.btn).fontSize(11)
+                      .fontColor(this.theme.fg).backgroundColor(this.theme.bgCard)
+                      .padding({ left: 10, right: 10 })
+                      .onClick(() => { this.copyReleasePage(); })
+                  }
+                  .width('100%')
+                  .padding(10)
+                  .borderRadius(this.radius.item)
+                  .backgroundColor(this.theme.accentSoft)
+                  .alignItems(VerticalAlign.Center)
+                }
+              }
+              .width('100%')
+              .padding(12)
+              .borderRadius(this.radius.item)
+              .backgroundColor(this.theme.bgCardAlt)
+              .border({ width: 1, color: this.theme.borderSoft })
+              .alignItems(HorizontalAlign.Start)
+            }
 
             if (this.busy) {
               Row({ space: 8 }) {
@@ -203,10 +440,10 @@ struct RuntimePage {
           .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
           Column({ space: 10 }) {
-            Text('已安装运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+            Text('运行时状态').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
             ForEach(this.channels, (c: RuntimeChannel) => {
               this.channelCard(c)
-            }, (c: RuntimeChannel) => c.channel + '_' + c.versionCode.toString())
+            }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' + c.installedAt.toString())
           }
           .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
           .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)

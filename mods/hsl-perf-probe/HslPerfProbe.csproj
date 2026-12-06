@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Built-in HSL diagnostic mod: managed frame-time spike probe for the CoreCLR
+    runtime channel.
+
+    Observes SceneTree.ProcessFrame only: no Harmony patches, no gameplay
+    changes. Every frame is timed with System.Diagnostics.Stopwatch (the OS
+    monotonic clock) and spikes/heartbeats are appended to
+    user://hsl_perf_probe.log with GC and Performance.Monitor counters.
+
+    All game/framework references are Private=false: only our own DLL is
+    emitted, so the mod can never shadow the shipped payload.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>HslPerfProbe</AssemblyName>
+    <RootNamespace>HslPerfProbe</RootNamespace>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <GameDir Condition="'$(GameDir)' == ''">$(MSBuildThisFileDirectory)../../build/hsl/dotnet</GameDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(GameDir)/sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDir)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(GameDir)/GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

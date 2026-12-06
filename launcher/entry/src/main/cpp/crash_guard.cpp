@@ -182,6 +182,94 @@ void fp_backtrace(int fd, const ucontext_t *uc) {
 #endif
 }
 
+// ---- memory sampling -------------------------------------------------------
+// /proc/<pid>/smaps_rollup is not readable by `hdc shell` on this build, so Pss and
+// Private_Dirty have to be reported by the process itself. Off by default: it is
+// a diagnostic, and a shipping launcher should not write a log every 2 s. Arm it
+// with `hsl_memsample.on` in the user-data directory (or HSL_MEMSAMPLE=1).
+void append_kv(int fd, const char *label, long value) {
+    char line[64];
+    int n = snprintf(line, sizeof(line), " %s=%ld", label, value);
+    append_raw(fd, line, n > 0 ? static_cast<size_t>(n) : 0);
+}
+
+long grab_kb(const char *path, const char *key) {
+    FILE *f = fopen(path, "re");
+    if (f == nullptr) return -1;
+    char line[256];
+    long value = -1;
+    const size_t klen = strlen(key);
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        if (strncmp(line, key, klen) == 0) {
+            value = strtol(line + klen, nullptr, 10);
+            break;
+        }
+    }
+    fclose(f);
+    return value;
+}
+
+void *mem_sampler_main(void *) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/mem.log", g_files_dir);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return nullptr;
+    char head[128];
+    int hn = snprintf(head, sizeof(head), "# pid=%ld interval_ms=2000 samples=60\n",
+                      static_cast<long>(getpid()));
+    append_raw(fd, head, hn > 0 ? static_cast<size_t>(hn) : 0);
+    for (int i = 0; i < 60; i++) {
+        char line[256];
+        int n = snprintf(line, sizeof(line), "t=%d00ms", i * 2);
+        append_raw(fd, line, n > 0 ? static_cast<size_t>(n) : 0);
+        append_kv(fd, "VmRSS", grab_kb("/proc/self/status", "VmRSS:"));
+        append_kv(fd, "VmSize", grab_kb("/proc/self/status", "VmSize:"));
+        append_kv(fd, "VmSwap", grab_kb("/proc/self/status", "VmSwap:"));
+        append_kv(fd, "Threads", grab_kb("/proc/self/status", "Threads:"));
+        append_kv(fd, "Pss", grab_kb("/proc/self/smaps_rollup", "Pss:"));
+        append_kv(fd, "PrivateDirty", grab_kb("/proc/self/smaps_rollup", "Private_Dirty:"));
+        append_kv(fd, "PrivateClean", grab_kb("/proc/self/smaps_rollup", "Private_Clean:"));
+        append_kv(fd, "SharedClean", grab_kb("/proc/self/smaps_rollup", "Shared_Clean:"));
+        append_kv(fd, "SharedDirty", grab_kb("/proc/self/smaps_rollup", "Shared_Dirty:"));
+        append_str(fd, "\n");
+        usleep(2000 * 1000);
+    }
+    close(fd);
+    return nullptr;
+}
+
+bool mem_sampler_wanted() {
+    const char *on = getenv("HSL_MEMSAMPLE");
+    if (on != nullptr && on[0] != 0 && strcmp(on, "0") != 0) {
+        return true;
+    }
+    char path[600];
+    const char *save = getenv("HSL_USER_DATA_DIR");
+    if (save != nullptr && save[0] != 0) {
+        snprintf(path, sizeof(path), "%s/hsl_memsample.on", save);
+        if (access(path, F_OK) == 0) {
+            return true;
+        }
+    }
+    snprintf(path, sizeof(path), "%s/hsl_memsample.on", g_files_dir);
+    return access(path, F_OK) == 0;
+}
+
+void start_mem_sampler() {
+    if (!mem_sampler_wanted()) {
+        return;
+    }
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    if (pthread_create(&th, &attr, mem_sampler_main, nullptr) != 0) {
+        OH_LOG_WARN(LOG_APP, "mem sampler thread failed");
+    }
+    pthread_attr_destroy(&attr);
+}
+
 void on_fatal_signal(int sig, siginfo_t *info, void *uctx) {
     if (g_in_handler) {
         signal(sig, SIG_DFL);
@@ -243,14 +331,20 @@ void on_fatal_signal(int sig, siginfo_t *info, void *uctx) {
 
     if (uctx) {
         const ucontext_t *uc = static_cast<const ucontext_t *>(uctx);
-        char regs[1024];
+        char regs[2048];
         int rn = 0;
 #if defined(__aarch64__)
-        rn = snprintf(regs, sizeof(regs), "  pc=0x%lx lr=0x%lx sp=0x%lx pstate=0x%lx\n",
+        rn = snprintf(regs, sizeof(regs),
+                      "  pc=0x%lx lr=0x%lx sp=0x%lx pstate=0x%lx tp=0x%lx\n",
                       static_cast<unsigned long>(uc->uc_mcontext.pc),
                       static_cast<unsigned long>(uc->uc_mcontext.regs[30]),
                       static_cast<unsigned long>(uc->uc_mcontext.sp),
-                      static_cast<unsigned long>(uc->uc_mcontext.pstate));
+                      static_cast<unsigned long>(uc->uc_mcontext.pstate),
+                      static_cast<unsigned long>(reinterpret_cast<uintptr_t>(__builtin_thread_pointer())));
+        for (int i = 0; i < 29 && rn < (int)sizeof(regs) - 32; i++) {
+            rn += snprintf(regs + rn, sizeof(regs) - rn, "  x%d=0x%lx\n", i,
+                           static_cast<unsigned long>(uc->uc_mcontext.regs[i]));
+        }
         Dl_info pi{};
         if (dladdr(reinterpret_cast<void *>(uc->uc_mcontext.pc), &pi) && pi.dli_fname) {
             const char *b = strrchr(pi.dli_fname, '/');
@@ -265,7 +359,7 @@ void on_fatal_signal(int sig, siginfo_t *info, void *uctx) {
         append_raw(fd, regs, rn > 0 ? static_cast<size_t>(rn) : 0);
 
         BtState st{fd, 0};
-        append_str(fd, "  backtrace (eh_frame, resolve against build/dist/sts2.so):\n");
+        append_str(fd, "  backtrace (eh_frame, resolve against libgodot.so):\n");
         _Unwind_Backtrace(bt_callback, &st);
         fp_backtrace(fd, static_cast<const ucontext_t *>(uctx));
     }
@@ -533,6 +627,7 @@ extern "C" void hsts_host_boot() {
 
     Dl_info self{};
     dladdr(reinterpret_cast<void *>(&hsts_host_boot), &self);
+    start_mem_sampler();
     OH_LOG_INFO(LOG_APP, "host boot: filesDir=%{public}s", g_files_dir);
     OH_LOG_INFO(LOG_APP, "host boot: libentry=%{public}s", self.dli_fname ? self.dli_fname : "?");
     OH_LOG_INFO(LOG_APP, "host boot: DOTNET_GCHeapHardLimit=100000000 (4 GiB, hex)");

@@ -45,9 +45,18 @@ extends Node
 const PLAN_PATH := "user://hsl_warmup_plan.json"
 const PLAN_PATH_FALLBACK := "res://hsl_warmup_plan.json"
 const STAMP_PATH := "user://vulkan/hsl_warmup.stamp"
+## The only stamp fields that may invalidate a warm cache on their own.
+const STAMP_GATED_KEYS := ["engine"]
 const CACHE_DIR := "user://vulkan"
-const STAMP_VERSION := "4"
+const STAMP_VERSION := "5"
 const CFG_PATH := "user://hsl_warmup_cfg.json"
+## Durable warm/cold evidence. GDScript `print()` does NOT reach a file on this
+## build (stdout/stderr belong to the native host, hilog carries nothing), so a
+## harness could not tell a warm boot from a cold one and called every warm run
+## `warmup_done=false`. The decision goes into its own file instead -- same
+## reasoning as `user://hsl_gctune.log` ("hilog rotates, the file does not").
+const NOTE_PATH := "user://hsl_warmup.log"
+const NOTE_MAX_BYTES := 65536
 
 const OFFSCREEN := Vector2(-8192, -8192)
 const ITEMS_PER_FRAME := 3
@@ -61,6 +70,8 @@ const MAX_SCAN_DIRS := 4096
 const MIN_CACHE_BYTES := 200000
 
 const OVERLAY_LAYER := 128
+## Pre-flight stand-in background; also the window clear colour for that pass.
+const BACKDROP_COLOR := Color(0.043, 0.047, 0.063)
 const WARMUP_LAYER := -128
 
 # Part B
@@ -69,6 +80,13 @@ const VFX_MAX_BYTES := 256 * 1024
 const VFX_MEM_BUDGET_MB := 512
 
 # v3: Mod warmup (experimental) + texture poke
+# Part B is background work that can land *during gameplay*. Measured on the
+# shipped PCK: `scriptframe` (GDScript per-frame) hit 1772 ms and one `draw`
+# 882 ms while the player was drawing cards, because the VFX preload finalised
+# up to VFX_IN_FLIGHT scenes in a single frame. Every step is therefore
+# time-budgeted, and the whole background pass gives up after a deadline.
+const STEP_BUDGET_MS := 4
+const PARTB_DEADLINE_MS := 15000
 const MOD_WAIT_FRAMES := 240
 const MOD_WAIT_POLL := 6
 const MOD_WAIT_STABLE := 12
@@ -86,6 +104,7 @@ const PHASE_CANVAS := "全着色器兜底网"
 const PHASE_SCENES := "真实场景管线编译"
 const PHASE_OFFSCREEN := "离屏与 3D 后处理"
 
+var _preflight := false   # the launcher asked for a warm-up-only pass
 var _overlay_layer: CanvasLayer = null
 var _overlay_root: Control = null
 var _warmup_layer: CanvasLayer = null
@@ -112,6 +131,7 @@ var _skipped_why: Array = []
 var _phase := ""
 
 # Part B state
+var _partb_started_ms := 0
 var _vfx_queue: Array = []
 var _vfx_inflight: Array = []
 var _vfx_pending: Dictionary = {}
@@ -162,6 +182,11 @@ func _ready() -> void:
 		queue_free()
 		return
 
+	_preflight = FileAccess.file_exists(WARMUP_ONLY)
+	if _preflight:
+		# The pre-flight pass owns the screen: nothing of the game should show.
+		RenderingServer.set_default_clear_color(BACKDROP_COLOR)
+
 	_started_ms = Time.get_ticks_msec()
 	_white = _make_white_texture()
 	_curve = _make_curve_texture()
@@ -191,10 +216,25 @@ func _ready() -> void:
 		# RAM every launch. So skip Part A entirely, but still run Part B.
 		print("[HslWarmup] cache warm, skipping shader compilation (%d shaders, %d plan materials)"
 			% [_shaders.size(), _plan.get("shader_matrix", {}).size()])
+		_note("warm skip shaders=%d plan=%d" % [_shaders.size(), _plan.get("shader_matrix", {}).size()])
+		if FileAccess.file_exists(WARMUP_ONLY):
+			# Pre-flight pass with nothing to compile: leave instead of sitting in
+			# the launcher's 10-minute deadline while the player waits. Part B is
+			# pointless here -- this process is about to die anyway.
+			print("[HslWarmup] warmup-only: cache already warm, nothing to do; exiting")
+			await get_tree().process_frame
+			if is_inside_tree():
+				get_tree().quit()
+			OS.kill(OS.get_process_id())
+			return
 		_start_vfx_preload()
 		return
 
 	print("[HslWarmup] cold start: %d shaders, %d plan materials, %d particle configs" % [
+		_shaders.size(),
+		_plan.get("shader_matrix", {}).size(),
+		_plan.get("particle_materials", []).size()])
+	_note("cold start shaders=%d plan=%d particles=%d" % [
 		_shaders.size(),
 		_plan.get("shader_matrix", {}).size(),
 		_plan.get("particle_materials", []).size()])
@@ -212,6 +252,25 @@ func _ready() -> void:
 func _is_disabled(env_name: String) -> bool:
 	var v := OS.get_environment(env_name).strip_edges().to_lower()
 	return v == "0" or v == "off" or v == "false"
+
+
+## Append one line of durable evidence: `<unix> <text>`.
+func _note(line: String) -> void:
+	var f := FileAccess.open(NOTE_PATH, FileAccess.READ_WRITE)
+	if f == null:
+		f = FileAccess.open(NOTE_PATH, FileAccess.WRITE)
+	if f == null:
+		print("[HslWarmup] WARN: cannot write %s" % NOTE_PATH)
+		return
+	if f.get_length() > NOTE_MAX_BYTES:
+		f.close()
+		f = FileAccess.open(NOTE_PATH, FileAccess.WRITE)
+		if f == null:
+			return
+	else:
+		f.seek_end()
+	f.store_line("%d %s" % [int(Time.get_unix_time_from_system()), line])
+	f.close()
 
 
 # ------------------------------------------------------------------- v3 config
@@ -625,6 +684,52 @@ func _log_pso_cache(stage: String) -> void:
 	f.close()
 	print("[HslWarmup] pso cache size: %d B (%s)" % [n, stage])
 
+
+## `<mtime>:<bytes>`, or "missing". Both parts matter: a save rewrites the file
+## through a rename (mtime moves) and only happens when the cache actually grew
+## (bytes move), so a change means new pipelines reached the disk.
+func _cache_state(path: String) -> String:
+	if not FileAccess.file_exists(path):
+		return "missing"
+	var f := FileAccess.open(path, FileAccess.READ)
+	var n := -1
+	if f != null:
+		n = f.get_length()
+		f.close()
+	return "%d:%d" % [int(FileAccess.get_modified_time(path)), n]
+
+
+## Wait for the engine to persist the PSOs Part A just compiled.
+##
+## This used to be a blind 1500-frame (~25 s, 32 s from the launcher) sleep, and
+## the sleep is why a pre-warm cost ~25-32 s more than the compilation itself.
+## The engine only saves when it is due (>= 20 s since the last save) AND the
+## cache grew, so the only thing the wait has to guarantee is "one save landed
+## after the last draw". Poll the file for exactly that; FLUSH_MAX_FRAMES stays
+## as the ceiling so a cold cache is never lost.
+func _wait_pso_flush() -> String:
+	var path := _expected_cache_path()
+	var before := _cache_state(path)
+	var t0 := Time.get_ticks_msec()
+	var frames := 0
+	while frames < FLUSH_MAX_FRAMES:
+		if not is_inside_tree():
+			return "left the tree after %d ms" % (Time.get_ticks_msec() - t0)
+		await get_tree().process_frame
+		frames += 1
+		if frames % FLUSH_POLL_EVERY != 0:
+			continue
+		var now_state := _cache_state(path)
+		if now_state != before:
+			for i in FLUSH_SETTLE_FRAMES:
+				if not is_inside_tree():
+					break
+				await get_tree().process_frame
+			return "saved after %d ms (%s -> %s)" % [
+				Time.get_ticks_msec() - t0, before, _cache_state(path)]
+	return "no bigger cache within %d frames (%d ms), leaving anyway" % [
+		FLUSH_MAX_FRAMES, Time.get_ticks_msec() - t0]
+
 # ------------------------------------------------------------------- the plan
 
 func _load_plan() -> Dictionary:
@@ -720,7 +825,18 @@ func _is_warm(shader_sig: String) -> bool:
 		return false
 
 	var want := _stamp_dict(shader_sig)
-	for key in want.keys():
+	# Which stamp fields still decide whether the caches are usable.
+	#
+	# Deliberately narrow. The stamp also records the plan hash, the shader scan
+	# and the mod asset signature, and those used to invalidate it -- so any
+	# content change (a new card, a mod update, a regenerated plan) silently
+	# triggered a full 2100-item rebuild on the next launch. Compiling once has
+	# to mean once: only the engine identity gates it, because a different binary
+	# invalidates the pipeline cache by construction. Everything else is rebuilt
+	# only when the player resets it from the launcher.
+	for key in STAMP_GATED_KEYS:
+		if not want.has(key):
+			continue
 		if not parsed.has(key):
 			return false
 		if not _same_value(parsed[key], want[key]):
@@ -794,7 +910,7 @@ func _build_work() -> void:
 	# ---- Phase 3: synthetic safety net
 	for blend in range(5):
 		for k in ["sprite", "cpu_particles", "gpu_particles", "line2d",
-				  "mesh", "polygon2d", "ninepatch"]:
+				  "mesh", "mesh_arrays", "polygon2d", "ninepatch"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "blend": blend})
 	_work.append({"phase": PHASE_CANVAS, "kind": "cpu_particles", "particles_anim": true})
 	_work.append({"phase": PHASE_CANVAS, "kind": "label", "lcd": true})
@@ -810,8 +926,31 @@ func _build_work() -> void:
 	for p in _shaders:
 		if planned.has(String(p)):
 			continue
-		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d"]:
+		for k in ["sprite", "cpu_particles", "mesh", "line2d", "polygon2d", "mesh_arrays"]:
 			_work.append({"phase": PHASE_CANVAS, "kind": k, "shader": String(p)})
+
+	# Every shader/material in the matrix also gets an EXPLICIT draw.
+	#
+	# Scene clones alone were not enough: a clone reproduces only the mesh that
+	# scene happened to use, so shaders that live on cards / relics / VFX never
+	# produced their plain-canvas pipeline. Measured on device (2026-12-06):
+	# the warm-up created 15 distinct graphics pipeline keys, a single 5-minute
+	# session created 33, and 20 of the 22 missing ones were `var=0 vtx=-1` --
+	# the key a plain CanvasItem produces, which the mesh_arrays draw cannot.
+	#
+	# `sprite` covers vtx=-1; `mesh_arrays` keeps the vertex-attribute variant.
+	# 266 entries x 2 kinds is ~180 extra frames of warm-up (~3 s), which is the
+	# loading phase and therefore not part of the gameplay KPI.
+	for res in matrix.keys():
+		var kinds: Array = ["sprite", "mesh_arrays"]
+		var meta = matrix[res]
+		if typeof(meta) == TYPE_DICTIONARY:
+			for k in meta.get("k", []):
+				var ks := String(k)
+				if kinds.find(ks) < 0:
+					kinds.append(ks)
+		for k in kinds:
+			_work.append({"phase": PHASE_CANVAS, "kind": String(k), "shader": String(res)})
 
 	# Mod shaders / materials discovered by the GDPC scanner.
 	if _mod_warmup:
@@ -1160,6 +1299,25 @@ func _make_3d_particles_item() -> Node:
 	return holder
 
 
+func _make_color_arrays_mesh() -> ArrayMesh:
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = PackedVector2Array([
+		Vector2.ZERO, Vector2(2, 0), Vector2(0, 2)])
+	arrays[Mesh.ARRAY_TEX_UV] = PackedVector2Array([
+		Vector2.ZERO, Vector2(1, 0), Vector2(0, 1)])
+	arrays[Mesh.ARRAY_COLOR] = PackedColorArray([
+		Color.WHITE, Color.WHITE, Color.WHITE])
+	var am := ArrayMesh.new()
+	# NB: ArrayMesh.add_surface_from_arrays() is exposed to GDScript as `void`,
+	# so the error code cannot be captured here (a `var err := ...` fails to
+	# parse and takes the whole warm-up autoload down with it).
+	am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	if am.get_surface_count() < 1:
+		return null
+	return am
+
+
 func _make_empty(kind: String) -> Node:
 	match kind:
 		"sprite":
@@ -1192,6 +1350,17 @@ func _make_empty(kind: String) -> Node:
 			m.mesh = q
 			_keep_refs.append(q)
 			return m
+		"mesh_arrays":
+			# VERTEX + UV + COLOR: the vertex layout Polygon2D/VFX meshes produce.
+			# Godot derives the surface format (and therefore PipelineKey
+			# .vertex_format_id) from the arrays actually present.
+			var mi := MeshInstance2D.new()
+			var am := _make_color_arrays_mesh()
+			if am == null:
+				return null
+			mi.mesh = am
+			_keep_refs.append(am)
+			return mi
 		"line2d":
 			var l := Line2D.new()
 			l.width = 2.0
@@ -1313,6 +1482,17 @@ func _build_overlay() -> void:
 	_overlay_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_overlay_layer.add_child(_overlay_root)
 
+	if _preflight:
+		# Cover the whole window so the game's own menu never shows through.
+		# The warm-up items live on WARMUP_LAYER (-128) and are still drawn and
+		# still build their pipelines; they just end up underneath this rect.
+		var backdrop := ColorRect.new()
+		backdrop.name = "HslWarmupBackdrop"
+		backdrop.color = BACKDROP_COLOR
+		backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+		backdrop.mouse_filter = Control.MOUSE_FILTER_STOP
+		_overlay_root.add_child(backdrop)
+
 	var panel := PanelContainer.new()
 	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	panel.anchor_left = 0.5
@@ -1321,10 +1501,16 @@ func _build_overlay() -> void:
 	panel.anchor_bottom = 1.0
 	panel.offset_left = -380.0
 	panel.offset_right = 380.0
-	panel.offset_top = -186.0
-	panel.offset_bottom = -40.0
-	panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
-	panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	if _preflight:
+		panel.anchor_top = 0.5
+		panel.anchor_bottom = 0.5
+		panel.offset_top = -95.0
+		panel.offset_bottom = 95.0
+		panel.grow_vertical = Control.GROW_DIRECTION_BOTH
+	else:
+		panel.offset_top = -186.0
+		panel.offset_bottom = -40.0
+		panel.grow_vertical = Control.GROW_DIRECTION_BEGIN
 	panel.add_theme_stylebox_override("panel", _card_style())
 	_overlay_root.add_child(panel)
 
@@ -1334,7 +1520,7 @@ func _build_overlay() -> void:
 	panel.add_child(box)
 
 	var title := Label.new()
-	title.text = "正在编译着色器"
+	title.text = "首次启动：正在编译着色器" if _preflight else "正在编译着色器"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.add_theme_font_size_override("font_size", 22)
 	title.add_theme_color_override("font_color", Color(1, 1, 1, 0.96))
@@ -1489,6 +1675,22 @@ func _write_stamp(shader_sig: String) -> void:
 	f.close()
 
 
+## The launcher writes this for the pre-flight pass: warm the caches, then quit
+## WITHOUT starting the game. "Compile shaders before the game starts" has to be
+## a separate process, because an autoload cannot hold back the main scene.
+const WARMUP_ONLY := "user://hsl_warmup_only.on"
+## CEILING for the post-Part-A flush, not a wait: _wait_pso_flush() returns the
+## moment the cache on disk advances. 1500 frames (~25 s at 60 fps) covers one
+## full engine save interval (HSL_PIPELINE_CACHE_SAVE_INTERVAL_MS = 20000 in
+## rendering_device.cpp) plus margin, which is all a cold cache ever needs.
+const FLUSH_MAX_FRAMES := 1500
+## Frames to keep running after the save was seen: the engine serializes, writes
+## a .tmp and renames, so let the rename land before the process goes away.
+const FLUSH_SETTLE_FRAMES := 30
+## Frames between two file probes (a stat per frame would be pointless).
+const FLUSH_POLL_EVERY := 10
+
+
 func _finish(shader_sig: String) -> void:
 	if _finished_a:
 		return
@@ -1503,10 +1705,33 @@ func _finish(shader_sig: String) -> void:
 		await get_tree().process_frame
 	_log_pso_cache("part A end")
 
+	if FileAccess.file_exists(WARMUP_ONLY):
+		print("[HslWarmup] warmup-only pass complete; flushing the PSO cache")
+		# The stamp is the launcher's "the caches on disk are complete" signal, so
+		# it is written AFTER the flush: a kill in the middle then means the next
+		# boot redoes Part A, instead of measuring a cache that is missing the last
+		# batch of pipelines. The flush is polled, not slept through.
+		var flush := await _wait_pso_flush()
+		_log_pso_cache("after flush")
+		print("[HslWarmup] warmup-only: pso cache %s" % flush)
+		_note("warmup-only flush: %s" % flush)
+		if not is_inside_tree():
+			return
+		_write_stamp(shader_sig)
+		print("[HslWarmup] warmup-only: exiting the process")
+		# get_tree().quit() alone is not enough: the CoreCLR shutdown path is known
+		# to stall, which would leave this throw-away process holding the bundle so
+		# the real launch just re-focuses it.
+		if is_inside_tree():
+			get_tree().quit()
+		OS.kill(OS.get_process_id())
+		return
+
 	_write_stamp(shader_sig)
 	_log_pso_cache("after stamp")
 	var elapsed := Time.get_ticks_msec() - _started_ms
 	print("[HslWarmup] complete: %d/%d drawn, %d skipped (%d ms)" % [_drawn, _total, _skipped, elapsed])
+	_note("complete drawn=%d/%d skipped=%d ms=%d" % [_drawn, _total, _skipped, elapsed])
 	if _skipped_why.size() > 0:
 		print("[HslWarmup] skipped: %s" % ", ".join(PackedStringArray(_skipped_why)))
 
@@ -1564,15 +1789,23 @@ func _start_vfx_preload() -> void:
 		_vfx_finished()
 
 
-func _pump_vfx() -> void:
+func _pump_vfx(t0: int) -> void:
 	# Collect finished requests first, so slots are reused in the same frame.
+	# `load_threaded_get()` *finalises* the load on this thread (texture uploads,
+	# material build, Spine atlas parse) which is where the multi-hundred-ms cost
+	# lives, so allow exactly one per frame and stop when the frame budget is gone.
 	var still: Array = []
+	var finalised := 0
 	for path in _vfx_inflight:
 		var status := ResourceLoader.load_threaded_get_status(String(path))
 		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
 			still.append(path)
 			continue
 		if status == ResourceLoader.THREAD_LOAD_LOADED:
+			if finalised >= 1 or _over_budget(t0):
+				still.append(path)
+				continue
+			finalised += 1
 			var res = ResourceLoader.load_threaded_get(String(path))
 			if res != null:
 				_preloaded_vfx.append(res)   # holds the ResourceCache entry
@@ -1625,7 +1858,7 @@ func _start_texture_poke() -> void:
 		_poke_finished()
 
 
-func _pump_poke() -> void:
+func _pump_poke(t0: int) -> void:
 	# Free the previous batch after its TTL, but keep the texture references:
 	# _preloaded_vfx pins them so ResourceCache cannot evict mid-warmup.
 	if _poke_ttl > 0:
@@ -1648,6 +1881,8 @@ func _pump_poke() -> void:
 
 	var built := 0
 	while built < POKE_PER_FRAME and _poke_queue.size() > 0:
+		if _over_budget(t0):
+			break
 		var path := String(_poke_queue.pop_front())
 		if not ResourceLoader.exists(path):
 			continue
@@ -1720,17 +1955,22 @@ func _start_mod_preload() -> void:
 		_mod_finished()
 
 
-func _pump_mod() -> void:
+func _pump_mod(t0: int) -> void:
 	# Textures first: they come straight from the ResourceCache-free path but are
 	# cheap, and poking them warms the Mod's first-draw uploads.
 	if _mod_queue.size() > 0:
 		var still: Array = []
+		var finalised := 0
 		for path in _mod_inflight:
 			var status := ResourceLoader.load_threaded_get_status(String(path))
 			if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
 				still.append(path)
 				continue
 			if status == ResourceLoader.THREAD_LOAD_LOADED:
+				if finalised >= 1 or _over_budget(t0):
+					still.append(path)
+					continue
+				finalised += 1
 				var res = ResourceLoader.load_threaded_get(String(path))
 				if res != null:
 					_preloaded_vfx.append(res)
@@ -1795,6 +2035,15 @@ func _finish_b() -> void:
 
 
 func _process(_delta: float) -> void:
+	if _stage == 0:
+		return
+	if _partb_started_ms == 0:
+		_partb_started_ms = Time.get_ticks_msec()
+	if Time.get_ticks_msec() - _partb_started_ms > PARTB_DEADLINE_MS:
+		print("[HslWarmup] background warm-up deadline (%d ms) hit at stage %d; dropping the rest " % [PARTB_DEADLINE_MS, _stage])
+		_abandon_part_b()
+		return
+	var t0 := Time.get_ticks_usec()
 	match _stage:
 		1:
 			var mem := OS.get_static_memory_usage()
@@ -1804,8 +2053,25 @@ func _process(_delta: float) -> void:
 				_vfx_inflight.clear()
 				_vfx_finished()
 				return
-			_pump_vfx()
+			_pump_vfx(t0)
 		2:
-			_pump_poke()
+			_pump_poke(t0)
 		3:
-			_pump_mod()
+			_pump_mod(t0)
+
+
+func _over_budget(t0: int) -> bool:
+	return float(Time.get_ticks_usec() - t0) / 1000.0 >= STEP_BUDGET_MS
+
+
+func _abandon_part_b() -> void:
+	_vfx_queue.clear()
+	_vfx_inflight.clear()
+	_poke_queue.clear()
+	for n in _poke_live:
+		if is_instance_valid(n):
+			n.queue_free()
+	_poke_live.clear()
+	_mod_queue.clear()
+	_mod_inflight.clear()
+	_stage = 0

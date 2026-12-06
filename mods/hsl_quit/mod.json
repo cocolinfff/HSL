@@ -1,0 +1,7 @@
+{
+  "id": "hsl_quit",
+  "name": "HSL Graceful Quit",
+  "version": "1.0",
+  "autoload": "HslQuit",
+  "script": "res://mods/hsl_quit/main.gd"
+}
