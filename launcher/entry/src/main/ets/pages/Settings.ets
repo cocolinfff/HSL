@@ -20,13 +20,15 @@ import {
 import { LanInbox } from '../common/LanInbox';
 import {
   ThemePalette, RadiusTokens, THEME_PRESETS, RADIUS_PRESETS,
-  getThemePalette, getRadiusTokens, formatBytes, formatDateTime
+  resolveThemePalette, getRadiusTokens, formatBytes, formatDateTime
 } from '../common/Theme';
 
 @Entry
 @Component
 struct SettingsPage {
-  @State theme: ThemePalette = getThemePalette('blue');
+  @StorageProp('hslSystemColorMode') @Watch('onColorModeChange') systemColorMode: number =
+    ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
+  @State theme: ThemePalette = resolveThemePalette('crimson', ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
   @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State rootPath: string = '';
   @State publicMode: boolean = false;
@@ -69,9 +71,13 @@ struct SettingsPage {
     }
   }
 
+  onColorModeChange(): void {
+    this.theme = resolveThemePalette(this.settings.uiTheme, this.systemColorMode);
+  }
+
   private refresh(): void {
     this.settings = loadLauncherSettings();
-    this.theme = getThemePalette(this.settings.uiTheme);
+    this.theme = resolveThemePalette(this.settings.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(this.settings.uiRadius);
     this.rootPath = storageRoot();
     this.publicMode = isPublic();
@@ -187,17 +193,8 @@ struct SettingsPage {
 
   private applyUiSettings(msg: string): void {
     saveLauncherSettings(this.settings);
-    this.theme = getThemePalette(this.settings.uiTheme);
+    this.theme = resolveThemePalette(this.settings.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(this.settings.uiRadius);
-    try {
-      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      ctx.getApplicationContext().setColorMode(
-        this.theme.isDark
-          ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
-          : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
-      );
-    } catch (e) {
-    }
     AppStorage.setOrCreate<number>('hslThemeTick', Date.now());
     this.tip = msg;
   }
@@ -352,14 +349,30 @@ struct SettingsPage {
             Column({ space: 14 }) {
               Text('主题与界面').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
 
-              // Color Theme Selector
+              // System Light/Dark Mode (read-only status)
+              Row() {
+                Column({ space: 2 }) {
+                  Text('外观模式').fontSize(13).fontColor(this.theme.fg)
+                  Text('自动跟随系统浅色 / 深色模式切换').fontSize(11).fontColor(this.theme.dim)
+                }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+                this.pill(
+                  this.systemColorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+                    ? '跟随系统 · 深色'
+                    : '跟随系统 · 浅色',
+                  this.theme.onAccentSoft,
+                  this.theme.accentSoft
+                )
+              }
+              .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
+
+              // Accent Palette Selector
               Column({ space: 8 }) {
                 Text('主题配色').fontSize(12).fontColor(this.theme.fgSub)
                 Row({ space: 6 }) {
                   ForEach(THEME_PRESETS, (tp: ThemePalette) => {
                     Column({ space: 6 }) {
                       Circle({ width: 18, height: 18 })
-                        .fill(tp.swatch)
+                        .fill(resolveThemePalette(tp.id, this.systemColorMode).swatch)
                         .border({
                           width: this.settings.uiTheme === tp.id ? 2 : 0,
                           color: this.theme.fg
@@ -381,7 +394,7 @@ struct SettingsPage {
                       this.settings.uiTheme = tp.id;
                       this.applyUiSettings('主题已切换为 ' + tp.label);
                     })
-                  }, (tp: ThemePalette) => tp.id)
+                  }, (tp: ThemePalette) => tp.id + '_' + this.systemColorMode.toString())
                 }
                 .width('100%')
               }
@@ -625,7 +638,7 @@ struct SettingsPage {
                     Button(this.confirmDeleteVersionId === v.id ? '确认删除' : '删除', { type: ButtonType.Normal })
                       .height(28).borderRadius(this.radius.btn).fontSize(11)
                       .backgroundColor(this.confirmDeleteVersionId === v.id ? this.theme.err : this.theme.errSoft)
-                      .fontColor(this.confirmDeleteVersionId === v.id ? '#3B0808' : this.theme.err)
+                      .fontColor(this.confirmDeleteVersionId === v.id ? this.theme.accentText : this.theme.err)
                       .padding({ left: 10, right: 10 })
                       .onClick(() => { this.removeVersion(v); })
                   }

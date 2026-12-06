@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { zlib } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -10,14 +10,16 @@ import {
   loadLauncherSettings, saveLauncherSettings
 } from '../common/Store';
 import {
-  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens,
+  ThemePalette, RadiusTokens, resolveThemePalette, getRadiusTokens,
   ProgressInfo, formatBytes
 } from '../common/Theme';
 
 @Entry
 @Component
 struct Import {
-  @State theme: ThemePalette = getThemePalette('blue');
+  @StorageProp('hslSystemColorMode') @Watch('onColorModeChange') systemColorMode: number =
+    ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
+  @State theme: ThemePalette = resolveThemePalette('crimson', ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
   @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State pickedPath: string = '';
   @State pickedIsFile: boolean = false;
@@ -30,11 +32,16 @@ struct Import {
   @State found: boolean = false;
   @State pckSize: number = 0;
 
+  onColorModeChange(): void {
+    const s = loadLauncherSettings();
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
+  }
+
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     storeInit(ctx.filesDir, ctx.resourceManager);
     const s = loadLauncherSettings();
-    this.theme = getThemePalette(s.uiTheme);
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(s.uiRadius);
   }
 

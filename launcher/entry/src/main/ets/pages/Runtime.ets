@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
@@ -10,13 +10,15 @@ import {
   storeInit, loadLauncherSettings, saveLauncherSettings, LauncherSettings, filesDir
 } from '../common/Store';
 import {
-  ThemePalette, RadiusTokens, getThemePalette, getRadiusTokens, formatBytes
+  ThemePalette, RadiusTokens, resolveThemePalette, getRadiusTokens, formatBytes
 } from '../common/Theme';
 
 @Entry
 @Component
 struct RuntimePage {
-  @State theme: ThemePalette = getThemePalette('blue');
+  @StorageProp('hslSystemColorMode') @Watch('onColorModeChange') systemColorMode: number =
+    ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
+  @State theme: ThemePalette = resolveThemePalette('crimson', ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
   @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State channels: RuntimeChannel[] = [];
   @State active: string = 'aot';
@@ -30,13 +32,18 @@ struct RuntimePage {
     this.refresh();
   }
 
+  onColorModeChange(): void {
+    const s: LauncherSettings = loadLauncherSettings();
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
+  }
+
   onPageShow(): void {
     this.refresh();
   }
 
   private refresh(): void {
     const s: LauncherSettings = loadLauncherSettings();
-    this.theme = getThemePalette(s.uiTheme);
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(s.uiRadius);
     this.active = s.runtimeChannel;
     this.channels = detectAll();

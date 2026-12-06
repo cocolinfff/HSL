@@ -31,6 +31,7 @@ export interface InstanceMeta {
   name: string;
   versionId: string;
   mods: string[];
+  modOrder?: string[];
   renderScale: number;
   windowMode: string; // 'fullscreen' | 'windowed' | 'borderless'
   resWidth: number;   // 0 = auto (follow window)
@@ -83,7 +84,7 @@ export interface LauncherSettings {
   installSource: string; // 'auto' | 'cdn' | 'github' | 'custom'
   customRuntimeUrl: string;
   customDietUrl: string;
-  uiTheme: string;       // 'blue' | 'teal' | 'violet' | 'slate' | 'light'
+  uiTheme: string;       // 'crimson' | 'blue' | 'teal' | 'violet' | 'slate'
   uiRadius: string;      // 'sharp' | 'compact' | 'rounded'
   uiAnimations: boolean;
   runtimeChannel: string; // 'aot' | 'coreclr' | 'beta'
@@ -96,6 +97,8 @@ export interface LauncherSettings {
   // probe writes a log every frame, so it is off unless asked for.
   perfTuningEnabled: boolean;
   probeEnabled: boolean;
+  // Incremented when default theme migrations run (v2: 'blue'/'light' -> 'crimson').
+  themeVersion?: number;
 }
 
 const TAG: string = 'HSLStore';
@@ -507,14 +510,15 @@ export function defaultLauncherSettings(): LauncherSettings {
     installSource: 'auto',
     customRuntimeUrl: '',
     customDietUrl: '',
-    uiTheme: 'blue',
+    uiTheme: 'crimson',
     uiRadius: 'sharp',
     uiAnimations: true,
     runtimeChannel: 'aot',
     activeSaveSlot: 1,
     modWarmupEnabled: false,
     perfTuningEnabled: true,
-    probeEnabled: false
+    probeEnabled: false,
+    themeVersion: 2
   };
 }
 
@@ -529,7 +533,20 @@ export function loadLauncherSettings(): LauncherSettings {
   }
   try {
     const parsed = JSON.parse(raw) as LauncherSettings;
-    return {
+    const rawTheme: string = typeof parsed.uiTheme === 'string' ? parsed.uiTheme : '';
+    const rawThemeVersion: number = typeof parsed.themeVersion === 'number' ? parsed.themeVersion : 1;
+    let uiTheme: string = (rawTheme.length > 0 && rawTheme !== 'light') ? rawTheme : def.uiTheme;
+    let themeVersion: number = rawThemeVersion;
+    let migrated: boolean = false;
+    // One-time migration to Huawei Crimson default for pre-v2 installs stuck on 'blue'/'light'.
+    if (themeVersion < 2) {
+      if (uiTheme === 'blue' || rawTheme === 'light' || rawTheme.length === 0) {
+        uiTheme = 'crimson';
+      }
+      themeVersion = 2;
+      migrated = true;
+    }
+    const loaded: LauncherSettings = {
       selectedInstanceId: typeof parsed.selectedInstanceId === 'string' ? parsed.selectedInstanceId : def.selectedInstanceId,
       defaultRenderScale: typeof parsed.defaultRenderScale === 'number' ? parsed.defaultRenderScale : def.defaultRenderScale,
       confirmBeforeDelete: typeof parsed.confirmBeforeDelete === 'boolean' ? parsed.confirmBeforeDelete : def.confirmBeforeDelete,
@@ -537,7 +554,7 @@ export function loadLauncherSettings(): LauncherSettings {
       installSource: typeof parsed.installSource === 'string' ? parsed.installSource : def.installSource,
       customRuntimeUrl: typeof parsed.customRuntimeUrl === 'string' ? parsed.customRuntimeUrl : def.customRuntimeUrl,
       customDietUrl: typeof parsed.customDietUrl === 'string' ? parsed.customDietUrl : def.customDietUrl,
-      uiTheme: typeof parsed.uiTheme === 'string' ? parsed.uiTheme : def.uiTheme,
+      uiTheme: uiTheme,
       uiRadius: typeof parsed.uiRadius === 'string' ? parsed.uiRadius : def.uiRadius,
       uiAnimations: typeof parsed.uiAnimations === 'boolean' ? parsed.uiAnimations : def.uiAnimations,
       runtimeChannel: typeof parsed.runtimeChannel === 'string' ? parsed.runtimeChannel : def.runtimeChannel,
@@ -550,8 +567,13 @@ export function loadLauncherSettings(): LauncherSettings {
         : def.perfTuningEnabled,
       probeEnabled: typeof parsed.probeEnabled === 'boolean'
         ? parsed.probeEnabled
-        : def.probeEnabled
+        : def.probeEnabled,
+      themeVersion: themeVersion
     };
+    if (migrated && FILES.length > 0) {
+      saveLauncherSettings(loaded);
+    }
+    return loaded;
   } catch (e) {
     return def;
   }
@@ -1579,6 +1601,17 @@ export function listInstances(): InstanceMeta[] {
       if (parsed.mods === undefined) {
         parsed.mods = [];
       }
+      if (!Array.isArray(parsed.modOrder)) {
+        parsed.modOrder = [];
+      } else {
+        const cleanOrder: string[] = [];
+        for (let k = 0; k < parsed.modOrder.length; k++) {
+          if (typeof parsed.modOrder[k] === 'string' && parsed.modOrder[k].length > 0) {
+            cleanOrder.push(parsed.modOrder[k]);
+          }
+        }
+        parsed.modOrder = cleanOrder;
+      }
       if (typeof parsed.renderScale !== 'number') {
         parsed.renderScale = 1.0;
       }
@@ -1649,6 +1682,7 @@ export function createInstance(name: string, versionId: string, renderScale: num
     name: name.length > 0 ? name : '默认配置',
     versionId: versionId,
     mods: [],
+    modOrder: [],
     renderScale: renderScale,
     windowMode: 'fullscreen',
     resWidth: 0,
@@ -1677,11 +1711,17 @@ export function duplicateInstance(sourceId: string): InstanceMeta | undefined {
   for (let i = 0; i < src.mods.length; i++) {
     copyMods.push(src.mods[i]);
   }
+  const copyOrder: string[] = [];
+  const srcOrder: string[] = src.modOrder ?? [];
+  for (let i = 0; i < srcOrder.length; i++) {
+    copyOrder.push(srcOrder[i]);
+  }
   const clone: InstanceMeta = {
     id: newId('i'),
     name: src.name + ' 副本',
     versionId: src.versionId,
     mods: copyMods,
+    modOrder: copyOrder,
     renderScale: src.renderScale,
     windowMode: src.windowMode,
     resWidth: src.resWidth,
@@ -1822,7 +1862,25 @@ export function listInstanceMods(instance: InstanceMeta): ModEntry[] {
   mkdirp(onDir);
   collectModEntries(onDir, true, out);
   collectModEntries(offDir, false, out);
+  const orderMap: Map<string, number> = new Map<string, number>();
+  const order: string[] = instance.modOrder ?? [];
+  for (let i = 0; i < order.length; i++) {
+    if (!orderMap.has(order[i])) {
+      orderMap.set(order[i], i);
+    }
+  }
   out.sort((a: ModEntry, b: ModEntry): number => {
+    const ra: number | undefined = orderMap.get(a.fileName);
+    const rb: number | undefined = orderMap.get(b.fileName);
+    if (ra !== undefined && rb !== undefined) {
+      return ra - rb;
+    }
+    if (ra !== undefined) {
+      return -1;
+    }
+    if (rb !== undefined) {
+      return 1;
+    }
     if (a.enabled !== b.enabled) {
       return a.enabled ? -1 : 1;
     }
@@ -1991,14 +2049,103 @@ export function setModEnabled(instanceId: string, key: string, on: boolean): Mod
   return { ok: true, message: (on ? '已启用 ' : '已禁用 ') + key };
 }
 
+export function moveModOrder(instanceId: string, key: string, delta: -1 | 1): boolean {
+  if (BUILTIN_MOD_KEYS.indexOf(key) >= 0) {
+    return false;
+  }
+  const inst: InstanceMeta | undefined = findInstance(instanceId);
+  if (inst === undefined) {
+    return false;
+  }
+  const entries: ModEntry[] = listInstanceMods(inst).filter(
+    (m: ModEntry): boolean => BUILTIN_MOD_KEYS.indexOf(m.fileName) < 0
+  );
+  const keys: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    keys.push(entries[i].fileName);
+  }
+  const idx: number = keys.indexOf(key);
+  const target: number = idx + delta;
+  if (idx < 0 || target < 0 || target >= keys.length) {
+    return false;
+  }
+  const tmp: string = keys[idx];
+  keys[idx] = keys[target];
+  keys[target] = tmp;
+  inst.modOrder = keys;
+  saveInstance(inst);
+  return true;
+}
+
+export function setAllModsEnabled(instanceId: string, on: boolean): ModToggleResult {
+  const inst: InstanceMeta | undefined = findInstance(instanceId);
+  if (inst === undefined) {
+    return { ok: false, message: '找不到当前配置' };
+  }
+  const entries: ModEntry[] = listInstanceMods(inst);
+  const onDir: string = instanceModsDir(instanceId);
+  const offDir: string = modsOffDirFor(instanceId);
+  mkdirp(onDir);
+  mkdirp(offDir);
+  let changed: number = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const m: ModEntry = entries[i];
+    if (BUILTIN_MOD_KEYS.indexOf(m.fileName) >= 0 || m.enabled === on) {
+      continue;
+    }
+    const from: string = (on ? offDir : onDir) + '/' + m.fileName;
+    const to: string = (on ? onDir : offDir) + '/' + m.fileName;
+    if (!exists(from)) {
+      continue;
+    }
+    if (exists(to)) {
+      removeTree(to);
+    }
+    try {
+      fs.renameSync(from, to);
+    } catch (e) {
+      copyTreeInto(from, to);
+      removeTree(from);
+    }
+    const idx: number = inst.mods.indexOf(m.fileName);
+    if (on && idx < 0) {
+      inst.mods.push(m.fileName);
+    } else if (!on && idx >= 0) {
+      inst.mods.splice(idx, 1);
+    }
+    changed++;
+  }
+  if (changed > 0) {
+    saveInstance(inst);
+  }
+  if (changed === 0) {
+    return { ok: true, message: on ? '所有 Mod 已是启用状态' : '所有 Mod 已是禁用状态' };
+  }
+  return {
+    ok: true,
+    message: (on ? '已启用全部 ' : '已禁用全部 ') + changed.toString() + ' 个 Mod'
+  };
+}
+
 export function deleteModEntry(instanceId: string, key: string): void {
   removeTree(instanceModsDir(instanceId) + '/' + key);
   removeTree(modsOffDirFor(instanceId) + '/' + key);
   const inst: InstanceMeta | undefined = findInstance(instanceId);
   if (inst !== undefined) {
+    let dirty: boolean = false;
     const idx: number = inst.mods.indexOf(key);
     if (idx >= 0) {
       inst.mods.splice(idx, 1);
+      dirty = true;
+    }
+    if (inst.modOrder !== undefined) {
+      const ordIdx: number = inst.modOrder.indexOf(key);
+      if (ordIdx >= 0) {
+        inst.modOrder.splice(ordIdx, 1);
+        dirty = true;
+      }
+    }
+    if (dirty) {
       saveInstance(inst);
     }
   }
@@ -2239,6 +2386,34 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
   return { ok: true, message: done, version: meta };
 }
 
+interface ModsOrderJson {
+  order: string[];
+  enabled: string[];
+}
+
+function stageModsOrder(instance: InstanceMeta): void {
+  try {
+    const entries: ModEntry[] = listInstanceMods(instance).filter(
+      (m: ModEntry): boolean => BUILTIN_MOD_KEYS.indexOf(m.fileName) < 0
+    );
+    const ordered: string[] = [];
+    const enabledOrdered: string[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      ordered.push(entries[i].fileName);
+      if (entries[i].enabled) {
+        enabledOrdered.push(entries[i].fileName);
+      }
+    }
+    const payload: ModsOrderJson = {
+      order: ordered,
+      enabled: enabledOrdered
+    };
+    writeText(instanceDir(instance.id) + '/mods_order.json', JSON.stringify(payload, null, 2));
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'stage mods_order.json failed: %{public}s', JSON.stringify(e));
+  }
+}
+
 export async function prepareLaunch(instance: InstanceMeta,
   onStep?: (msg: string) => void, onProgress?: ProgressCallback): Promise<LaunchResult> {
   // Plan A runs for every launch, on both channels and for existing instances:
@@ -2289,6 +2464,7 @@ export async function prepareLaunch(instance: InstanceMeta,
     // Built-in helpers are options: keep the mods/ directory in sync with them.
     applyBuiltinMods(instance.id, settings.perfTuningEnabled !== false,
       settings.probeEnabled === true);
+    stageModsOrder(instance);
   };
 
   // Step 1: the shared Download/HSL copy - the only path the runtime bundle can
