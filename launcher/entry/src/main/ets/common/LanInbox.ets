@@ -2,7 +2,7 @@ import { socket } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { runtimeDir, installRuntimeZip } from './Runtime';
-import { mkdirp, exists, versionDir, versionsDir, activeDir, activePck, sandboxRoot, saveInstance, InstanceMeta, VersionMeta } from './Store';
+import { mkdirp, versionDir, activeDir, activePck, sandboxRoot, saveInstance, fileSizeNative, listVersions, publicVersionPck, InstanceMeta, VersionMeta } from './Store';
 
 // Debug-only LAN inbox. The shell listens on TCP 48700 and accepts one
 // runtime pack or PCK at a time using a trivial wire format:
@@ -187,28 +187,50 @@ export class LanInbox {
     return LanInbox.listening;
   }
 
-  // Older shells published versions/<id>/game.pck + a symlink. Symlinks fail in
-  // this sandbox, so repair on startup: move the newest PCK to the stable path.
-  static repairActive(): void {
+  // Earlier shells moved <versionsDir>/<id>/game.pck -> activePck() on startup.
+  // In sandbox mode (Phone) both live on the same filesystem, so renameSync
+  // succeeded and stole the version's pack into active/. Reverse-recover any
+  // misplaced activePck() back to its version directory and never move out of
+  // versionsDir().
+  static recoverMisplacedActivePck(): void {
     try {
-      if (exists(activePck())) {
+      const active: string = activePck();
+      const activeSize: number = fileSizeNative(active);
+      if (activeSize <= 0) {
         return;
       }
-      const ids: string[] = fs.listFileSync(versionsDir());
-      for (let i = 0; i < ids.length; i++) {
-        const pck: string = versionDir(ids[i]) + '/game.pck';
-        if (!exists(pck)) {
+      const versions: VersionMeta[] = listVersions();
+      const missing: VersionMeta[] = [];
+      let exactMatch: VersionMeta | undefined = undefined;
+      for (let i = 0; i < versions.length; i++) {
+        const v: VersionMeta = versions[i];
+        if (fileSizeNative(publicVersionPck(v.id)) > 0) {
           continue;
         }
-        mkdirp(activeDir());
-        try { fs.unlinkSync(activePck()); } catch (e) { }
-        fs.renameSync(pck, activePck());
-        hilog.info(DOMAIN, TAG, 'repaired active PCK from %{public}s', ids[i]);
+        if (v.pckBytes > 0) {
+          missing.push(v);
+        }
+        if (v.pckBytes === activeSize && exactMatch === undefined) {
+          exactMatch = v;
+        }
+      }
+      const target: VersionMeta | undefined = exactMatch !== undefined
+        ? exactMatch
+        : (missing.length === 1 ? missing[0] : undefined);
+      if (target === undefined) {
         return;
       }
+      const dst: string = publicVersionPck(target.id);
+      mkdirp(versionDir(target.id));
+      fs.renameSync(active, dst);
+      hilog.info(DOMAIN, TAG, 'recovered misplaced active PCK -> %{public}s', target.id);
     } catch (e) {
-      hilog.error(DOMAIN, TAG, 'repairActive failed: %{public}s', JSON.stringify(e));
+      hilog.error(DOMAIN, TAG, 'recoverMisplacedActivePck failed: %{public}s', JSON.stringify(e));
     }
+  }
+
+  static repairActive(): void {
+    LanInbox.recoverMisplacedActivePck();
   }
 
   static async start(): Promise<void> {

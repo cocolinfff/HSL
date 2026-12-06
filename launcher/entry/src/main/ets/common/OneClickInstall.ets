@@ -8,7 +8,7 @@ import {
 import {
   installRuntimeZip, RuntimeImportResult, zipRuntimeDir, CORECLR_CHANNEL
 } from './Runtimes';
-import { formatIoError } from './GameStorage';
+import { formatIoError, isPublic } from './GameStorage';
 import {
   sandboxRoot, versionsDir, mkdirp, removeTree, locateGameRoot,
   importGameFolder, importPckFile, ImportResult,
@@ -647,7 +647,7 @@ export async function runOneClickInstall(
         state.dietNote = '解压游戏包…';
         state.progress = {
           phase: '解压游戏包',
-          detail: moveInPlace ? '正在直接解压到下载目录…' : '正在解压游戏资源…',
+          detail: moveInPlace ? (isPublic() ? '正在直接解压到下载目录…' : '正在直接解压到游戏目录…') : '正在解压游戏资源…',
           percent: -1,
           stepIndex: stepNo,
           stepTotal: totalSteps

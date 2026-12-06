@@ -32,9 +32,18 @@ import plugin, { SimplifiedKeyEvent, SimplifiedMouseEvent } from 'libentry.so';
 import { resourceManager } from '@kit.LocalizationKit';
 import { window } from '@kit.ArkUI';
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+
+interface LaunchPathsDoc {
+  pckPath?: string;
+  modsDir?: string;
+  saveDir?: string;
+  logDir?: string;
+  runtimeDir?: string;
+}
 
 const DOMAIN: number = 0x3301;
 const TAG: string = 'HSLGame';
@@ -84,6 +93,7 @@ struct Index {
   mainWindow: window.Window = this.context.windowStage.getMainWindowSync()
   controller: XComponentController = new PluginXComponentController(this.context, this.resMgr)
   @State permissionDenied: boolean = false
+  @State setupError: string = ''
   private setupStarted: boolean = false
   private setupDone: boolean = false
 
@@ -132,6 +142,36 @@ struct Index {
     });
   }
 
+  needsDownloadPermission(): boolean {
+    if (deviceInfo.deviceType === 'phone') {
+      return false
+    }
+    if (!canIUse('SystemCapability.FileManagement.File.Environment.FolderObtain')) {
+      return false
+    }
+    try {
+      const launchPath: string = this.context.filesDir + '/launch.json'
+      const raw: string = fs.readTextSync(launchPath)
+      const doc = JSON.parse(raw) as LaunchPathsDoc
+      const paths: Array<string> = [
+        typeof doc.pckPath === 'string' ? doc.pckPath : '',
+        typeof doc.modsDir === 'string' ? doc.modsDir : '',
+        typeof doc.saveDir === 'string' ? doc.saveDir : '',
+        typeof doc.logDir === 'string' ? doc.logDir : '',
+        typeof doc.runtimeDir === 'string' ? doc.runtimeDir : ''
+      ]
+      for (let i = 0; i < paths.length; i++) {
+        if (paths[i].startsWith('/storage/')) {
+          return true
+        }
+      }
+      return false
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'read launch.json failed: %{public}s', JSON.stringify(err))
+      return true
+    }
+  }
+
   ensurePermissionAndSetup() {
     if (this.setupStarted) {
       return
@@ -139,26 +179,33 @@ struct Index {
     this.setupStarted = true
     const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager()
     const tokenId: number = this.context.applicationInfo.accessTokenId
-    const wanted: Array<Permissions> = []
+    const download: Permissions = 'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY'
+    const needDownload: boolean = this.needsDownloadPermission()
+    const rawWanted: Array<Permissions> = []
     try {
       const raw = this.context.resourceManager.getStringSync($r('app.string.user_permissions'))
       raw.split(',').forEach((value: string) => {
         const trimmed = value.trim()
         if (trimmed.length > 0) {
-          wanted.push(trimmed as Permissions)
+          rawWanted.push(trimmed as Permissions)
         }
       })
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'read user_permissions failed: %{public}s', JSON.stringify(err))
     }
-    const download: Permissions = 'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY'
+    const wanted: Array<Permissions> = []
     let hasDownload = false
-    wanted.forEach((perm: Permissions) => {
+    rawWanted.forEach((perm: Permissions) => {
       if (perm === download) {
-        hasDownload = true
+        if (needDownload && !hasDownload) {
+          wanted.push(perm)
+          hasDownload = true
+        }
+      } else {
+        wanted.push(perm)
       }
     })
-    if (!hasDownload) {
+    if (needDownload && !hasDownload) {
       wanted.push(download)
     }
     const missing: Array<Permissions> = []
@@ -211,6 +258,7 @@ struct Index {
         this.setupStarted = false
         this.setupDone = false
         this.permissionDenied = false
+        this.setupError = ''
         this.ensurePermissionAndSetup()
       } else {
         this.permissionDenied = true
@@ -218,6 +266,11 @@ struct Index {
     }).catch((err: BusinessError) => {
       hilog.warn(DOMAIN, TAG, 'requestPermissionOnSetting failed: %{public}s', JSON.stringify(err))
     })
+  }
+
+  isWritableCodeMemoryError(msg: string): boolean {
+    return msg.toLowerCase().indexOf('mprotect') >= 0 ||
+      msg.indexOf('ALLOW_WRITABLE_CODE_MEMORY') >= 0
   }
 
   finishSetup(allowed: Array<Permissions>) {
@@ -230,7 +283,11 @@ struct Index {
     hilog.info(DOMAIN, TAG, 'plugin.setup allowed=%{public}s', names.join(','))
     // Defer one macrotask so the XComponent surface is attached before godot_init.
     setTimeout(() => {
-      plugin.setup(names.join(','))
+      const errMsg: string = plugin.setup(names.join(',')) ?? ''
+      if (typeof errMsg === 'string' && errMsg.length > 0) {
+        hilog.error(DOMAIN, TAG, 'plugin.setup failed: %{public}s', errMsg)
+        this.setupError = errMsg
+      }
     }, 0)
   }
 
@@ -366,6 +423,68 @@ struct Index {
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
+        .backgroundColor('#E6000000')
+      } else if (this.setupError.length > 0) {
+        Column() {
+          Column({ space: 12 }) {
+            Text('引擎运行时加载失败')
+              .fontSize(22)
+              .fontColor('#FFFFFF')
+              .fontWeight(FontWeight.Bold)
+              .textAlign(TextAlign.Center)
+
+            if (this.isWritableCodeMemoryError(this.setupError)) {
+              Text('当前应用签名未授予 ALLOW_WRITABLE_CODE_MEMORY 内核权限，系统拦截了 CoreCLR 运行时可执行内存映射。请使用包含该 ACL 的开发者签名（DevEco Studio / HoKit）重新签名安装。')
+                .fontSize(14)
+                .fontColor('#F5C469')
+                .lineHeight(20)
+                .textAlign(TextAlign.Center)
+            }
+
+            Scroll() {
+              Text(this.setupError)
+                .fontSize(11)
+                .fontFamily('monospace')
+                .fontColor('#D0D4DC')
+                .copyOption(CopyOptions.LocalDevice)
+                .wordBreak(WordBreak.BREAK_ALL)
+                .width('100%')
+            }
+            .width('100%')
+            .constraintSize({ maxHeight: 160 })
+            .padding(12)
+            .borderRadius(8)
+            .backgroundColor('#0D0F13')
+            .border({ width: 1, color: '#24FFFFFF' })
+            .scrollBar(BarState.Auto)
+
+            Button('返回启动器')
+              .fontSize(16)
+              .fontColor('#FFFFFF')
+              .backgroundColor('#CF0A2C')
+              .height(40)
+              .padding({ left: 24, right: 24 })
+              .onClick(() => {
+                try {
+                  this.context.terminateSelf()
+                } catch (err) {
+                  hilog.warn(DOMAIN, TAG, 'terminateSelf failed: %{public}s', JSON.stringify(err))
+                }
+              })
+          }
+          .width('88%')
+          .constraintSize({ maxWidth: 560 })
+          .padding(22)
+          .borderRadius(12)
+          .backgroundColor('#16181D')
+          .border({ width: 1, color: '#2EFFFFFF' })
+          .alignItems(HorizontalAlign.Center)
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .padding(20)
         .backgroundColor('#E6000000')
       }
     }

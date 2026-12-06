@@ -6,7 +6,7 @@ import {
   storeInit, listVersions, deleteVersion,
   loadLauncherSettings, saveLauncherSettings,
   getVulkanCacheInfo, clearVulkanShaderCache, VulkanCacheInfo,
-  writeWarmupConfig, globalUserDataDir
+  writeWarmupConfig, globalUserDataDir, ensureDownloadPermission
 } from '../common/Store';
 import {
   SaveSlotInfo, SaveSlotOpResult, listSaveSlots, switchSaveSlot,
@@ -14,7 +14,8 @@ import {
 } from '../common/SaveSlots';
 import {
   storageRoot, isPublic, hasDownloadPermission, checkDownloadPermission,
-  requestDownloadPermission, initStorage, getCacheStatus, clearGameCache,
+  checkWritableCodeMemoryPermission,
+  getDeviceBadgeLabel, getCacheStatus, clearGameCache,
   ensureGameCache, CacheStatus
 } from '../common/GameStorage';
 import { LanInbox } from '../common/LanInbox';
@@ -42,6 +43,7 @@ struct SettingsPage {
   @State rootPath: string = '';
   @State publicMode: boolean = false;
   @State permOk: boolean = false;
+  @State jitPermOk: boolean = true;
   @State cache: CacheStatus = { exists: false, size: 0, path: '', versionId: '' };
   @State versions: VersionMeta[] = [];
   @State settings: LauncherSettings = loadLauncherSettings();
@@ -101,6 +103,7 @@ struct SettingsPage {
     this.rootPath = storageRoot();
     this.publicMode = isPublic();
     this.permOk = hasDownloadPermission();
+    this.jitPermOk = checkWritableCodeMemoryPermission(ctx);
     this.cache = getCacheStatus();
     this.versions = listVersions();
     this.slots = listSaveSlots();
@@ -408,12 +411,11 @@ struct SettingsPage {
 
   private async recheckPermission(): Promise<void> {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const ok: boolean = await requestDownloadPermission(ctx);
-    initStorage(ctx);
-    storeInit(ctx.filesDir, ctx.resourceManager);
-    AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+    const ok: boolean = await ensureDownloadPermission(ctx, true);
     this.refresh();
-    this.tip = ok ? '已授权 Download 目录' : '未获得目录权限，使用沙盒路径';
+    this.tip = !isPublic()
+      ? '当前设备使用应用沙箱 (files/HSL)，无需额外权限'
+      : (ok ? '已授权 Download 目录' : '未获得目录权限，使用沙盒路径');
     this.getUIContext().getPromptAction().showToast({ message: this.tip });
   }
 
@@ -658,9 +660,9 @@ struct SettingsPage {
               Row() {
                 Text('存储目录').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
                 this.pill(
-                  this.publicMode ? (this.permOk ? '已授权' : '待授权') : '沙盒模式',
-                  this.publicMode && this.permOk ? this.theme.ok : this.theme.warn,
-                  this.publicMode && this.permOk ? this.theme.okSoft : this.theme.warnSoft
+                  this.publicMode ? (this.permOk ? '已授权' : '待授权') : '应用沙箱模式 (files/HSL)',
+                  !this.publicMode || this.permOk ? this.theme.ok : this.theme.warn,
+                  !this.publicMode || this.permOk ? this.theme.okSoft : this.theme.warnSoft
                 )
               }.width('100%')
 
@@ -668,10 +670,41 @@ struct SettingsPage {
                 .fontSize(12).fontColor(this.theme.fgSub).wordBreak(WordBreak.BREAK_ALL)
                 .width('100%').padding(10).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
 
-              Button('检查 / 申请权限', { type: ButtonType.Normal })
-                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
-                .borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
-                .onClick(() => { this.recheckPermission(); })
+              if (this.publicMode) {
+                Button('检查 / 申请权限', { type: ButtonType.Normal })
+                  .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
+                  .borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
+                  .onClick(() => { this.recheckPermission(); })
+              } else {
+                Text('当前设备使用应用沙箱存储，无需申请下载目录权限')
+                  .fontSize(11).fontColor(this.theme.dim).width('100%')
+              }
+
+              Column({ space: 6 }) {
+                Row({ space: 8 }) {
+                  Text('JIT / ELF 内存权限')
+                    .fontSize(12)
+                    .fontColor(this.theme.fg)
+                    .fontWeight(FontWeight.Medium)
+                    .layoutWeight(1)
+                  this.pill(
+                    this.jitPermOk ? 'JIT 内存权限 (ACL) 已就绪' : '缺少 JIT 内存权限 (ACL)',
+                    this.jitPermOk ? this.theme.ok : this.theme.err,
+                    this.jitPermOk ? this.theme.okSoft : this.theme.errSoft
+                  )
+                }.width('100%').alignItems(VerticalAlign.Center)
+
+                if (!this.jitPermOk) {
+                  Text('当前签名未授予 ALLOW_WRITABLE_CODE_MEMORY，无法加载 CoreCLR 运行时（华为云调试默认签名不含此 ACL，需使用 DevEco/HoKit 带 ACL 签名安装到真机）')
+                    .fontSize(11)
+                    .fontColor(this.theme.err)
+                    .width('100%')
+                }
+              }
+              .width('100%')
+              .padding(10)
+              .borderRadius(this.radius.item)
+              .backgroundColor(this.theme.bgCardAlt)
             }
             .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
             .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
@@ -1044,7 +1077,7 @@ struct SettingsPage {
               }
 
               Text(
-                'arm64-v8a · HarmonyOS PC · 单包 3.0 架构' +
+                'arm64-v8a · ' + getDeviceBadgeLabel() + ' · 单包 3.0 架构' +
                   (this.updateResult !== undefined && this.updateResult.checkedAt > 0
                     ? (' · 检查于 ' + formatDateTime(this.updateResult.checkedAt) +
                         (this.updateResult.source.length > 0 ? (' (' + this.updateResult.source + ')') : ''))

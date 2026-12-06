@@ -1,12 +1,12 @@
 import { common, abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { Environment, fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ProgressCallback, formatBytes, formatSpeed } from './Theme';
 
 // One user-visible data root, following AMCL's GameStorage:
 //   tablet/2in1: Environment.getUserDownloadDir() -> <Download>/HSL
-//   fallback   : <filesDir>/HSL (sandbox), only when the public dir is denied
+//   phone / fallback: <filesDir>/HSL (sandbox), when public dir is unsupported or denied
 //
 // Everything the user manages by hand (game PCK, runtime packs, instances,
 // mods) lives here; the shell never scatters data in per-HAP sandboxes.
@@ -14,17 +14,64 @@ import { ProgressCallback, formatBytes, formatSpeed } from './Theme';
 const DOMAIN: number = 0x3303;
 const TAG: string = 'HSLStorage';
 export const DOWNLOAD_PERM: Permissions = 'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY';
+export const JIT_MEMORY_PERM: Permissions = 'ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY';
 
 let ROOT: string = '';
 let PUBLIC: boolean = false;
 let HAS_PERMISSION: boolean = false;
+let SANDBOX_FORCED: boolean = false;
+let JIT_PERM_LOGGED: boolean = false;
+
+export function supportsPublicDownloadStorage(): boolean {
+  if (SANDBOX_FORCED) {
+    return false;
+  }
+  if (deviceInfo.deviceType === 'phone') {
+    return false;
+  }
+  if (!canIUse('SystemCapability.FileManagement.File.Environment.FolderObtain')) {
+    return false;
+  }
+  return true;
+}
+
+export function getDeviceBadgeLabel(): string {
+  const dt: string = deviceInfo.deviceType;
+  if (dt === '2in1') {
+    return 'HARMONY PC';
+  }
+  if (dt === 'tablet') {
+    return 'HARMONY PAD';
+  }
+  if (dt === 'phone') {
+    return 'HARMONY PHONE';
+  }
+  return 'HARMONYOS';
+}
+
+export function fallbackToSandboxStorage(ctx: common.UIAbilityContext, reason: string = ''): string {
+  SANDBOX_FORCED = true;
+  ROOT = ctx.filesDir + '/HSL';
+  PUBLIC = false;
+  HAS_PERMISSION = true;
+  try {
+    fs.mkdirSync(ROOT, true);
+  } catch (e) {
+  }
+  hilog.warn(DOMAIN, TAG,
+    'fallbackToSandboxStorage root=%{public}s device=%{public}s reason=%{public}s',
+    ROOT, deviceInfo.deviceType, reason);
+  return ROOT;
+}
 
 export function initStorage(ctx: common.UIAbilityContext): string {
   let dl: string = '';
-  try {
-    dl = Environment.getUserDownloadDir();
-  } catch (e) {
-    hilog.warn(DOMAIN, TAG, 'getUserDownloadDir failed: %{public}s', JSON.stringify(e));
+  if (supportsPublicDownloadStorage()) {
+    try {
+      dl = Environment.getUserDownloadDir();
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'getUserDownloadDir failed: %{public}s', JSON.stringify(e));
+    }
   }
   if (dl.length > 0) {
     ROOT = dl + '/HSL';
@@ -32,6 +79,7 @@ export function initStorage(ctx: common.UIAbilityContext): string {
   } else {
     ROOT = ctx.filesDir + '/HSL';
     PUBLIC = false;
+    HAS_PERMISSION = true;
   }
   const permOk: boolean = PUBLIC ? checkDownloadPermission(ctx) : true;
   if (permOk) {
@@ -40,8 +88,8 @@ export function initStorage(ctx: common.UIAbilityContext): string {
     } catch (e) {
     }
   }
-  hilog.info(DOMAIN, TAG, 'root=%{public}s public=%{public}s perm=%{public}s',
-    ROOT, PUBLIC ? 'yes' : 'no', HAS_PERMISSION ? 'yes' : 'no');
+  hilog.info(DOMAIN, TAG, 'root=%{public}s public=%{public}s perm=%{public}s device=%{public}s',
+    ROOT, PUBLIC ? 'yes' : 'no', HAS_PERMISSION ? 'yes' : 'no', deviceInfo.deviceType);
   return ROOT;
 }
 
@@ -55,6 +103,22 @@ export function isPublic(): boolean {
 
 export function hasDownloadPermission(): boolean {
   return HAS_PERMISSION;
+}
+
+export function checkWritableCodeMemoryPermission(ctx: common.UIAbilityContext): boolean {
+  let granted: boolean = false;
+  try {
+    const at = abilityAccessCtrl.createAtManager();
+    const token: number = ctx.applicationInfo.accessTokenId;
+    granted = at.checkAccessTokenSync(token, JIT_MEMORY_PERM) === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  } catch (e) {
+    granted = false;
+  }
+  if (!JIT_PERM_LOGGED) {
+    JIT_PERM_LOGGED = true;
+    hilog.info(DOMAIN, TAG, 'ALLOW_WRITABLE_CODE_MEMORY granted=%{public}s', granted ? 'yes' : 'no');
+  }
+  return granted;
 }
 
 export function setDownloadPermissionState(granted: boolean): void {
@@ -85,6 +149,14 @@ export function formatIoError(e: Object): string {
 }
 
 export function checkDownloadPermission(ctx: common.UIAbilityContext): boolean {
+  if (ROOT.length === 0) {
+    initStorage(ctx);
+    return HAS_PERMISSION;
+  }
+  if (!PUBLIC) {
+    HAS_PERMISSION = true;
+    return true;
+  }
   try {
     const at = abilityAccessCtrl.createAtManager();
     const token = ctx.applicationInfo.accessTokenId;
@@ -98,6 +170,14 @@ export function checkDownloadPermission(ctx: common.UIAbilityContext): boolean {
 }
 
 export async function requestDownloadPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  if (ROOT.length === 0) {
+    initStorage(ctx);
+  }
+  if (!PUBLIC) {
+    HAS_PERMISSION = true;
+    AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', true);
+    return true;
+  }
   try {
     const at = abilityAccessCtrl.createAtManager();
     const token = ctx.applicationInfo.accessTokenId;
@@ -119,14 +199,26 @@ export async function requestDownloadPermission(ctx: common.UIAbilityContext): P
         ok = setting.length > 0 && setting[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
         hilog.info(DOMAIN, TAG, 'READ_WRITE_DOWNLOAD_DIRECTORY granted=%{public}s (settings)', ok ? 'yes' : 'no');
       } catch (e) {
+        const se = e as BusinessError;
         hilog.error(DOMAIN, TAG, 'requestPermissionOnSetting failed: %{public}s', JSON.stringify(e));
+        if (se.code === 12100001 || se.code === 801) {
+          fallbackToSandboxStorage(ctx, 'requestPermissionOnSetting code=' + se.code.toString());
+          AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', true);
+          return true;
+        }
       }
     }
     HAS_PERMISSION = ok;
     AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', ok);
     return ok;
   } catch (e) {
+    const be = e as BusinessError;
     hilog.error(DOMAIN, TAG, 'permission request failed: %{public}s', JSON.stringify(e));
+    if (be.code === 12100001 || be.code === 801) {
+      fallbackToSandboxStorage(ctx, 'requestPermissionsFromUser code=' + be.code.toString());
+      AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', true);
+      return true;
+    }
     HAS_PERMISSION = false;
     return false;
   }

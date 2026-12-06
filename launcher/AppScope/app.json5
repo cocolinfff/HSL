@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.sts2ohos.hsl",
     "vendor": "hsl",
-    "versionCode": 7000176,
-    "versionName": "3.0.0",
+    "versionCode": 7000181,
+    "versionName": "3.1.0",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

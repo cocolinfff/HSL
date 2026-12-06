@@ -1,9 +1,10 @@
 import { abilityAccessCtrl, bundleManager, common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { resourceManager } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
-  storageRoot, isPublic, DOWNLOAD_PERM, initStorage,
+  storageRoot, isPublic, DOWNLOAD_PERM, initStorage, fallbackToSandboxStorage,
   hasDownloadPermission, checkDownloadPermission, setDownloadPermissionState,
   isCacheSyncedFor, copyFileWithProgress, formatIoError, GAME_CACHE
 } from './GameStorage';
@@ -112,6 +113,7 @@ const DOMAIN: number = 0x3307;
 
 let FILES: string = '';
 let SANDBOX: string = '/data/storage/el2/base/files';
+let APP_FILES: string = '/data/storage/el2/base/files';
 // Provided by EntryAbility: only the ability can read packaged rawfiles, and the
 // super-warm Maleoon 935 PSO cache ships as one.
 let RES_MGR: resourceManager.ResourceManager | undefined = undefined;
@@ -141,6 +143,10 @@ function resolveSelfTokenId(): number {
  * granted, using `checkAccessTokenSync` with a safe fallback. Never throws.
  */
 export function isDownloadPermissionGranted(): boolean {
+  if (storageRoot().length > 0 && !isPublic()) {
+    setDownloadPermissionState(true);
+    return true;
+  }
   try {
     const tokenId: number = resolveSelfTokenId();
     if (tokenId > 0) {
@@ -186,6 +192,8 @@ function publicStorageBlockReason(): string {
 /**
  * Checks download directory permission and, if missing, prompts the user once
  * (falling back to per-app settings only when the system dialog was suppressed).
+ * In sandbox mode (`!isPublic()`), initializes core directories and returns true
+ * immediately without requesting any system permission.
  * Syncs `hslDownloadPermGranted` and bumps `hslStorageTick`.
  */
 export async function ensureDownloadPermission(
@@ -198,9 +206,22 @@ export async function ensureDownloadPermission(
     }
   } catch (e) {
   }
+  if (storageRoot().length === 0) {
+    initStorage(ctx);
+  }
+  if (!isPublic()) {
+    if (FILES.length === 0 || !exists(versionsDir()) || !exists(instancesDir()) ||
+      !exists(modsDir()) || !exists(inboxDir())) {
+      storeInit(ctx.filesDir, ctx.resourceManager);
+    }
+    setDownloadPermissionState(true);
+    AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', true);
+    AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+    return true;
+  }
   if (isDownloadPermissionGranted()) {
     checkDownloadPermission(ctx);
-    if (FILES.length === 0 || !isPublic() || !exists(versionsDir()) || !exists(instancesDir())) {
+    if (FILES.length === 0 || !exists(versionsDir()) || !exists(instancesDir())) {
       initStorage(ctx);
       storeInit(ctx.filesDir, ctx.resourceManager);
     }
@@ -212,6 +233,7 @@ export async function ensureDownloadPermission(
   }
   pendingPermissionRequest = (async (): Promise<boolean> => {
     let granted: boolean = false;
+    let fellBackToSandbox: boolean = false;
     try {
       const at = abilityAccessCtrl.createAtManager();
       hilog.info(DOMAIN, TAG, 'requesting READ_WRITE_DOWNLOAD_DIRECTORY');
@@ -225,15 +247,32 @@ export async function ensureDownloadPermission(
             const setting = await at.requestPermissionOnSetting(ctx, [DOWNLOAD_PERM]);
             granted = setting.length > 0 && setting[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
           } catch (se) {
+            const sErr = se as BusinessError;
             hilog.warn(DOMAIN, TAG, 'requestPermissionOnSetting failed: %{public}s', JSON.stringify(se));
+            if (sErr.code === 12100001 || sErr.code === 801) {
+              fallbackToSandboxStorage(ctx, 'requestPermissionOnSetting code=' + sErr.code.toString());
+              storeInit(ctx.filesDir, ctx.resourceManager);
+              setDownloadPermissionState(true);
+              granted = true;
+              fellBackToSandbox = true;
+            }
           }
         }
       }
     } catch (e) {
+      const be = e as BusinessError;
       hilog.error(DOMAIN, TAG, 'ensureDownloadPermission failed: %{public}s', JSON.stringify(e));
-      granted = false;
+      if (be.code === 12100001 || be.code === 801) {
+        fallbackToSandboxStorage(ctx, 'requestPermissionsFromUser code=' + be.code.toString());
+        storeInit(ctx.filesDir, ctx.resourceManager);
+        setDownloadPermissionState(true);
+        granted = true;
+        fellBackToSandbox = true;
+      } else {
+        granted = false;
+      }
     }
-    if (granted) {
+    if (granted && !fellBackToSandbox) {
       initStorage(ctx);
       storeInit(ctx.filesDir, ctx.resourceManager);
     }
@@ -254,9 +293,13 @@ export function sharedRoot(): string {
 }
 
 export function storeInit(sandboxFilesDir: string,
-  resMgr?: resourceManager.ResourceManager): void {
+  resMgr?: resourceManager.ResourceManager,
+  appFiles?: string): void {
   if (sandboxFilesDir.length > 0) {
     SANDBOX = sandboxFilesDir;
+  }
+  if (appFiles !== undefined && appFiles.length > 0) {
+    APP_FILES = appFiles;
   }
   if (resMgr !== undefined) {
     RES_MGR = resMgr;
@@ -463,6 +506,10 @@ export function versionsDir(): string {
 // data always lives in the app sandbox; only metadata stays in Download.
 export function sandboxRoot(): string {
   return SANDBOX;
+}
+
+export function appFilesDir(): string {
+  return APP_FILES;
 }
 
 export function sandboxVersionDir(id: string): string {
@@ -878,16 +925,100 @@ export function clearWarmupCaches(): void {
   }
 }
 
+interface LogFileStat {
+  size: number;
+  mtime: number;
+}
+
+function statLogFile(path: string): LogFileStat | undefined {
+  if (path.length === 0) {
+    return undefined;
+  }
+  try {
+    const st = fs.statSync(path);
+    if (st.isDirectory()) {
+      return undefined;
+    }
+    return { size: st.size, mtime: st.mtime };
+  } catch (e) {
+    return undefined;
+  }
+}
+
 export function resolveLogFile(name: string): string {
-  const inSandbox: string = SANDBOX + '/' + name;
-  if (exists(inSandbox)) {
-    return inSandbox;
+  if (name === 'godot.log') {
+    const candidates: string[] = [];
+    if (APP_FILES.length > 0) {
+      candidates.push(APP_FILES + '/godot.log');
+    }
+    candidates.push(SANDBOX + '/godot.log');
+    if (FILES.length > 0) {
+      candidates.push(FILES + '/godot.log');
+    }
+    if (storageRoot().length > 0) {
+      candidates.push(globalUserDataDir() + '/logs/godot.log');
+    }
+    const instances: InstanceMeta[] = listInstances();
+    for (let i = 0; i < instances.length; i++) {
+      candidates.push(instanceLogsDir(instances[i].id) + '/godot.log');
+    }
+    let bestGodotPath: string = '';
+    let bestGodotStat: LogFileStat | undefined = undefined;
+    let emptyGodotPath: string = '';
+    for (let i = 0; i < candidates.length; i++) {
+      const p: string = candidates[i];
+      const st: LogFileStat | undefined = statLogFile(p);
+      if (st === undefined) {
+        continue;
+      }
+      if (st.size > 0) {
+        if (bestGodotStat === undefined || st.mtime > bestGodotStat.mtime) {
+          bestGodotPath = p;
+          bestGodotStat = st;
+        }
+      } else if (emptyGodotPath.length === 0) {
+        emptyGodotPath = p;
+      }
+    }
+    const bootLog: string = SANDBOX + '/runtime_boot.log';
+    const bootStat: LogFileStat | undefined = statLogFile(bootLog);
+    if (bestGodotStat === undefined || bestGodotStat.size <= 0) {
+      if (bootStat !== undefined && bootStat.size > 0) {
+        return bootLog;
+      }
+      return emptyGodotPath;
+    }
+    if (bootStat !== undefined && bootStat.size > 0 && bootStat.mtime > bestGodotStat.mtime) {
+      return bootLog;
+    }
+    return bestGodotPath;
   }
-  const inFiles: string = FILES + '/' + name;
-  if (exists(inFiles)) {
-    return inFiles;
+  const roots: string[] = [APP_FILES, SANDBOX, FILES];
+  let bestPath: string = '';
+  let bestMtime: number = -1;
+  let emptyPath: string = '';
+  for (let i = 0; i < roots.length; i++) {
+    if (roots[i].length === 0) {
+      continue;
+    }
+    const candidate: string = roots[i] + '/' + name;
+    const st: LogFileStat | undefined = statLogFile(candidate);
+    if (st === undefined) {
+      continue;
+    }
+    if (st.size > 0) {
+      if (bestMtime < 0 || st.mtime > bestMtime) {
+        bestPath = candidate;
+        bestMtime = st.mtime;
+      }
+    } else if (emptyPath.length === 0) {
+      emptyPath = candidate;
+    }
   }
-  return '';
+  if (bestPath.length > 0) {
+    return bestPath;
+  }
+  return emptyPath;
 }
 
 export function saveLauncherSettings(settings: LauncherSettings): void {
@@ -2818,7 +2949,11 @@ export async function prepareLaunch(instance: InstanceMeta,
       onProgress({ phase: '准备启动', detail: '应用 Mod 与启动配置…', percent: 90 });
     }
     applyLaunchConfig(pubPck);
-    return { ok: true, message: '就绪（直读 Download/HSL）', pckPath: pubPck };
+    return {
+      ok: true,
+      message: isPublic() ? '就绪（直读 Download/HSL）' : '就绪（应用沙箱目录）',
+      pckPath: pubPck
+    };
   }
 
   // Step 2: older builds imported the pack into the launcher sandbox. Move it
@@ -2840,7 +2975,11 @@ export async function prepareLaunch(instance: InstanceMeta,
     // re-check that it is really a non-empty pack before handing it over.
     if (fileSizeNative(srcPck) > 0) {
       applyLaunchConfig(srcPck);
-      return { ok: true, message: '就绪（直读 Download/HSL）', pckPath: srcPck };
+      return {
+        ok: true,
+        message: isPublic() ? '就绪（直读 Download/HSL）' : '就绪（应用沙箱目录）',
+        pckPath: srcPck
+      };
     }
     return { ok: false, message: '游戏本体文件为空，请重新导入', pckPath: '' };
   }

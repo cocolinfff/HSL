@@ -2,7 +2,8 @@ import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import {
-  storeInit, resolveLogFile, loadLauncherSettings, listInstances, instanceLogsDir
+  storeInit, resolveLogFile, loadLauncherSettings, listInstances, instanceLogsDir,
+  globalUserDataDir, sandboxRoot, filesDir
 } from '../common/Store';
 import {
   ThemePalette, RadiusTokens, resolveThemePalette, getRadiusTokens, formatBytes
@@ -12,14 +13,19 @@ interface LogFile {
   name: string;
   path: string;
   size: number;
+  mtime: number;
   isCrash: boolean;
 }
 
-const NAMES: string[] = ['crash.txt', 'stderr.log', 'stdout.log',
-  'crash.txt.prev', 'stderr.log.prev', 'stdout.log.prev', 'mp_host.txt', 'seccomp.log'];
+const APP_FILES_FALLBACK: string = '/data/storage/el2/base/files';
+const NAMES: string[] = [
+  'crash.txt', 'crash.txt.prev', 'stderr.log', 'stdout.log',
+  'runtime_boot.log', 'seccomp.log', 'godot.log',
+  'stderr.log.prev', 'stdout.log.prev', 'mp_host.txt'
+];
 // The runtime app writes its engine/CoreCLR logs into <instance>/logs, so those
 // must be listed next to the shell-side ones (otherwise "no logs" after a crash).
-const INSTANCE_NAMES: string[] = ['stderr.log', 'stdout.log', 'crash.txt',
+const INSTANCE_NAMES: string[] = ['godot.log', 'stderr.log', 'stdout.log', 'crash.txt',
   'hostfxr.log', 'clr.log', 'mm.log'];
 
 @Entry
@@ -33,6 +39,7 @@ struct Logs {
   @State current: string = '';
   @State content: string = '';
   @State note: string = '';
+  private logScroller: Scroller = new Scroller();
 
   onColorModeChange(): void {
     const s = loadLauncherSettings();
@@ -41,52 +48,184 @@ struct Logs {
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    storeInit(ctx.filesDir, ctx.resourceManager);
+    let appFiles: string = '';
+    try {
+      appFiles = ctx.getApplicationContext().filesDir;
+    } catch (e) {
+    }
+    storeInit(ctx.filesDir, ctx.resourceManager, appFiles);
     this.refresh();
   }
 
-  private refresh(): void {
-    const s = loadLauncherSettings();
-    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
-    this.radius = getRadiusTokens(s.uiRadius);
-    const out: LogFile[] = [];
-    for (let i = 0; i < NAMES.length; i++) {
-      try {
-        const p: string = resolveLogFile(NAMES[i]);
-        if (p.length > 0) {
-          const sz: number = fs.statSync(p).size;
-          out.push({
-            name: NAMES[i],
-            path: p,
-            size: sz,
-            isCrash: NAMES[i].startsWith('crash.txt') && sz > 0
-          });
-        }
-      } catch (e) {
+  private hasLogName(out: LogFile[], name: string): boolean {
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].name === name) {
+        return true;
       }
+    }
+    return false;
+  }
+
+  private addFileIfExists(out: LogFile[], seenPaths: string[], name: string, path: string,
+    isCrash: boolean, dupTag: string = ''): void {
+    if (path.length === 0 || seenPaths.indexOf(path) >= 0) {
+      return;
+    }
+    try {
+      const st = fs.statSync(path);
+      if (st.isDirectory()) {
+        return;
+      }
+      seenPaths.push(path);
+      let uniqueName: string = name;
+      if (this.hasLogName(out, uniqueName)) {
+        if (dupTag.length > 0 && !this.hasLogName(out, name + ' (' + dupTag + ')')) {
+          uniqueName = name + ' (' + dupTag + ')';
+        } else {
+          let suffix: number = 2;
+          while (this.hasLogName(out, name + ' (' + suffix.toString() + ')')) {
+            suffix++;
+          }
+          uniqueName = name + ' (' + suffix.toString() + ')';
+        }
+      }
+      out.push({
+        name: uniqueName,
+        path: path,
+        size: st.size,
+        mtime: st.mtime,
+        isCrash: isCrash && st.size > 0
+      });
+    } catch (e) {
+    }
+  }
+
+  private pickDefaultLog(out: LogFile[]): string {
+    if (out.length === 0) {
+      return '';
+    }
+    for (let i = 0; i < out.length; i++) {
+      const f: LogFile = out[i];
+      if (f.isCrash && f.size > 0 && !f.name.endsWith('.prev')) {
+        return f.name;
+      }
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].isCrash && out[i].size > 0) {
+        return out[i].name;
+      }
+    }
+    let bootLog: LogFile | undefined = undefined;
+    let newestGodot: LogFile | undefined = undefined;
+    for (let i = 0; i < out.length; i++) {
+      const f: LogFile = out[i];
+      if (f.size <= 0) {
+        continue;
+      }
+      if (f.name === 'runtime_boot.log' || f.name.startsWith('runtime_boot.log (')) {
+        if (bootLog === undefined || f.mtime > bootLog.mtime) {
+          bootLog = f;
+        }
+      } else if (f.name === 'godot.log' || f.name.startsWith('godot.log (') ||
+        f.name.indexOf(' / godot.log') >= 0) {
+        if (newestGodot === undefined || f.mtime > newestGodot.mtime) {
+          newestGodot = f;
+        }
+      }
+    }
+    if (bootLog !== undefined && (newestGodot === undefined || bootLog.mtime > newestGodot.mtime)) {
+      return bootLog.name;
+    }
+    if (newestGodot !== undefined) {
+      return newestGodot.name;
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (out[i].size > 0) {
+        return out[i].name;
+      }
+    }
+    return out[0].name;
+  }
+
+  private scanDir(out: LogFile[], seenPaths: string[], dir: string, names: string[], dupTag: string): void {
+    if (dir.length === 0) {
+      return;
+    }
+    for (let i = 0; i < names.length; i++) {
+      const name: string = names[i];
+      this.addFileIfExists(out, seenPaths, name, dir + '/' + name, name.startsWith('crash.txt'), dupTag);
+    }
+  }
+
+  private scan(): LogFile[] {
+    const out: LogFile[] = [];
+    const seenPaths: string[] = [];
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let appFilesDir: string = '';
+    try {
+      appFilesDir = ctx.getApplicationContext().filesDir;
+    } catch (e) {
+    }
+    if (appFilesDir.length === 0) {
+      appFilesDir = APP_FILES_FALLBACK;
+    }
+    // crash_guard.cpp writes crash.txt / stdout.log / stderr.log / seccomp.log
+    // to ApplicationContext.filesDir (/data/storage/el2/base/files), whereas
+    // hsl_runtime.cpp writes runtime_boot.log to UIAbilityContext.filesDir (entry).
+    this.scanDir(out, seenPaths, appFilesDir, NAMES, '');
+    if (appFilesDir !== APP_FILES_FALLBACK) {
+      this.scanDir(out, seenPaths, APP_FILES_FALLBACK, NAMES, 'app');
+    }
+    this.scanDir(out, seenPaths, sandboxRoot(), NAMES, 'entry');
+    this.scanDir(out, seenPaths, filesDir(), NAMES, 'HSL');
+
+    const userData: string = globalUserDataDir();
+    if (userData.length > 0) {
+      this.addFileIfExists(out, seenPaths, 'godot.log', userData + '/logs/godot.log', false, 'userdata');
     }
     const instances = listInstances();
     for (let i = 0; i < instances.length; i++) {
       const dir: string = instanceLogsDir(instances[i].id);
       for (let j = 0; j < INSTANCE_NAMES.length; j++) {
         const path: string = dir + '/' + INSTANCE_NAMES[j];
-        try {
-          const sz: number = fs.statSync(path).size;
-          out.push({
-            name: instances[i].name + ' / ' + INSTANCE_NAMES[j],
-            path: path,
-            size: sz,
-            isCrash: INSTANCE_NAMES[j].startsWith('crash.txt') && sz > 0
-          });
-        } catch (e) {
+        this.addFileIfExists(
+          out,
+          seenPaths,
+          instances[i].name + ' / ' + INSTANCE_NAMES[j],
+          path,
+          INSTANCE_NAMES[j].startsWith('crash.txt')
+        );
+      }
+    }
+    return out;
+  }
+
+  private refresh(): void {
+    const s = loadLauncherSettings();
+    this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
+    this.radius = getRadiusTokens(s.uiRadius);
+    const out: LogFile[] = this.scan();
+    this.files = out;
+    let keepCurrent: boolean = false;
+    if (this.current.length > 0) {
+      for (let i = 0; i < out.length; i++) {
+        if (out[i].name === this.current) {
+          keepCurrent = true;
+          break;
         }
       }
     }
-    this.files = out;
-    if (this.current.length > 0) {
+    if (keepCurrent) {
       this.open(this.current);
-    } else if (out.length > 0) {
-      this.open(out[0].name);
+    } else {
+      const defName: string = this.pickDefaultLog(out);
+      if (defName.length > 0) {
+        this.open(defName);
+      } else {
+        this.current = '';
+        this.content = '';
+        this.note = '';
+      }
     }
   }
 
@@ -100,6 +239,7 @@ struct Logs {
   }
 
   private open(name: string): void {
+    const switched: boolean = this.current !== name;
     this.current = name;
     try {
       const p: string = this.pathOf(name);
@@ -112,6 +252,9 @@ struct Logs {
       const limit: number = 48000;
       this.content = text.length > limit ? ('…(仅显示最后 48 KB)\n' + text.slice(text.length - limit)) : text;
       this.note = '';
+      if (switched) {
+        this.logScroller.scrollEdge(Edge.Top);
+      }
     } catch (e) {
       this.content = '';
       this.note = '读取失败';
@@ -143,28 +286,37 @@ struct Logs {
         Column({ space: 4 }) {
           Text('文件 (' + this.files.length.toString() + ')')
             .fontSize(12).fontColor(this.theme.dim).padding({ left: 10, top: 6, bottom: 6 })
-          ForEach(this.files, (f: LogFile) => {
-            Row() {
-              if (f.isCrash) {
-                Circle({ width: 6, height: 6 }).fill(this.theme.err).margin({ right: 6 })
+          Scroll() {
+            Column({ space: 4 }) {
+              ForEach(this.files, (f: LogFile) => {
+                Row() {
+                  if (f.isCrash) {
+                    Circle({ width: 6, height: 6 }).fill(this.theme.err).margin({ right: 6 })
+                  }
+                  Text(f.name)
+                    .fontSize(12)
+                    .fontColor(f.name === this.current ? this.theme.onAccentSoft : (f.isCrash ? this.theme.err : this.theme.fg))
+                    .fontWeight(f.name === this.current ? FontWeight.Medium : FontWeight.Normal)
+                    .layoutWeight(1)
+                  Text(formatBytes(f.size)).fontSize(10).fontColor(this.theme.dim)
+                }
+                .width('100%')
+                .padding({ top: 9, bottom: 9, left: 10, right: 10 })
+                .backgroundColor(f.name === this.current ? this.theme.accentSoft : Color.Transparent)
+                .borderRadius(this.radius.item)
+                .onClick(() => this.open(f.name))
+              }, (f: LogFile) => f.name + '_' + f.size.toString() + '_' + f.mtime.toString())
+
+              if (this.files.length === 0) {
+                Text('暂无日志').fontSize(12).fontColor(this.theme.dim).padding(10)
               }
-              Text(f.name)
-                .fontSize(12)
-                .fontColor(f.name === this.current ? this.theme.onAccentSoft : (f.isCrash ? this.theme.err : this.theme.fg))
-                .fontWeight(f.name === this.current ? FontWeight.Medium : FontWeight.Normal)
-                .layoutWeight(1)
-              Text(formatBytes(f.size)).fontSize(10).fontColor(this.theme.dim)
             }
             .width('100%')
-            .padding({ top: 9, bottom: 9, left: 10, right: 10 })
-            .backgroundColor(f.name === this.current ? this.theme.accentSoft : Color.Transparent)
-            .borderRadius(this.radius.item)
-            .onClick(() => this.open(f.name))
-          }, (f: LogFile) => f.name + '_' + f.size.toString())
-
-          if (this.files.length === 0) {
-            Text('暂无日志').fontSize(12).fontColor(this.theme.dim).padding(10)
+            .alignItems(HorizontalAlign.Start)
           }
+          .layoutWeight(1)
+          .width('100%')
+          .scrollBar(BarState.Auto)
         }
         .width(236)
         .height('100%')
@@ -180,12 +332,28 @@ struct Logs {
               Text('选择左侧文件查看日志').fontSize(13).fontColor(this.theme.dim)
             }.width('100%').height('100%').justifyContent(FlexAlign.Center)
           } else {
-            Row() {
-              Text(this.current).fontSize(13).fontColor(this.theme.accent).fontWeight(FontWeight.Medium).layoutWeight(1)
+            Row({ space: 8 }) {
+              Text(this.current)
+                .fontSize(13)
+                .fontColor(this.theme.accent)
+                .fontWeight(FontWeight.Medium)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
               Text(this.content.length.toString() + ' 字符').fontSize(11).fontColor(this.theme.dim)
-            }.width('100%').margin({ bottom: 8 })
+              if (this.content.length > 0) {
+                Button('跳到底部', { type: ButtonType.Normal })
+                  .backgroundColor(this.theme.btnSec)
+                  .fontColor(this.theme.fg)
+                  .fontSize(11)
+                  .height(26)
+                  .borderRadius(this.radius.btn)
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => this.logScroller.scrollEdge(Edge.Bottom))
+              }
+            }.width('100%').margin({ bottom: 8 }).alignItems(VerticalAlign.Center)
 
-            Scroll() {
+            Scroll(this.logScroller) {
               Text(this.content.length > 0 ? this.content : '(空)')
                 .fontSize(11)
                 .fontColor(this.theme.fgSub)
@@ -194,6 +362,7 @@ struct Logs {
                 .width('100%')
                 .padding(12)
                 .wordBreak(WordBreak.BREAK_ALL)
+                .copyOption(CopyOptions.LocalDevice)
             }
             .layoutWeight(1)
             .width('100%')

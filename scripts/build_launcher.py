@@ -170,9 +170,9 @@ def prepare_project() -> None:
     s = app.read_text(encoding="utf-8")
     s = re.sub(r'"bundleName": "[^"]*"', f'"bundleName": "{BUNDLE}"', s)
     s = re.sub(r'"versionCode": \d+', f'"versionCode": {ver["launcher"]}', s)
-    # 3.0 is a plain semantic version so upgrade checks compare honestly against
-    # v3.0.1 / 3.1.0. versionCode still bumps monotonically (install -r needs it).
-    s = re.sub(r'"versionName": "[^"]*"', '"versionName": "3.0.0"', s)
+    # 3.1.0 is a plain semantic version so upgrade checks compare honestly against
+    # v3.0.1 / 3.0.0. versionCode still bumps monotonically (install -r needs it).
+    s = re.sub(r'"versionName": "[^"]*"', '"versionName": "3.1.0"', s)
     app.write_text(s, encoding="utf-8")
     print(f"  bundle={BUNDLE} versionCode={ver['launcher']}")
     return ver

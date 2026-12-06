@@ -1,4 +1,5 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
@@ -12,6 +13,9 @@ import {
   activeRuntimeId, findRuntimePack, listRuntimePacks,
   RuntimePack, DownloadCancelToken
 } from '../common/Runtime';
+import {
+  getDeviceBadgeLabel, isPublic, initStorage, storageRoot, checkWritableCodeMemoryPermission
+} from '../common/GameStorage';
 import {
   InstanceMeta, VersionMeta, ModEntry, LauncherSettings,
   storeInit, listInstances, listVersions, findVersion, findInstance,
@@ -174,6 +178,10 @@ struct Launcher {
   @State mascotTapCount: number = 0;
   @State mascotHovered: boolean = false;
   @State quickInstallHovered: boolean = false;
+  @State compactLayout: boolean = deviceInfo.deviceType === 'phone';
+  @State compactWidth: boolean = deviceInfo.deviceType === 'phone';
+  @State jitPermOk: boolean = true;
+  @State jitBannerDismissed: boolean = false;
   @State settings: LauncherSettings = loadLauncherSettings();
 
   // One-click install dialog state
@@ -218,7 +226,14 @@ struct Launcher {
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.hostCtx = ctx;
+    if (storageRoot().length === 0) {
+      initStorage(ctx);
+    }
     storeInit(ctx.filesDir, ctx.resourceManager);
+    const permNow: boolean = isDownloadPermissionGranted();
+    if (permNow !== this.downloadPermGranted) {
+      AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', permNow);
+    }
     this.ready = true;
     this.refresh();
     this.pageVisible = true;
@@ -634,8 +649,16 @@ struct Launcher {
       this.settings.selectedInstanceId = inst.id;
       saveLauncherSettings(this.settings);
     }
-    if (inst.versionId.length === 0 && this.versions.length > 0) {
-      inst.versionId = this.versions[0].id;
+    if (this.versions.length > 0 &&
+      (inst.versionId.length === 0 || findVersion(inst.versionId) === undefined)) {
+      let pickedId: string = this.versions[0].id;
+      for (let i = 0; i < this.versions.length; i++) {
+        if (isVersionReady(this.versions[i].id)) {
+          pickedId = this.versions[i].id;
+          break;
+        }
+      }
+      inst.versionId = pickedId;
       saveInstance(inst);
     }
     return inst;
@@ -654,6 +677,12 @@ struct Launcher {
   }
 
   private refresh(): void {
+    const ctx: common.UIAbilityContext | undefined = this.hostCtx !== undefined
+      ? this.hostCtx
+      : (this.getUIContext().getHostContext() as common.UIAbilityContext);
+    if (ctx !== undefined) {
+      this.jitPermOk = checkWritableCodeMemoryPermission(ctx);
+    }
     this.settings = loadLauncherSettings();
     this.editPerfTuning = this.settings.perfTuningEnabled !== false;
     this.editProbe = this.settings.probeEnabled === true;
@@ -1614,15 +1643,24 @@ struct Launcher {
         .height(14)
         .borderRadius(1.5)
         .backgroundColor(this.theme.accent)
+        .flexShrink(0)
       Text(title)
         .fontSize(13)
         .fontColor(this.theme.fg)
         .fontWeight(FontWeight.Bold)
-      Text(microTag)
-        .fontSize(9)
-        .fontFamily('monospace')
-        .fontColor(this.theme.dim)
-        .letterSpacing(0.6)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .flexShrink(0)
+      if (microTag.length > 0) {
+        Text(microTag)
+          .fontSize(9)
+          .fontFamily('monospace')
+          .fontColor(this.theme.dim)
+          .letterSpacing(0.6)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+      }
     }
     .alignItems(VerticalAlign.Center)
   }
@@ -1650,7 +1688,7 @@ struct Launcher {
           Text('杀戮尖塔 2')
             .fontSize(12)
             .fontColor(this.theme.fgSub)
-          Text('HARMONY PC')
+          Text(getDeviceBadgeLabel())
             .fontSize(9)
             .fontFamily('monospace')
             .fontColor(this.theme.onAccentSoft)
@@ -1796,264 +1834,319 @@ struct Launcher {
 
   // Left narrow column: Runtime + Game Package + Quick One-Click + Mascot Companion
   @Builder
-  packagesColumn() {
-    Column({ space: 8 }) {
-      // Runtime Card
-      Column({ space: 7 }) {
+  runtimeCard() {
+    Column({ space: 7 }) {
+      Row() {
         Row() {
-          Row() {
-            this.sectionHeader('运行时', 'RUNTIME')
-          }.layoutWeight(1)
+          this.sectionHeader('运行时', 'RUNTIME')
+        }.layoutWeight(1)
 
-          Row({ space: 5 }) {
-            Button('导入', { type: ButtonType.Normal })
-              .height(24)
-              .borderRadius(this.radius.btn)
-              .fontSize(10)
-              .fontColor(this.theme.fgSub)
-              .backgroundColor(this.theme.btnSec)
-              .border({ width: 1, color: this.theme.border })
-              .padding({ left: 8, right: 8 })
-              .enabled(!this.busy)
-              .onClick(() => { this.quickImportRuntimeZip(); })
+        Row({ space: 5 }) {
+          Button('导入', { type: ButtonType.Normal })
+            .height(24)
+            .borderRadius(this.radius.btn)
+            .fontSize(10)
+            .fontColor(this.theme.fgSub)
+            .backgroundColor(this.theme.btnSec)
+            .border({ width: 1, color: this.theme.border })
+            .padding({ left: 8, right: 8 })
+            .enabled(!this.busy)
+            .onClick(() => { this.quickImportRuntimeZip(); })
 
-            Button('管理', { type: ButtonType.Normal })
-              .height(24)
-              .borderRadius(this.radius.btn)
-              .fontSize(10)
-              .fontColor(this.theme.onAccentSoft)
-              .backgroundColor(this.theme.accentSoft)
-              .border({ width: 1, color: this.theme.borderSoft })
-              .padding({ left: 8, right: 8 })
-              .onClick(() => { router.pushUrl({ url: 'pages/Runtime' }); })
-          }
+          Button('管理', { type: ButtonType.Normal })
+            .height(24)
+            .borderRadius(this.radius.btn)
+            .fontSize(10)
+            .fontColor(this.theme.onAccentSoft)
+            .backgroundColor(this.theme.accentSoft)
+            .border({ width: 1, color: this.theme.borderSoft })
+            .padding({ left: 8, right: 8 })
+            .onClick(() => { router.pushUrl({ url: 'pages/Runtime' }); })
         }
-        .width('100%')
+      }
+      .width('100%')
 
-        // 3.0 Single-HAP + ZIP CoreCLR Runtime (single crisp card row)
-        Row({ space: 8 }) {
-          Circle({ width: 7, height: 7 })
-            .fill(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
+      // 3.0 Single-HAP + ZIP CoreCLR Runtime (single crisp card row)
+      Row({ space: 8 }) {
+        Circle({ width: 7, height: 7 })
+          .fill(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
 
-          Column({ space: 2 }) {
-            Row({ space: 6 }) {
-              Text('CoreCLR 运行时（ZIP）')
-                .fontSize(12)
-                .fontColor(this.theme.fg)
-                .fontWeight(FontWeight.Medium)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-              Text(this.isCoreclrInstalled() ? '已安装' : '未安装')
-                .fontSize(10)
-                .fontColor(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
-                .backgroundColor(this.isCoreclrInstalled() ? this.theme.okSoft : this.theme.warnSoft)
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                .borderRadius(this.radius.chip)
-            }
-            .width('100%')
-
-            Text(this.coreclrRuntimeSubtitle())
-              .fontSize(10)
-              .fontColor(this.theme.dim)
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text('CoreCLR 运行时（ZIP）')
+              .fontSize(12)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Medium)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-        }
-        .width('100%')
-        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-        .borderRadius(this.radius.item)
-        .backgroundColor(this.isCoreclrInstalled() ? this.theme.bgCardAlt : this.theme.bgInput)
-        .border({
-          width: 1,
-          color: this.isCoreclrInstalled() ? this.theme.borderSoft : this.theme.border
-        })
-        .onClick(() => {
-          this.touchMascotIdle();
-          router.pushUrl({ url: 'pages/Runtime' });
-        })
-      }
-      .width('100%')
-      .padding(10)
-      .borderRadius(this.radius.card)
-      .backgroundColor(this.theme.bgCard)
-      .border({ width: 1, color: this.theme.border })
-
-      // Game Package Card
-      Column({ space: 7 }) {
-        Row() {
-          Row() {
-            this.sectionHeader('游戏包', 'GAME PACK')
-          }.layoutWeight(1)
-
-          Row({ space: 5 }) {
-            Button('导入', { type: ButtonType.Normal })
-              .height(24)
-              .borderRadius(this.radius.btn)
-              .fontSize(10)
-              .fontColor(this.theme.accentText)
-              .fontWeight(FontWeight.Medium)
-              .backgroundColor(this.theme.accent)
-              .padding({ left: 8, right: 8 })
-              .onClick(() => { router.pushUrl({ url: 'pages/Import' }); })
-
-            Button('扫描', { type: ButtonType.Normal })
-              .height(24)
-              .borderRadius(this.radius.btn)
-              .fontSize(10)
-              .fontColor(this.theme.fgSub)
-              .backgroundColor(this.theme.btnSec)
-              .border({ width: 1, color: this.theme.border })
-              .padding({ left: 8, right: 8 })
-              .enabled(!this.busy)
-              .onClick(() => { this.scanDownload(); })
-          }
-        }
-        .width('100%')
-
-        // Plan D guidance: the selected pack ships desktop BC7/PNG textures, so
-        // the GPU would transcode them on the CPU at first draw.
-        if (this.selectedVersionMeta() !== undefined &&
-          this.selectedVersionMeta()!.textureFormat === 'desktop') {
-          Row({ space: 6 }) {
-            Text(textureFormatHint('desktop'))
-              .fontSize(10)
-              .fontColor(this.theme.warn)
               .layoutWeight(1)
-              .maxLines(3)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .width('100%')
-          .padding({ left: 8, right: 8, top: 6, bottom: 6 })
-          .borderRadius(this.radius.item)
-          .backgroundColor(this.theme.warnSoft)
-          .border({ width: 1, color: this.theme.warn })
-        }
-
-        if (this.versions.length === 0) {
-          Column({ space: 3 }) {
-            Text('未导入游戏包')
-              .fontSize(12)
-              .fontColor(this.theme.warn)
-              .fontWeight(FontWeight.Medium)
-            Text('拖入 .pck / .zip 或一键安装')
+            Text(this.isCoreclrInstalled() ? '已安装' : '未安装')
               .fontSize(10)
-              .fontColor(this.theme.fgSub)
+              .fontColor(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
+              .backgroundColor(this.isCoreclrInstalled() ? this.theme.okSoft : this.theme.warnSoft)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+              .borderRadius(this.radius.chip)
           }
           .width('100%')
-          .padding(10)
-          .borderRadius(this.radius.item)
-          .backgroundColor(this.theme.bgCardAlt)
-          .border({ width: 1, color: this.theme.border })
-          .alignItems(HorizontalAlign.Start)
-        } else {
-          Scroll() {
-            Column({ space: 5 }) {
-              ForEach(this.versions, (v: VersionMeta) => {
-                Row({ space: 8 }) {
-                  Circle({ width: 7, height: 7 })
-                    .fill(v.id === this.editVersionId ? this.theme.accent : this.theme.dim)
-                  Column({ space: 2 }) {
-                    Text(v.name)
-                      .fontSize(12)
-                      .fontColor(v.id === this.editVersionId ? this.theme.onAccentSoft : this.theme.fg)
-                      .fontWeight(v.id === this.editVersionId ? FontWeight.Medium : FontWeight.Normal)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Row({ space: 5 }) {
-                      Text(formatBytes(v.pckBytes))
-                        .fontSize(10)
-                        .fontFamily('monospace')
-                        .fontColor(v.id === this.editVersionId ? this.theme.fgSub : this.theme.dim)
-                      if (!isVersionReady(v.id)) {
-                        Text('缺失').fontSize(10).fontColor(this.theme.err)
-                      }
-                      // Plan D badge: GPU-native ASTC vs raw desktop textures.
-                      if (v.textureFormat === 'astc') {
-                        this.m3Chip('ASTC 优化', this.theme.ok, this.theme.okSoft)
-                      } else if (v.textureFormat === 'desktop') {
-                        this.m3Chip('原版纹理', this.theme.warn, this.theme.warnSoft)
-                      }
-                    }
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-                }
-                .width('100%')
-                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-                .borderRadius(this.radius.item)
-                .backgroundColor(v.id === this.editVersionId ? this.theme.accentSoft : this.theme.bgCardAlt)
-                .border({
-                  width: 1,
-                  color: v.id === this.editVersionId ? this.theme.borderHi : this.theme.border
-                })
-                .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-                .onClick(() => {
-                  this.touchMascotIdle();
-                  this.chooseVersion(v.id);
-                })
-              }, (v: VersionMeta) => v.id + '_' + v.name + '_' + v.pckBytes.toString() + '_' +
-                (v.textureFormat !== undefined ? v.textureFormat : ''))
-            }
-            .width('100%')
-            .justifyContent(FlexAlign.Start)
-            .alignItems(HorizontalAlign.Start)
-          }
-          .layoutWeight(1)
-          .align(Alignment.Top)
-          .scrollBar(BarState.Off)
-        }
-      }
-      .width('100%')
-      .layoutWeight(1)
-      .padding(10)
-      .borderRadius(this.radius.card)
-      .backgroundColor(this.theme.bgCard)
-      .border({ width: 1, color: this.theme.border })
-      .alignItems(HorizontalAlign.Start)
 
-      // Quick One-Click Card
-      Column({ space: 3 }) {
-        Row() {
-          Text('快速安装')
-            .fontSize(12)
-            .fontColor(this.theme.onTertiarySoft)
-            .fontWeight(FontWeight.Medium)
-            .layoutWeight(1)
-          Text('GitHub / CDN')
+          Text(this.coreclrRuntimeSubtitle())
             .fontSize(10)
-            .fontFamily('monospace')
-            .fontColor(this.theme.tertiary)
+            .fontColor(this.theme.dim)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .width('100%')
-        Text('一键拉取运行时与 Diet 包，或拖拽文件导入')
-          .fontSize(10)
-          .fontColor(this.theme.fgSub)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
       }
       .width('100%')
       .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      .borderRadius(this.radius.card)
-      .backgroundColor(this.theme.tertiarySoft)
+      .borderRadius(this.radius.item)
+      .backgroundColor(this.isCoreclrInstalled() ? this.theme.bgCardAlt : this.theme.bgInput)
       .border({
         width: 1,
-        color: this.quickInstallHovered ? this.theme.borderHi : this.theme.border
+        color: this.isCoreclrInstalled() ? this.theme.borderSoft : this.theme.border
       })
-      .animation({ duration: this.animMs(140), curve: Curve.FastOutSlowIn })
-      .onHover((hover: boolean) => { this.quickInstallHovered = hover; })
       .onClick(() => {
         this.touchMascotIdle();
-        this.openOneClickModal();
+        router.pushUrl({ url: 'pages/Runtime' });
       })
-
-      this.mascotCard()
     }
-    .width(268)
-    .height('100%')
+    .width('100%')
+    .padding(10)
+    .borderRadius(this.radius.card)
+    .backgroundColor(this.theme.bgCard)
+    .border({ width: 1, color: this.theme.border })
+  }
+
+  @Builder
+  gamePackHeaderAndHint() {
+    Row() {
+      Row() {
+        this.sectionHeader('游戏包', 'GAME PACK')
+      }.layoutWeight(1)
+
+      Row({ space: 5 }) {
+        Button('导入', { type: ButtonType.Normal })
+          .height(24)
+          .borderRadius(this.radius.btn)
+          .fontSize(10)
+          .fontColor(this.theme.accentText)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor(this.theme.accent)
+          .padding({ left: 8, right: 8 })
+          .onClick(() => { router.pushUrl({ url: 'pages/Import' }); })
+
+        Button('扫描', { type: ButtonType.Normal })
+          .height(24)
+          .borderRadius(this.radius.btn)
+          .fontSize(10)
+          .fontColor(this.theme.fgSub)
+          .backgroundColor(this.theme.btnSec)
+          .border({ width: 1, color: this.theme.border })
+          .padding({ left: 8, right: 8 })
+          .enabled(!this.busy)
+          .onClick(() => { this.scanDownload(); })
+      }
+    }
+    .width('100%')
+
+    // Plan D guidance: the selected pack ships desktop BC7/PNG textures, so
+    // the GPU would transcode them on the CPU at first draw.
+    if (this.selectedVersionMeta() !== undefined &&
+      this.selectedVersionMeta()!.textureFormat === 'desktop') {
+      Row({ space: 6 }) {
+        Text(textureFormatHint('desktop'))
+          .fontSize(10)
+          .fontColor(this.theme.warn)
+          .layoutWeight(1)
+          .maxLines(3)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+      .borderRadius(this.radius.item)
+      .backgroundColor(this.theme.warnSoft)
+      .border({ width: 1, color: this.theme.warn })
+    }
+  }
+
+  @Builder
+  gamePackEmptyState() {
+    Column({ space: 3 }) {
+      Text('未导入游戏包')
+        .fontSize(12)
+        .fontColor(this.theme.warn)
+        .fontWeight(FontWeight.Medium)
+      Text(isPublic() ? '拖入 .pck / .zip 或一键安装' : '点「导入」选择文件，或「一键安装」')
+        .fontSize(10)
+        .fontColor(this.theme.fgSub)
+    }
+    .width('100%')
+    .padding(10)
+    .borderRadius(this.radius.item)
+    .backgroundColor(this.theme.bgCardAlt)
+    .border({ width: 1, color: this.theme.border })
     .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  gamePackList() {
+    Column({ space: 5 }) {
+      ForEach(this.versions, (v: VersionMeta) => {
+        Row({ space: 8 }) {
+          Circle({ width: 7, height: 7 })
+            .fill(v.id === this.editVersionId ? this.theme.accent : this.theme.dim)
+          Column({ space: 2 }) {
+            Text(v.name)
+              .fontSize(12)
+              .fontColor(v.id === this.editVersionId ? this.theme.onAccentSoft : this.theme.fg)
+              .fontWeight(v.id === this.editVersionId ? FontWeight.Medium : FontWeight.Normal)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: 5 }) {
+              Text(formatBytes(v.pckBytes))
+                .fontSize(10)
+                .fontFamily('monospace')
+                .fontColor(v.id === this.editVersionId ? this.theme.fgSub : this.theme.dim)
+              if (!isVersionReady(v.id)) {
+                Text('缺失').fontSize(10).fontColor(this.theme.err)
+              }
+              // Plan D badge: GPU-native ASTC vs raw desktop textures.
+              if (v.textureFormat === 'astc') {
+                this.m3Chip('ASTC 优化', this.theme.ok, this.theme.okSoft)
+              } else if (v.textureFormat === 'desktop') {
+                this.m3Chip('原版纹理', this.theme.warn, this.theme.warnSoft)
+              }
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+        .borderRadius(this.radius.item)
+        .backgroundColor(v.id === this.editVersionId ? this.theme.accentSoft : this.theme.bgCardAlt)
+        .border({
+          width: 1,
+          color: v.id === this.editVersionId ? this.theme.borderHi : this.theme.border
+        })
+        .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+        .onClick(() => {
+          this.touchMascotIdle();
+          this.chooseVersion(v.id);
+        })
+      }, (v: VersionMeta) => v.id + '_' + v.name + '_' + v.pckBytes.toString() + '_' +
+        (isVersionReady(v.id) ? '1' : '0') + '_' +
+        (v.id === this.editVersionId ? '1' : '0') + '_' +
+        (v.textureFormat !== undefined ? v.textureFormat : ''))
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Start)
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  quickInstallCard() {
+    Column({ space: 3 }) {
+      Row() {
+        Text('快速安装')
+          .fontSize(12)
+          .fontColor(this.theme.onTertiarySoft)
+          .fontWeight(FontWeight.Medium)
+          .layoutWeight(1)
+        Text('GitHub / CDN')
+          .fontSize(10)
+          .fontFamily('monospace')
+          .fontColor(this.theme.tertiary)
+      }
+      .width('100%')
+      Text(isPublic() ? '一键拉取运行时与 Diet 包，或拖拽文件导入' : '一键拉取运行时与 Diet 包（存储于应用沙箱）')
+        .fontSize(10)
+        .fontColor(this.theme.fgSub)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .width('100%')
+    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    .borderRadius(this.radius.card)
+    .backgroundColor(this.theme.tertiarySoft)
+    .border({
+      width: 1,
+      color: this.quickInstallHovered ? this.theme.borderHi : this.theme.border
+    })
+    .animation({ duration: this.animMs(140), curve: Curve.FastOutSlowIn })
+    .onHover((hover: boolean) => { this.quickInstallHovered = hover; })
+    .onClick(() => {
+      this.touchMascotIdle();
+      this.openOneClickModal();
+    })
+  }
+
+  @Builder
+  packagesColumn() {
+    if (this.compactLayout) {
+      Scroll() {
+        Column({ space: 8 }) {
+          this.runtimeCard()
+
+          Column({ space: 7 }) {
+            this.gamePackHeaderAndHint()
+            if (this.versions.length === 0) {
+              this.gamePackEmptyState()
+            } else {
+              this.gamePackList()
+            }
+          }
+          .width('100%')
+          .padding(10)
+          .borderRadius(this.radius.card)
+          .backgroundColor(this.theme.bgCard)
+          .border({ width: 1, color: this.theme.border })
+          .alignItems(HorizontalAlign.Start)
+
+          this.quickInstallCard()
+          this.mascotCard()
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({ bottom: 2 })
+      }
+      .width(this.compactWidth ? 248 : 268)
+      .height('100%')
+      .align(Alignment.Top)
+      .scrollBar(BarState.Off)
+    } else {
+      Column({ space: 8 }) {
+        this.runtimeCard()
+
+        Column({ space: 7 }) {
+          this.gamePackHeaderAndHint()
+          if (this.versions.length === 0) {
+            this.gamePackEmptyState()
+          } else {
+            Scroll() {
+              this.gamePackList()
+            }
+            .layoutWeight(1)
+            .align(Alignment.Top)
+            .scrollBar(BarState.Off)
+          }
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .padding(10)
+        .borderRadius(this.radius.card)
+        .backgroundColor(this.theme.bgCard)
+        .border({ width: 1, color: this.theme.border })
+        .alignItems(HorizontalAlign.Start)
+
+        this.quickInstallCard()
+        this.mascotCard()
+      }
+      .width(this.compactWidth ? 248 : 268)
+      .height('100%')
+      .alignItems(HorizontalAlign.Start)
+    }
   }
 
   // Middle vertical column: Display, Resolution Select, Render Scale, Network, Console
@@ -2538,7 +2631,7 @@ struct Launcher {
       .align(Alignment.Top)
       .scrollBar(BarState.Off)
     }
-    .width(328)
+    .width(this.compactWidth ? 296 : 328)
     .height('100%')
     .padding(9)
     .borderRadius(this.radius.card)
@@ -2552,8 +2645,8 @@ struct Launcher {
   modsColumn() {
     Column({ space: 8 }) {
       Row({ space: 6 }) {
-        Row({ space: 8 }) {
-          this.sectionHeader('Mod', 'MOD LOADOUT')
+        Row({ space: 6 }) {
+          this.sectionHeader('Mod', this.compactWidth ? '' : 'MOD LOADOUT')
           Text(this.modEnabledCount.toString() + ' / ' + this.modTotalCount.toString())
             .fontSize(10)
             .fontFamily('monospace')
@@ -2572,14 +2665,14 @@ struct Launcher {
               { type: ButtonType.Normal })
               .height(26)
               .borderRadius(this.radius.btn)
-              .fontSize(11)
+              .fontSize(this.compactWidth ? 10 : 11)
               .fontColor(this.modEnabledCount === this.modTotalCount ? this.theme.fgSub : this.theme.onAccentSoft)
               .backgroundColor(this.modEnabledCount === this.modTotalCount ? this.theme.btnSec : this.theme.accentSoft)
               .border({
                 width: 1,
                 color: this.modEnabledCount === this.modTotalCount ? this.theme.border : this.theme.borderSoft
               })
-              .padding({ left: 9, right: 9 })
+              .padding({ left: this.compactWidth ? 7 : 9, right: this.compactWidth ? 7 : 9 })
               .onClick(() => {
                 this.toggleAllMods(this.modEnabledCount !== this.modTotalCount);
               })
@@ -2588,21 +2681,21 @@ struct Launcher {
           Button('+ 导入 zip', { type: ButtonType.Normal })
             .height(26)
             .borderRadius(this.radius.btn)
-            .fontSize(11)
+            .fontSize(this.compactWidth ? 10 : 11)
             .fontColor(this.theme.fg)
             .backgroundColor(this.theme.btnSec)
             .border({ width: 1, color: this.theme.border })
-            .padding({ left: 9, right: 9 })
+            .padding({ left: this.compactWidth ? 7 : 9, right: this.compactWidth ? 7 : 9 })
             .onClick(() => { this.pickAndAddMods(); })
 
           Button('+ 文件夹', { type: ButtonType.Normal })
             .height(26)
             .borderRadius(this.radius.btn)
-            .fontSize(11)
+            .fontSize(this.compactWidth ? 10 : 11)
             .fontColor(this.theme.fg)
             .backgroundColor(this.theme.btnSec)
             .border({ width: 1, color: this.theme.border })
-            .padding({ left: 9, right: 9 })
+            .padding({ left: this.compactWidth ? 7 : 9, right: this.compactWidth ? 7 : 9 })
             .onClick(() => { this.pickAndAddModFolder(); })
         }
       }
@@ -2614,14 +2707,19 @@ struct Launcher {
             .fontSize(13)
             .fontColor(this.theme.fgSub)
             .fontWeight(FontWeight.Medium)
-          Text('拖入 .zip / 文件夹 / .pck / .dll，会自动识别并整理')
+          Text(isPublic()
+            ? '拖入 .zip / 文件夹 / .pck / .dll，会自动识别并整理'
+            : '点右上角「+ 导入 zip」或「+ 文件夹」导入 Mod')
             .fontSize(11)
             .fontColor(this.theme.dim)
+            .textAlign(TextAlign.Center)
           Text('多层压缩包、一个包含多个 Mod、清单缺字段都能处理')
             .fontSize(10)
             .fontColor(this.theme.dim)
+            .textAlign(TextAlign.Center)
         }
         .width('100%')
+        .padding({ left: 10, right: 10 })
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
@@ -3009,203 +3107,208 @@ struct Launcher {
           }
         })
 
-      Column({ space: 14 }) {
-        Row() {
-          Column({ space: 3 }) {
-            Text('一键安装')
-              .fontSize(18)
-              .fontColor(this.theme.fg)
-              .fontWeight(FontWeight.Medium)
-            Text('下载并自动部署 3.0 CoreCLR ZIP 运行时与 Diet 精简游戏包')
-              .fontSize(12)
-              .fontColor(this.theme.fgSub)
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-
-          Row({ space: 8 }) {
-            QuarkBackupButton({
-              theme: this.theme,
-              radius: this.radius,
-              btnHeight: 30,
-              onOpen: () => { this.showQuarkBackup = true; }
-            })
-
-            if (!this.ocRunning) {
-              Button('×', { type: ButtonType.Normal })
-                .width(30)
-                .height(30)
-                .borderRadius(this.radius.btn)
-                .fontSize(16)
-                .fontColor(this.theme.fgSub)
-                .backgroundColor(this.theme.btnSec)
-                .onClick(() => { this.showOneClick = false; })
-            }
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-        .width('100%')
-
-        Row({ space: 4 }) {
-          ForEach(SOURCE_OPTIONS, (opt: SegmentedOption) => {
-            Button(opt.label, { type: ButtonType.Normal })
-              .height(30)
-              .borderRadius(this.radius.btn)
-              .fontSize(12)
-              .layoutWeight(1)
-              .backgroundColor(this.ocSourceMode === opt.id ? this.theme.accentSoft : Color.Transparent)
-              .fontColor(this.ocSourceMode === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
-              .enabled(!this.ocRunning)
-              .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-              .onClick(() => {
-                this.ocSourceMode = opt.id;
-                this.saveOneClickPrefs();
-              })
-          }, (opt: SegmentedOption) => opt.id)
-        }
-        .width('100%')
-        .padding(3)
-        .borderRadius(this.radius.item)
-        .backgroundColor(this.theme.bgInput)
-
-        Column({ space: 4 }) {
+      Scroll() {
+        Column({ space: 14 }) {
           Row() {
-            Text('下载源 / 自定义镜像 URL')
-              .fontSize(11)
-              .fontColor(this.theme.dim)
-              .layoutWeight(1)
-            if (this.ocMirrorUrl.length > 0 && !this.ocRunning) {
-              Text('清空')
-                .fontSize(11)
-                .fontColor(this.theme.accent)
-                .onClick(() => {
-                  this.ocMirrorUrl = '';
-                  this.saveOneClickPrefs();
-                })
-            }
-          }.width('100%')
-
-          TextInput({
-            text: this.ocMirrorUrl,
-            placeholder: '可选镜像基址或 release.json（如 http://192.168.31.10:8765/）'
-          })
-            .height(36)
-            .padding({ left: 10, right: 10, top: 0, bottom: 0 })
-            .fontSize(12)
-            .fontColor(this.theme.fg)
-            .placeholderColor(this.theme.dim)
-            .backgroundColor(this.theme.bgInput)
-            .borderRadius(this.radius.input)
-            .enabled(!this.ocRunning)
-            .onChange((v: string) => {
-              this.ocMirrorUrl = v;
-              if (v.trim().length > 0 && this.ocSourceMode !== 'custom') {
-                this.ocSourceMode = 'custom';
-              }
-              this.saveOneClickPrefs();
-            })
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-
-        Column({ space: 8 }) {
-          this.oneClickStepRow(
-            'CoreCLR 运行时（ZIP）',
-            this.ocRuntimeNote,
-            this.ocInstallRuntime,
-            this.ocRuntimeStatus,
-            (on: boolean) => { this.ocInstallRuntime = on; }
-          )
-          this.oneClickStepRow(
-            'Diet 精简游戏包',
-            this.ocDietNote,
-            this.ocInstallDiet,
-            this.ocDietStatus,
-            (on: boolean) => { this.ocInstallDiet = on; }
-          )
-        }
-        .width('100%')
-
-        if (this.ocRunning) {
-          Column({ space: 6 }) {
-            Row() {
-              Text(this.progressPhase)
-                .fontSize(12)
-                .fontColor(this.theme.accent)
+            Column({ space: 3 }) {
+              Text('一键安装')
+                .fontSize(18)
+                .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
-              Blank()
-              Text(this.progressPercent >= 0 ? (this.progressPercent.toString() + '%') : '处理中…')
+              Text('下载并自动部署 3.0 CoreCLR ZIP 运行时与 Diet 精简游戏包')
                 .fontSize(12)
                 .fontColor(this.theme.fgSub)
             }
-            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
 
-            Progress({
-              value: this.progressPercent >= 0 ? this.progressPercent : 35,
-              total: 100,
-              type: ProgressType.Linear
-            })
-              .width('100%')
-              .height(5)
-              .color(this.theme.accent)
-              .backgroundColor(this.theme.bgTrack)
-              .style({ strokeWidth: 5, enableSmoothEffect: this.animOn })
+            Row({ space: 8 }) {
+              QuarkBackupButton({
+                theme: this.theme,
+                radius: this.radius,
+                btnHeight: 30,
+                onOpen: () => { this.showQuarkBackup = true; }
+              })
 
-            Text(this.progressDetail)
-              .fontSize(11)
-              .fontColor(this.theme.dim)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (!this.ocRunning) {
+                Button('×', { type: ButtonType.Normal })
+                  .width(30)
+                  .height(30)
+                  .borderRadius(this.radius.btn)
+                  .fontSize(16)
+                  .fontColor(this.theme.fgSub)
+                  .backgroundColor(this.theme.btnSec)
+                  .onClick(() => { this.showOneClick = false; })
+              }
+            }
+            .alignItems(VerticalAlign.Center)
           }
           .width('100%')
-          .padding(12)
+
+          Row({ space: 4 }) {
+            ForEach(SOURCE_OPTIONS, (opt: SegmentedOption) => {
+              Button(opt.label, { type: ButtonType.Normal })
+                .height(30)
+                .borderRadius(this.radius.btn)
+                .fontSize(12)
+                .layoutWeight(1)
+                .backgroundColor(this.ocSourceMode === opt.id ? this.theme.accentSoft : Color.Transparent)
+                .fontColor(this.ocSourceMode === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
+                .enabled(!this.ocRunning)
+                .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                .onClick(() => {
+                  this.ocSourceMode = opt.id;
+                  this.saveOneClickPrefs();
+                })
+            }, (opt: SegmentedOption) => opt.id)
+          }
+          .width('100%')
+          .padding(3)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgInput)
-        } else if (this.ocMessage.length > 0) {
-          Text(this.ocMessage)
-            .fontSize(12)
-            .fontColor(this.ocRuntimeStatus === 'error' || this.ocDietStatus === 'error' ? this.theme.err : this.theme.ok)
+
+          Column({ space: 4 }) {
+            Row() {
+              Text('下载源 / 自定义镜像 URL')
+                .fontSize(11)
+                .fontColor(this.theme.dim)
+                .layoutWeight(1)
+              if (this.ocMirrorUrl.length > 0 && !this.ocRunning) {
+                Text('清空')
+                  .fontSize(11)
+                  .fontColor(this.theme.accent)
+                  .onClick(() => {
+                    this.ocMirrorUrl = '';
+                    this.saveOneClickPrefs();
+                  })
+              }
+            }.width('100%')
+
+            TextInput({
+              text: this.ocMirrorUrl,
+              placeholder: '可选镜像基址或 release.json（如 http://192.168.31.10:8765/）'
+            })
+              .height(36)
+              .padding({ left: 10, right: 10, top: 0, bottom: 0 })
+              .fontSize(12)
+              .fontColor(this.theme.fg)
+              .placeholderColor(this.theme.dim)
+              .backgroundColor(this.theme.bgInput)
+              .borderRadius(this.radius.input)
+              .enabled(!this.ocRunning)
+              .onChange((v: string) => {
+                this.ocMirrorUrl = v;
+                if (v.trim().length > 0 && this.ocSourceMode !== 'custom') {
+                  this.ocSourceMode = 'custom';
+                }
+                this.saveOneClickPrefs();
+              })
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          Column({ space: 8 }) {
+            this.oneClickStepRow(
+              'CoreCLR 运行时（ZIP）',
+              this.ocRuntimeNote,
+              this.ocInstallRuntime,
+              this.ocRuntimeStatus,
+              (on: boolean) => { this.ocInstallRuntime = on; }
+            )
+            this.oneClickStepRow(
+              'Diet 精简游戏包',
+              this.ocDietNote,
+              this.ocInstallDiet,
+              this.ocDietStatus,
+              (on: boolean) => { this.ocInstallDiet = on; }
+            )
+          }
+          .width('100%')
+
+          if (this.ocRunning) {
+            Column({ space: 6 }) {
+              Row() {
+                Text(this.progressPhase)
+                  .fontSize(12)
+                  .fontColor(this.theme.accent)
+                  .fontWeight(FontWeight.Medium)
+                Blank()
+                Text(this.progressPercent >= 0 ? (this.progressPercent.toString() + '%') : '处理中…')
+                  .fontSize(12)
+                  .fontColor(this.theme.fgSub)
+              }
+              .width('100%')
+
+              Progress({
+                value: this.progressPercent >= 0 ? this.progressPercent : 35,
+                total: 100,
+                type: ProgressType.Linear
+              })
+                .width('100%')
+                .height(5)
+                .color(this.theme.accent)
+                .backgroundColor(this.theme.bgTrack)
+                .style({ strokeWidth: 5, enableSmoothEffect: this.animOn })
+
+              Text(this.progressDetail)
+                .fontSize(11)
+                .fontColor(this.theme.dim)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
             .width('100%')
-            .padding(10)
+            .padding(12)
             .borderRadius(this.radius.item)
             .backgroundColor(this.theme.bgInput)
-        }
-
-        Row({ space: 10 }) {
-          if (this.ocRunning) {
-            Button('取消下载', { type: ButtonType.Normal })
-              .height(38)
-              .borderRadius(this.radius.btn)
-              .fontSize(13)
-              .fontColor(this.theme.err)
-              .backgroundColor(this.theme.errSoft)
-              .layoutWeight(1)
-              .onClick(() => { this.cancelActiveDownload(); })
-          } else {
-            Button('关闭', { type: ButtonType.Normal })
-              .height(38)
-              .borderRadius(this.radius.btn)
-              .fontSize(13)
-              .fontColor(this.theme.fgSub)
-              .backgroundColor(this.theme.btnSec)
-              .width(100)
-              .onClick(() => { this.showOneClick = false; })
-
-            Button('开始安装', { type: ButtonType.Normal })
-              .height(38)
-              .borderRadius(this.radius.btn)
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.ocInstallRuntime || this.ocInstallDiet ? this.theme.accentText : this.theme.dim)
-              .backgroundColor(this.ocInstallRuntime || this.ocInstallDiet ? this.theme.accent : this.theme.bgTrack)
-              .layoutWeight(1)
-              .enabled(this.ocInstallRuntime || this.ocInstallDiet)
-              .onClick(() => { this.startOneClick(); })
+          } else if (this.ocMessage.length > 0) {
+            Text(this.ocMessage)
+              .fontSize(12)
+              .fontColor(this.ocRuntimeStatus === 'error' || this.ocDietStatus === 'error' ? this.theme.err : this.theme.ok)
+              .width('100%')
+              .padding(10)
+              .borderRadius(this.radius.item)
+              .backgroundColor(this.theme.bgInput)
           }
+
+          Row({ space: 10 }) {
+            if (this.ocRunning) {
+              Button('取消下载', { type: ButtonType.Normal })
+                .height(38)
+                .borderRadius(this.radius.btn)
+                .fontSize(13)
+                .fontColor(this.theme.err)
+                .backgroundColor(this.theme.errSoft)
+                .layoutWeight(1)
+                .onClick(() => { this.cancelActiveDownload(); })
+            } else {
+              Button('关闭', { type: ButtonType.Normal })
+                .height(38)
+                .borderRadius(this.radius.btn)
+                .fontSize(13)
+                .fontColor(this.theme.fgSub)
+                .backgroundColor(this.theme.btnSec)
+                .width(100)
+                .onClick(() => { this.showOneClick = false; })
+
+              Button('开始安装', { type: ButtonType.Normal })
+                .height(38)
+                .borderRadius(this.radius.btn)
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.ocInstallRuntime || this.ocInstallDiet ? this.theme.accentText : this.theme.dim)
+                .backgroundColor(this.ocInstallRuntime || this.ocInstallDiet ? this.theme.accent : this.theme.bgTrack)
+                .layoutWeight(1)
+                .enabled(this.ocInstallRuntime || this.ocInstallDiet)
+                .onClick(() => { this.startOneClick(); })
+            }
+          }
+          .width('100%')
         }
         .width('100%')
       }
-      .width(480)
+      .width('92%')
+      .constraintSize({ maxWidth: 480, maxHeight: '92%' })
+      .scrollBar(BarState.Off)
       .padding(20)
       .borderRadius(this.radius.modal)
       .backgroundColor(this.theme.bgCard)
@@ -3256,6 +3359,29 @@ struct Launcher {
     .alignItems(VerticalAlign.Center)
   }
 
+  @Builder
+  jitAclBanner() {
+    Row({ space: 8 }) {
+      Text('当前签名未授予 ALLOW_WRITABLE_CODE_MEMORY (JIT ACL)，启动游戏将被系统拦截；真机请使用 HoKit / DevEco 带 ACL 签名')
+        .fontSize(11)
+        .fontColor(this.theme.err)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      Text('×')
+        .fontSize(13)
+        .fontColor(this.theme.err)
+        .padding({ left: 6, right: 2 })
+        .onClick(() => { this.jitBannerDismissed = true; })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 5, bottom: 5 })
+    .backgroundColor(this.theme.errSoft)
+    .border({ width: { bottom: 1 }, color: this.theme.err })
+    .alignItems(VerticalAlign.Center)
+  }
+
   build() {
     Stack() {
       Column() {
@@ -3263,6 +3389,10 @@ struct Launcher {
 
         if (!this.downloadPermGranted) {
           this.permissionBanner()
+        }
+
+        if (!this.jitPermOk && !this.jitBannerDismissed) {
+          this.jitAclBanner()
         }
 
         Row({ space: 10 }) {
@@ -3274,6 +3404,18 @@ struct Launcher {
         .layoutWeight(1)
         .padding(10)
         .alignItems(VerticalAlign.Top)
+        .onAreaChange((_oldVal: Area, newVal: Area) => {
+          const h: number = Number(newVal.height);
+          const w: number = Number(newVal.width);
+          const nextCompactH: boolean = h > 0 && h < 380;
+          const nextCompactW: boolean = w > 0 && w < 920;
+          if (nextCompactH !== this.compactLayout) {
+            this.compactLayout = nextCompactH;
+          }
+          if (nextCompactW !== this.compactWidth) {
+            this.compactWidth = nextCompactW;
+          }
+        })
 
         this.launchDock()
       }

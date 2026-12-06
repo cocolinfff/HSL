@@ -5,7 +5,7 @@ import { LanInbox } from '../common/LanInbox';
 import {
   storeInit, isDownloadPermissionGranted, ensureDownloadPermission
 } from '../common/Store';
-import { initStorage, ensureGameCache } from '../common/GameStorage';
+import { initStorage, ensureGameCache, isPublic } from '../common/GameStorage';
 
 const DOMAIN: number = 0x3300;
 const TAG: string = 'HSLLauncher';
@@ -48,18 +48,27 @@ export default class EntryAbility extends UIAbility {
         hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
         return;
       }
-      // Ask for READ_WRITE_DOWNLOAD_DIRECTORY only after the window is live so
-      // the system permission dialog renders cleanly on top.
-      ensureDownloadPermission(this.context, false).then((ok: boolean) => {
-        hilog.info(DOMAIN, TAG, 'storage public=%{public}s', ok ? 'yes' : 'no');
-        if (ok) {
-          ensureGameCache().then((cached: boolean) => {
-            if (cached) {
-              AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
-            }
-          });
-        }
-      });
+      if (isPublic()) {
+        // Ask for READ_WRITE_DOWNLOAD_DIRECTORY only after the window is live so
+        // the system permission dialog renders cleanly on top.
+        ensureDownloadPermission(this.context, false).then((ok: boolean) => {
+          hilog.info(DOMAIN, TAG, 'storage public=%{public}s', ok ? 'yes' : 'no');
+          if (ok) {
+            ensureGameCache().then((cached: boolean) => {
+              if (cached) {
+                AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+              }
+            });
+          }
+        });
+      } else {
+        hilog.info(DOMAIN, TAG, 'storage sandbox mode (no download permission required)');
+        ensureGameCache().then((cached: boolean) => {
+          if (cached) {
+            AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+          }
+        });
+      }
     });
   }
 }
