@@ -1,4 +1,5 @@
 import { common, abilityAccessCtrl, Permissions } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { Environment, fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { ProgressCallback, formatBytes, formatSpeed } from './Theme';
@@ -32,11 +33,15 @@ export function initStorage(ctx: common.UIAbilityContext): string {
     ROOT = ctx.filesDir + '/HSL';
     PUBLIC = false;
   }
-  try {
-    fs.mkdirSync(ROOT, true);
-  } catch (e) {
+  const permOk: boolean = PUBLIC ? checkDownloadPermission(ctx) : true;
+  if (permOk) {
+    try {
+      fs.mkdirSync(ROOT, true);
+    } catch (e) {
+    }
   }
-  hilog.info(DOMAIN, TAG, 'root=%{public}s public=%{public}s', ROOT, PUBLIC ? 'yes' : 'no');
+  hilog.info(DOMAIN, TAG, 'root=%{public}s public=%{public}s perm=%{public}s',
+    ROOT, PUBLIC ? 'yes' : 'no', HAS_PERMISSION ? 'yes' : 'no');
   return ROOT;
 }
 
@@ -50,6 +55,33 @@ export function isPublic(): boolean {
 
 export function hasDownloadPermission(): boolean {
   return HAS_PERMISSION;
+}
+
+export function setDownloadPermissionState(granted: boolean): void {
+  HAS_PERMISSION = granted;
+}
+
+export function formatIoError(e: Object): string {
+  const be = e as BusinessError;
+  const codePart: string = typeof be.code === 'number' ? ('code=' + be.code.toString()) : '';
+  let msgPart: string = typeof be.message === 'string' ? be.message : '';
+  if (msgPart.length === 0 && e instanceof Error) {
+    msgPart = e.message;
+  }
+  if (codePart.length > 0 && msgPart.length > 0) {
+    return codePart + ' ' + msgPart;
+  }
+  if (codePart.length > 0) {
+    return codePart;
+  }
+  if (msgPart.length > 0) {
+    return msgPart;
+  }
+  try {
+    return JSON.stringify(e);
+  } catch (je) {
+    return 'unknown error';
+  }
 }
 
 export function checkDownloadPermission(ctx: common.UIAbilityContext): boolean {
@@ -91,6 +123,7 @@ export async function requestDownloadPermission(ctx: common.UIAbilityContext): P
       }
     }
     HAS_PERMISSION = ok;
+    AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', ok);
     return ok;
   } catch (e) {
     hilog.error(DOMAIN, TAG, 'permission request failed: %{public}s', JSON.stringify(e));
@@ -209,15 +242,37 @@ export async function copyFileWithProgress(
   onProgress?: ProgressCallback,
   knownSize?: number
 ): Promise<number> {
-  const srcFile: fs.File = fs.openSync(srcPathOrUri, fs.OpenMode.READ_ONLY);
+  let srcFile: fs.File;
+  try {
+    srcFile = fs.openSync(srcPathOrUri, fs.OpenMode.READ_ONLY);
+  } catch (e) {
+    const errDesc: string = formatIoError(e as Object);
+    hilog.error(DOMAIN, TAG, 'cannot open source %{public}s: %{public}s', srcPathOrUri, errDesc);
+    throw new Error('无法读取源文件 (' + errDesc + ')');
+  }
   let totalSize: number = 0;
   try {
-    totalSize = fs.statSync(srcFile.fd).size;
+    const fst = fs.statSync(srcFile.fd);
+    if (fst.size > 0) {
+      totalSize = fst.size;
+    }
   } catch (e) {
+  }
+  if (totalSize <= 0) {
     try {
       totalSize = fs.statSync(srcPathOrUri).size;
     } catch (e2) {
       totalSize = 0;
+    }
+  }
+  if (totalSize <= 0) {
+    try {
+      const endPos: number = fs.lseek(srcFile.fd, 0, fs.WhenceType.SEEK_END);
+      if (endPos > 0) {
+        totalSize = endPos;
+      }
+      fs.lseek(srcFile.fd, 0, fs.WhenceType.SEEK_SET);
+    } catch (e3) {
     }
   }
   if (totalSize <= 0 && knownSize !== undefined && knownSize > 0) {
@@ -236,8 +291,9 @@ export async function copyFileWithProgress(
     dstFile = fs.openSync(dstPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
   } catch (e) {
     try { fs.closeSync(srcFile.fd); } catch (ce) { }
-    hilog.error(DOMAIN, TAG, 'cannot create %{public}s: %{public}s', dstPath, JSON.stringify(e));
-    throw new Error('cannot write destination: ' + dstPath);
+    const errDesc: string = formatIoError(e as Object);
+    hilog.error(DOMAIN, TAG, 'cannot create %{public}s: %{public}s', dstPath, errDesc);
+    throw new Error('无法写入目标文件 (' + errDesc + ')');
   }
   const chunkSize: number = 4 * 1024 * 1024;
   const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
@@ -245,6 +301,10 @@ export async function copyFileWithProgress(
   const startMs: number = Date.now();
   let lastEmitMs: number = 0;
   try {
+    try {
+      fs.lseek(srcFile.fd, 0, fs.WhenceType.SEEK_SET);
+    } catch (se) {
+    }
     if (onProgress !== undefined) {
       onProgress({
         phase: phase,
@@ -253,11 +313,21 @@ export async function copyFileWithProgress(
       });
     }
     while (true) {
-      const n: number = await fs.read(srcFile.fd, buf, { offset: copied, length: chunkSize });
+      const n: number = await fs.read(srcFile.fd, buf, { length: chunkSize });
       if (n <= 0) {
         break;
       }
-      await fs.write(dstFile.fd, buf, { offset: copied, length: n });
+      let writtenInChunk: number = 0;
+      while (writtenInChunk < n) {
+        const sliceBuf: ArrayBuffer = writtenInChunk === 0
+          ? buf
+          : buf.slice(writtenInChunk, n);
+        const w: number = await fs.write(dstFile.fd, sliceBuf, { length: n - writtenInChunk });
+        if (w <= 0) {
+          throw new Error('short write w=' + w.toString() + ' at offset ' + (copied + writtenInChunk).toString());
+        }
+        writtenInChunk += w;
+      }
       copied += n;
       const now: number = Date.now();
       if (onProgress !== undefined && (now - lastEmitMs >= 100 || (totalSize > 0 && copied >= totalSize))) {
@@ -271,9 +341,23 @@ export async function copyFileWithProgress(
         onProgress({ phase: phase, detail: detail, percent: pct });
       }
     }
+    await fs.fsync(dstFile.fd);
+  } catch (e) {
+    const errDesc: string = formatIoError(e as Object);
+    hilog.error(DOMAIN, TAG,
+      'copyFileWithProgress failed src=%{public}s dst=%{public}s copied=%{public}d total=%{public}d err=%{public}s',
+      srcPathOrUri, dstPath, copied, totalSize, errDesc);
+    throw new Error('复制中断 (' + formatBytes(copied) +
+      (totalSize > 0 ? (' / ' + formatBytes(totalSize)) : '') + '): ' + errDesc);
   } finally {
     try { fs.closeSync(srcFile.fd); } catch (e) { }
     try { fs.closeSync(dstFile.fd); } catch (e) { }
+  }
+  if (totalSize > 0 && copied !== totalSize) {
+    hilog.error(DOMAIN, TAG,
+      'copyFileWithProgress size mismatch src=%{public}s dst=%{public}s copied=%{public}d expected=%{public}d',
+      srcPathOrUri, dstPath, copied, totalSize);
+    throw new Error('文件复制不完整 (' + copied.toString() + ' / ' + totalSize.toString() + ' B)');
   }
   return copied;
 }

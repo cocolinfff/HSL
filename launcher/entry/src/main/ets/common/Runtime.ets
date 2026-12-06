@@ -210,6 +210,7 @@ export interface DownloadResult {
   statusCode: number;
   bytes: number;
   message: string;
+  url?: string;
 }
 
 // Streams an HTTP(S) URL directly to disk with HTTP status checking,
@@ -346,7 +347,7 @@ export async function downloadFileStream(
   if (onProgress !== undefined) {
     onProgress({ phase: phase, detail: formatBytes(received), percent: 100 });
   }
-  return { ok: true, statusCode: statusCode, bytes: received, message: '下载完成' };
+  return { ok: true, statusCode: statusCode, bytes: received, message: '下载完成', url: url };
 }
 
 // Installs a runtime zip already on disk (downloaded, picked, or LAN-received).

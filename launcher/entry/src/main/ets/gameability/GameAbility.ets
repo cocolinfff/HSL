@@ -1,7 +1,24 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import plugin from 'libentry.so';
+
+interface LaunchInfo {
+  instanceId: string;
+  channel: string;
+  pckPath: string;
+  modsDir: string;
+  saveDir: string;
+  logDir: string;
+  runtimeDir: string;
+  runtimeZipPath: string;
+  clArgs: string[];
+  extraArgs: string;
+  mpHost: string;
+  mpPort: string;
+  mpClientId: string;
+}
 
 const DOMAIN: number = 0x3301;
 const TAG: string = 'HSLGame';
@@ -29,6 +46,90 @@ export default class GameAbility extends UIAbility {
       'game start instance=%{public}s mode=%{public}s res=%{public}dx%{public}d uid=%{public}d',
       instanceId, this.windowMode, this.resWidth, this.resHeight, this.context.applicationInfo.uid);
     AppStorage.setOrCreate<string>('gameInstanceId', instanceId);
+
+    const channelRaw: string = (want.parameters?.channel as string) ?? 'coreclr';
+    const channel: string = channelRaw.length > 0 ? channelRaw : 'coreclr';
+    const pckPath: string = (want.parameters?.pckPath as string) ?? '';
+    const modsDir: string = (want.parameters?.modsDir as string) ?? '';
+    const saveDir: string = (want.parameters?.saveDir as string) ?? '';
+    const logDir: string = (want.parameters?.logDir as string) ?? '';
+    const paramRuntimeDir: string = (want.parameters?.runtimeDir as string) ?? '';
+    const runtimeDir: string = paramRuntimeDir.length > 0
+      ? paramRuntimeDir
+      : (this.context.filesDir + '/runtimes/' + channel);
+    const runtimeZipPath: string = (want.parameters?.runtimeZipPath as string) ?? '';
+    const extraArgsParam: string = (want.parameters?.extraArgs as string) ?? '';
+    const clArgsRaw: Object | undefined = want.parameters?.clArgs;
+    const clArgs: string[] = [];
+    if (Array.isArray(clArgsRaw)) {
+      const arr = clArgsRaw as Object[];
+      for (let i = 0; i < arr.length; i++) {
+        if (typeof arr[i] === 'string' && (arr[i] as string).length > 0) {
+          clArgs.push(arr[i] as string);
+        }
+      }
+    } else if (typeof clArgsRaw === 'string' && (clArgsRaw as string).trim().length > 0) {
+      const parts: string[] = (clArgsRaw as string).trim().split(/\s+/);
+      for (let i = 0; i < parts.length; i++) {
+        if (parts[i].length > 0) {
+          clArgs.push(parts[i]);
+        }
+      }
+    }
+
+    const mpHost: string = ((want.parameters?.mpHost as string) ?? '').trim();
+    let mpPort: string = '';
+    const mpPortValue: Object | undefined = want.parameters?.mpPort;
+    if (typeof mpPortValue === 'number') {
+      const p: number = mpPortValue as number;
+      if (Number.isFinite(p) && p > 0) {
+        mpPort = Math.floor(p).toString();
+      }
+    } else if (typeof mpPortValue === 'string') {
+      mpPort = (mpPortValue as string).trim();
+    }
+    let mpClientId: string = '';
+    const mpClientIdValue: Object | undefined = want.parameters?.mpClientId;
+    if (typeof mpClientIdValue === 'number') {
+      const c: number = mpClientIdValue as number;
+      if (Number.isFinite(c) && c > 0) {
+        mpClientId = Math.floor(c).toString();
+      }
+    } else if (typeof mpClientIdValue === 'string') {
+      mpClientId = (mpClientIdValue as string).trim();
+    }
+
+    const launch: LaunchInfo = {
+      instanceId: instanceId,
+      channel: channel,
+      pckPath: pckPath,
+      modsDir: modsDir,
+      saveDir: saveDir,
+      logDir: logDir,
+      runtimeDir: runtimeDir,
+      runtimeZipPath: runtimeZipPath,
+      clArgs: clArgs,
+      extraArgs: extraArgsParam,
+      mpHost: mpHost,
+      mpPort: mpPort,
+      mpClientId: mpClientId
+    };
+    try {
+      try {
+        fs.mkdirSync(this.context.filesDir, true);
+      } catch (me) {
+      }
+      const path: string = this.context.filesDir + '/launch.json';
+      const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, JSON.stringify(launch, null, 2));
+      } finally {
+        fs.closeSync(file);
+      }
+      hilog.info(DOMAIN, TAG, 'launch.json -> %{public}s (runtimeDir=%{public}s)', path, runtimeDir);
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'launch.json failed: %{public}s', JSON.stringify(e));
+    }
   }
 
   private applyWindowOptions(win: window.Window): void {

@@ -1,9 +1,9 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
-import { picker, fileIo as fs } from '@kit.CoreFileKit';
+import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
-  channelBundle, channelSupportsDll, channelLabel, RuntimeChannel, detectAll,
-  markChannelInstalled
+  RuntimeChannel, RuntimeImportResult, LaunchTarget, detectAll,
+  importRuntimePackage, resolveLaunchTarget
 } from '../common/Runtimes';
 import { importModsInto, ModImportResult, DetectedMod } from '../common/ModImport';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -18,6 +18,7 @@ import {
   saveInstance, createInstance, touchInstance, prepareLaunch,
   listInstanceMods, setModEnabled, setAllModsEnabled, moveModOrder,
   deleteModEntry, ensureInstanceDirs,
+  isDownloadPermissionGranted, ensureDownloadPermission,
   isVersionReady, isInstanceCacheSynced, filesDir,
   ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
   instanceDir, inboxDir, instanceModsDir, modsOffDirFor, publicPckSize,
@@ -29,13 +30,13 @@ import { LanInbox } from '../common/LanInbox';
 import { extractDropUris, importDropped } from '../common/DropImport';
 import {
   StepStatus, OneClickProgress, OneClickResult, runOneClickInstall,
-  defaultRuntimeAsset, DEFAULT_RUNTIME_AOT_ASSET, DEFAULT_DIET_ASSET,
-  DEFAULT_GITHUB_REPO
+  DEFAULT_RUNTIME_CORECLR_ASSET, DEFAULT_DIET_ASSET
 } from '../common/OneClickInstall';
 import {
   ThemePalette, RadiusTokens, resolveThemePalette, getRadiusTokens,
-  ProgressInfo, formatBytes
+  ProgressInfo, formatBytes, formatDateTime
 } from '../common/Theme';
+import { QuarkBackupButton, QuarkBackupModal } from '../common/QuarkBackup';
 
 const DOMAIN: number = 0x3300;
 const TAG: string = 'HSLLauncher';
@@ -116,15 +117,10 @@ const SOURCE_OPTIONS: SegmentedOption[] = [
   { id: 'custom', label: '自定义' }
 ];
 
-// Runtime channels offered by the one-click installer (scheme-2 HAPs).
-const RUNTIME_CHANNEL_OPTIONS: SegmentedOption[] = [
-  { id: 'aot', label: '稳定版 AOT' },
-  { id: 'coreclr', label: '测试版 CoreCLR' }
-];
-
 @Entry
 @Component
 struct Launcher {
+  @StorageProp('hslDownloadPermGranted') @Watch('onStoragePermChanged') downloadPermGranted: boolean = false;
   @StorageProp('hslStorageTick') @Watch('onExternalUpdate') storageTick: number = 0;
   @StorageProp('hslInboxTick') @Watch('onExternalUpdate') inboxTick: number = 0;
   @StorageProp('hslThemeTick') @Watch('onExternalUpdate') themeTick: number = 0;
@@ -182,20 +178,22 @@ struct Launcher {
 
   // One-click install dialog state
   @State showOneClick: boolean = false;
+  @State showQuarkBackup: boolean = false;
   @State ocInstallRuntime: boolean = true;
   @State ocInstallDiet: boolean = true;
   @State ocSourceMode: string = 'auto';
-  @State ocRuntimeChannel: string = 'aot';
+  @State ocMirrorUrl: string = '';
   @State ocCustomRuntimeUrl: string = '';
   @State ocCustomDietUrl: string = '';
   @State ocRunning: boolean = false;
   @State ocRuntimeStatus: StepStatus = 'idle';
   @State ocDietStatus: StepStatus = 'idle';
-  @State ocRuntimeNote: string = DEFAULT_RUNTIME_AOT_ASSET;
-  @State ocDietNote: string = 'SlayTheSpire2.diet.zip';
+  @State ocRuntimeNote: string = DEFAULT_RUNTIME_CORECLR_ASSET;
+  @State ocDietNote: string = DEFAULT_DIET_ASSET;
   @State ocMessage: string = '';
 
   private ready: boolean = false;
+  private hostCtx: common.UIAbilityContext | undefined = undefined;
   private cancelToken: DownloadCancelToken | undefined = undefined;
 
   // Auto refresh bookkeeping. `refreshTimerId === -1` means "stopped".
@@ -219,6 +217,7 @@ struct Launcher {
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.hostCtx = ctx;
     storeInit(ctx.filesDir, ctx.resourceManager);
     this.ready = true;
     this.refresh();
@@ -346,6 +345,14 @@ struct Launcher {
         tone: 'accent'
       };
     }
+    if (!this.downloadPermGranted) {
+      return {
+        img: $r('app.media.mascot_panic'),
+        tag: 'PERM',
+        line: '需要下载目录权限，请先点击授予权限',
+        tone: 'warn'
+      };
+    }
     if (this.hasCrashLog || !isVersionReady(this.editVersionId)) {
       return {
         img: $r('app.media.mascot_panic'),
@@ -356,11 +363,19 @@ struct Launcher {
     }
     const verMeta: VersionMeta | undefined = this.selectedVersionMeta();
     const desktopTex: boolean = verMeta !== undefined && verMeta.textureFormat === 'desktop';
-    if (this.dllModsBlocked() || desktopTex) {
+    if (desktopTex) {
       return {
         img: $r('app.media.mascot_surprised'),
         tag: 'WARN',
-        line: this.dllModsBlocked() ? 'DLL Mod 需要切换 CoreCLR' : '原版纹理较重，建议 Diet ASTC',
+        line: '原版纹理较重，建议 Diet ASTC',
+        tone: 'warn'
+      };
+    }
+    if (!this.isCoreclrInstalled()) {
+      return {
+        img: $r('app.media.mascot_think'),
+        tag: 'SETUP',
+        line: '还差 CoreCLR 运行时，点「一键安装」获取',
         tone: 'warn'
       };
     }
@@ -380,7 +395,7 @@ struct Launcher {
         tone: 'normal'
       };
     }
-    if (isVersionReady(this.editVersionId) && this.cacheSynced) {
+    if (isVersionReady(this.editVersionId) && this.cacheSynced && this.isCoreclrInstalled()) {
       return {
         img: $r('app.media.mascot_thumbsup'),
         tag: 'READY',
@@ -419,6 +434,13 @@ struct Launcher {
   // refresh(), so the poll stays out of its way.
   private pollExternalState(): void {
     if (!this.ready || !this.pageVisible || this.busy || this.polling) {
+      return;
+    }
+    const permNow: boolean = isDownloadPermissionGranted();
+    if (permNow !== this.downloadPermGranted) {
+      AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', permNow);
+    }
+    if (!permNow) {
       return;
     }
     this.polling = true;
@@ -464,6 +486,9 @@ struct Launcher {
   // Instance list + current instance. Adoption never creates anything: the
   // first profile stays ensureProfile()'s job (refresh()).
   private pollInstances(): void {
+    if (!isDownloadPermissionGranted()) {
+      return;
+    }
     const all: InstanceMeta[] = listInstances();
     if (all.length === 0) {
       return;
@@ -522,16 +547,14 @@ struct Launcher {
     this.versions = metas;
   }
 
-  // Runtime channels: installed/detected version per channel, still through
-  // detectAll() (bundleManager + installed.json fallback).
+  // Runtime state: 3.0 in-sandbox CoreCLR ZIP runtime.
   private pollChannels(): void {
-    const next: RuntimeChannel[] = detectAll();
+    const next: RuntimeChannel[] = detectAll(this.hostCtx);
     let key: string = '';
     for (let i = 0; i < next.length; i++) {
       const c: RuntimeChannel = next[i];
       key = key + c.channel + '|' + (c.installed ? '1' : '0') + '|' +
-        (c.downloaded ? '1' : '0') + '|' + c.versionName + '|' +
-        c.versionCode.toString() + '|' + c.hapPath + ';';
+        c.versionName + '|' + c.installedAt.toString() + '|' + c.runtimeDir + ';';
     }
     if (key === this.channelsKey) {
       return;
@@ -565,6 +588,24 @@ struct Launcher {
     this.applyModEntries(inst);
   }
 
+  onStoragePermChanged(): void {
+    if (this.ready && this.downloadPermGranted) {
+      this.refresh();
+    }
+  }
+
+  private async requestPermFromUi(): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const ok: boolean = await ensureDownloadPermission(ctx);
+    if (ok) {
+      this.statusTip = '已授予下载目录权限';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    } else {
+      this.statusTip = '未获得下载目录权限，请在系统弹窗或设置中允许';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+    }
+  }
+
   onExternalUpdate(): void {
     if (this.ready) {
       if (LanInbox.lastEvent.length > 0 && LanInbox.lastReceivedAt > 0) {
@@ -576,7 +617,10 @@ struct Launcher {
     }
   }
 
-  private ensureProfile(): InstanceMeta {
+  private ensureProfile(): InstanceMeta | undefined {
+    if (!isDownloadPermissionGranted()) {
+      return undefined;
+    }
     const savedId: string = this.settings.selectedInstanceId;
     let inst: InstanceMeta | undefined = savedId.length > 0 ? findInstance(savedId) : undefined;
     if (inst === undefined) {
@@ -648,10 +692,23 @@ struct Launcher {
     this.hasCrashLog = this.checkCrashLog();
 
     this.ocSourceMode = this.settings.installSource;
+    this.ocMirrorUrl = this.settings.customMirrorUrl ?? '';
     this.ocCustomRuntimeUrl = this.settings.customRuntimeUrl;
     this.ocCustomDietUrl = this.settings.customDietUrl;
 
-    const inst: InstanceMeta = this.ensureProfile();
+    if (!isDownloadPermissionGranted()) {
+      this.profileId = '';
+      this.modEntries = [];
+      this.modEnabledCount = 0;
+      this.modTotalCount = 0;
+      this.cacheSynced = false;
+      return;
+    }
+
+    const inst: InstanceMeta | undefined = this.ensureProfile();
+    if (inst === undefined) {
+      return;
+    }
     this.profileId = inst.id;
     this.applyInstanceToEdits(inst, true);
     this.applyModEntries(inst);
@@ -829,33 +886,23 @@ struct Launcher {
     return '全屏';
   }
 
-  private chooseChannel(channel: string): void {
-    if (channel === this.settings.runtimeChannel) {
-      return;
-    }
-    this.settings.runtimeChannel = channel;
-    saveLauncherSettings(this.settings);
-    this.statusTip = '已选择 ' + channelLabel(channel);
-    this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
-    this.refresh();
+  private coreclrChannel(): RuntimeChannel | undefined {
+    return this.channels.length > 0 ? this.channels[0] : undefined;
   }
 
-  private channelInstalled(channel: string): boolean {
-    for (let i = 0; i < this.channels.length; i++) {
-      if (this.channels[i].channel === channel && this.channels[i].installed) {
-        return true;
-      }
-    }
-    return false;
+  private isCoreclrInstalled(): boolean {
+    const ch: RuntimeChannel | undefined = this.coreclrChannel();
+    return ch !== undefined && ch.installed;
   }
 
-  private channelDownloaded(channel: string): boolean {
-    for (let i = 0; i < this.channels.length; i++) {
-      if (this.channels[i].channel === channel) {
-        return this.channels[i].downloaded;
-      }
+  private coreclrRuntimeSubtitle(): string {
+    const ch: RuntimeChannel | undefined = this.coreclrChannel();
+    if (ch === undefined || !ch.installed) {
+      return '点「导入」或「一键安装」获取';
     }
-    return false;
+    const ver: string = ch.versionName.length > 0 ? ch.versionName : '3.0-zip';
+    const dt: string = ch.installedAt > 0 ? (' · ' + formatDateTime(ch.installedAt)) : '';
+    return '内置加载 · ' + ver + dt;
   }
 
   private chooseVersion(versionId: string): void {
@@ -923,31 +970,24 @@ struct Launcher {
     this.touchMascotIdle();
   }
 
-  private dllModsBlocked(): boolean {
-    if (channelSupportsDll(this.settings.runtimeChannel)) {
-      return false;
-    }
-    for (let i = 0; i < this.modEntries.length; i++) {
-      if (this.modEntries[i].enabled && this.modEntries[i].hasDll) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private switchToCoreclr(): void {
-    this.settings.runtimeChannel = 'coreclr';
-    saveLauncherSettings(this.settings);
-    this.statusTip = '已切换到 ' + channelLabel('coreclr') + '，DLL Mod 生效';
-    this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
-  }
-
   private async pickAndAddMods(): Promise<void> {
-    const inst: InstanceMeta | undefined = this.activeProfile();
-    if (inst === undefined) {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先允许访问「下载目录」后再导入 Mod';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      this.refresh();
+      inst = this.activeProfile();
+    }
+    if (inst === undefined) {
+      this.statusTip = '未找到当前配置，请稍后重试';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
     try {
       const p = new picker.DocumentViewPicker(ctx);
       const opt = new picker.DocumentSelectOptions();
@@ -968,11 +1008,23 @@ struct Launcher {
   }
 
   private async pickAndAddModFolder(): Promise<void> {
-    const inst: InstanceMeta | undefined = this.activeProfile();
-    if (inst === undefined) {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先允许访问「下载目录」后再导入 Mod';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let inst: InstanceMeta | undefined = this.activeProfile();
+    if (inst === undefined) {
+      this.refresh();
+      inst = this.activeProfile();
+    }
+    if (inst === undefined) {
+      this.statusTip = '未找到当前配置，请稍后重试';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
     try {
       const p = new picker.DocumentViewPicker(ctx);
       const opt = new picker.DocumentSelectOptions();
@@ -993,6 +1045,11 @@ struct Launcher {
   // One path for zips, folders and loose files: ModImport unwraps the nesting,
   // splits multi-mod bundles and repairs incomplete manifests.
   private async runModImport(inst: InstanceMeta, uris: string[]): Promise<void> {
+    if (!isDownloadPermissionGranted()) {
+      this.statusTip = '未授予下载目录读写权限，无法导入 Mod';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
     this.startBusy('导入 Mod', uris.length > 1 ? (uris.length.toString() + ' 项') : '正在识别…');
     let res: ModImportResult = { ok: false, message: '', mods: [], notes: [] };
     try {
@@ -1026,28 +1083,58 @@ struct Launcher {
     }
     this.statusTip = msg;
     this.getUIContext().getPromptAction().showToast({ message: msg });
-    if (res.mods.length > 0 && !channelSupportsDll(this.settings.runtimeChannel)) {
-      let hasDll: boolean = false;
-      for (let i = 0; i < res.mods.length; i++) {
-        if (res.mods[i].hasDll) {
-          hasDll = true;
-        }
-      }
-      if (hasDll) {
-        this.statusTip = msg + ' · DLL Mod 需要「测试版（CoreCLR）」运行时';
-      }
+    if (res.ok) {
+      this.triggerMascotAction('phone', 2400);
     }
   }
 
-  // Runtime installs are separate HAP bundles (scheme 2), so the picker lives
-  // on the Runtime page; the legacy zip-pack importer is not reachable from the
-  // launcher any more.
-  private quickImportRuntimeZip(): void {
-    router.pushUrl({ url: 'pages/Runtime' });
+  // Direct 3.0 CoreCLR ZIP import from the RUNTIME card's 导入 button.
+  private async quickImportRuntimeZip(): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    let uri: string = '';
+    let name: string = '';
+    try {
+      const p = new picker.DocumentViewPicker(ctx);
+      const opt = new picker.DocumentSelectOptions();
+      opt.maxSelectNumber = 1;
+      opt.selectMode = picker.DocumentSelectMode.FILE;
+      opt.fileSuffixFilters = ['.zip'];
+      const uris: string[] = await p.select(opt);
+      if (uris.length === 0) {
+        return;
+      }
+      const fu = new fileUri.FileUri(uris[0]);
+      uri = uris[0];
+      name = fu.name;
+    } catch (e) {
+      hilog.error(DOMAIN, TAG, 'pick runtime zip failed: %{public}s', JSON.stringify(e));
+      this.statusTip = '选择运行时压缩包失败';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
+      return;
+    }
+    this.startBusy('导入运行时', name);
+    const res: RuntimeImportResult = await importRuntimePackage(uri, name, (msg: string) => {
+      this.progressDetail = msg;
+      this.statusTip = msg;
+    }, ctx);
+    this.endBusy();
+    this.statusTip = res.message;
+    this.getUIContext().getPromptAction().showToast({ message: res.message });
+    this.refresh();
   }
 
   private async scanDownload(): Promise<void> {
     if (this.busy) {
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先授予权限';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
     const scanDirs: string[] = [inboxDir(), filesDir()];
@@ -1091,6 +1178,13 @@ struct Launcher {
     }
     if (this.busy) {
       this.getUIContext().getPromptAction().showToast({ message: '当前有任务正在进行，请稍候' });
+      return;
+    }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      this.statusTip = '未授予下载目录读写权限，请先授予权限后再拖入导入';
+      this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
       return;
     }
     const uris: string[] = extractDropUris(event);
@@ -1138,26 +1232,18 @@ struct Launcher {
     this.ocMessage = '';
     this.ocRuntimeStatus = 'idle';
     this.ocDietStatus = 'idle';
-    // Pre-select the channel the user already runs; 'beta' is a legacy AOT tree.
-    this.ocRuntimeChannel = this.settings.runtimeChannel === 'coreclr' ? 'coreclr' : 'aot';
-    this.ocRuntimeNote = defaultRuntimeAsset(this.ocRuntimeChannel);
+    this.ocRuntimeNote = this.isCoreclrInstalled()
+      ? '已安装（可更新覆盖）'
+      : DEFAULT_RUNTIME_CORECLR_ASSET;
     this.ocDietNote = this.versions.length > 0 ? '已有本体，可补充 Diet 包' : DEFAULT_DIET_ASSET;
     this.ocInstallRuntime = true;
     this.ocInstallDiet = true;
     this.showOneClick = true;
   }
 
-  private setOneClickChannel(channel: string): void {
-    if (this.ocRunning || channel === this.ocRuntimeChannel) {
-      return;
-    }
-    this.ocRuntimeChannel = channel;
-    this.ocRuntimeNote = defaultRuntimeAsset(channel);
-    this.ocRuntimeStatus = 'idle';
-  }
-
   private saveOneClickPrefs(): void {
     this.settings.installSource = this.ocSourceMode;
+    this.settings.customMirrorUrl = this.ocMirrorUrl.trim();
     this.settings.customRuntimeUrl = this.ocCustomRuntimeUrl.trim();
     this.settings.customDietUrl = this.ocCustomDietUrl.trim();
     saveLauncherSettings(this.settings);
@@ -1168,6 +1254,20 @@ struct Launcher {
       return;
     }
     this.saveOneClickPrefs();
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const permOk: boolean = await ensureDownloadPermission(ctx);
+    if (!permOk) {
+      if (this.ocInstallDiet) {
+        this.ocDietStatus = 'error';
+        this.ocDietNote = '缺少下载目录权限';
+      } else {
+        this.ocRuntimeStatus = 'error';
+      }
+      this.ocMessage = '未授予下载目录读写权限，请先允许访问「下载目录」后再安装';
+      this.statusTip = this.ocMessage;
+      this.getUIContext().getPromptAction().showToast({ message: this.ocMessage });
+      return;
+    }
     const token: DownloadCancelToken = { cancelled: false };
     this.cancelToken = token;
     this.ocRunning = true;
@@ -1176,10 +1276,11 @@ struct Launcher {
 
     const res: OneClickResult = await runOneClickInstall(
       {
+        ctx: ctx,
         installRuntime: this.ocInstallRuntime,
         installDiet: this.ocInstallDiet,
         sourceMode: this.ocSourceMode,
-        runtimeChannel: this.ocRuntimeChannel,
+        customMirrorUrl: this.ocMirrorUrl,
         customRuntimeUrl: this.ocCustomRuntimeUrl,
         customDietUrl: this.ocCustomDietUrl
       },
@@ -1206,21 +1307,8 @@ struct Launcher {
         saveInstance(inst);
       }
     }
-    // Refresh instances/versions *and* the channel list: a just-installed
-    // runtime HAP must show up on the Runtime card without leaving the page.
-    this.channels = detectAll();
+    this.channels = detectAll(ctx);
     this.refresh();
-
-    // Downloading a .hap is not the same as installing it: this build cannot
-    // install bundles itself, so point at the staged file.
-    if (res.runtimeChannel.length > 0 && !res.runtimeInstalled) {
-      const hint: string = '运行时 HAP 已保存到 ' + res.runtimeHapPath +
-        '（签名后通过系统或 hdc 安装，然后回到「运行时」页刷新）';
-      this.ocMessage = hint;
-      this.statusTip = hint;
-      this.getUIContext().getPromptAction().showToast({ message: hint });
-      return;
-    }
     this.getUIContext().getPromptAction().showToast({ message: res.message });
   }
 
@@ -1261,26 +1349,32 @@ struct Launcher {
       return;
     }
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const runtimeChannel: string = loadLauncherSettings().runtimeChannel;
-    const runtimeBundle: string = channelBundle(runtimeChannel);
+    const target: LaunchTarget = resolveLaunchTarget(ctx);
+    if (!target.ok) {
+      this.endBusy();
+      this.statusTip = target.message;
+      this.getUIContext().getPromptAction().showToast({ message: target.message });
+      return;
+    }
     const instanceRoot: string = instanceDir(inst.id);
-    // Drop the stamp and the pipeline caches first: a warm stamp is permanent
-    // otherwise, so this is what makes the pass actually recompile.
     clearWarmupCaches();
     const stampBefore: number = userFileMtime('vulkan/hsl_warmup.stamp');
     writeUserFile('hsl_warmup_only.on', '1');
     try {
       this.setProgress({ phase: '预热着色器', detail: '正在编译并缓存着色器…', percent: 8 });
       await ctx.startAbility({
-        bundleName: runtimeBundle,
-        abilityName: 'GameAbility',
+        bundleName: target.bundleName,
+        abilityName: target.abilityName,
         parameters: {
           instanceId: inst.id,
           pckPath: res.pckPath,
           modsDir: instanceRoot + '/mods',
           saveDir: globalUserDataDir(),
           logDir: instanceRoot + '/logs',
-          channel: runtimeChannel,
+          channel: target.channel,
+          runtimeDir: target.runtimeDir,
+          runtimeZipPath: '',
+          clArgs: [],
           mpHost: inst.mpHost.trim(),
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
@@ -1341,30 +1435,32 @@ struct Launcher {
       this.getUIContext().getPromptAction().showToast({ message: msg });
       return;
     }
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const target: LaunchTarget = resolveLaunchTarget(ctx);
+    if (!target.ok) {
+      this.endBusy();
+      this.statusTip = target.message;
+      this.getUIContext().getPromptAction().showToast({ message: target.message });
+      return;
+    }
     touchInstance(inst.id);
     this.cacheSynced = true;
-    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     try {
       this.setProgress({ phase: '启动游戏', detail: '正在拉起引擎进程…', percent: 100 });
-      // Standalone runtime app: the engine lives in its own bundle, so the
-      // launcher only hands it paths. The pack is read in place from
-      // Download/HSL (no sandbox copy).
-      const runtimeChannel: string = loadLauncherSettings().runtimeChannel;
-      const runtimeBundle: string = channelBundle(runtimeChannel);
       const instanceRoot: string = instanceDir(inst.id);
       await ctx.startAbility({
-        bundleName: runtimeBundle,
-        abilityName: 'GameAbility',
+        bundleName: target.bundleName,
+        abilityName: target.abilityName,
         parameters: {
           instanceId: inst.id,
-          // Exactly the path prepareLaunch() validated (public Download/HSL copy).
           pckPath: res.pckPath,
           modsDir: instanceRoot + '/mods',
-          // One shared user:// for every instance/channel/mod set; SaveSlots folds
-          // the four STS2 save trees in and out of the active global slot.
           saveDir: globalUserDataDir(),
           logDir: instanceRoot + '/logs',
-          channel: runtimeChannel,
+          channel: target.channel,
+          runtimeDir: target.runtimeDir,
+          runtimeZipPath: '',
+          clArgs: [],
           mpHost: inst.mpHost.trim(),
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
@@ -1373,10 +1469,6 @@ struct Launcher {
           keepScreenOn: inst.keepScreenOn
         }
       });
-      // `getBundleInfoSync()` cannot verify another bundle without a system
-      // permission (8521226 on non `-g` installs), so a working launch is the
-      // proof: promote 已下载 → 已安装 permanently, on the very first run.
-      markChannelInstalled(runtimeChannel);
       this.endBusy();
       this.statusTip = '已启动杀戮尖塔 2';
       this.refresh();
@@ -1738,52 +1830,50 @@ struct Launcher {
         }
         .width('100%')
 
-        // Two shipping runtimes: 稳定版（AOT）and 测试版（CoreCLR / DLL Mod）.
-        Column({ space: 5 }) {
-          ForEach(this.channels, (c: RuntimeChannel) => {
-            Row({ space: 8 }) {
-              Circle({ width: 7, height: 7 })
-                .fill(c.channel === this.settings.runtimeChannel
-                  ? this.theme.accent
-                  : (c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim)))
-              Column({ space: 1 }) {
-                Row({ space: 6 }) {
-                  Text(c.label)
-                    .fontSize(12)
-                    .fontColor(c.channel === this.settings.runtimeChannel ? this.theme.onAccentSoft : this.theme.fg)
-                    .fontWeight(c.channel === this.settings.runtimeChannel ? FontWeight.Medium : FontWeight.Normal)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
-                  Text(c.installed ? '已安装' : (c.downloaded ? '待安装' : '未安装'))
-                    .fontSize(10)
-                    .fontColor(c.installed ? this.theme.ok : (c.downloaded ? this.theme.warn : this.theme.dim))
-                }
-                .width('100%')
-                Text(c.channel === 'coreclr' ? '支持 C# DLL Mod' : (c.channel === 'aot' ? '仅资源 Mod' : '预发布'))
-                  .fontSize(10)
-                  .fontColor(this.theme.dim)
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
+        // 3.0 Single-HAP + ZIP CoreCLR Runtime (single crisp card row)
+        Row({ space: 8 }) {
+          Circle({ width: 7, height: 7 })
+            .fill(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
+
+          Column({ space: 2 }) {
+            Row({ space: 6 }) {
+              Text('CoreCLR 运行时（ZIP）')
+                .fontSize(12)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              Text(this.isCoreclrInstalled() ? '已安装' : '未安装')
+                .fontSize(10)
+                .fontColor(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
+                .backgroundColor(this.isCoreclrInstalled() ? this.theme.okSoft : this.theme.warnSoft)
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(this.radius.chip)
             }
             .width('100%')
-            .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-            .borderRadius(this.radius.item)
-            .backgroundColor(c.channel === this.settings.runtimeChannel ? this.theme.accentSoft : this.theme.bgCardAlt)
-            .border({
-              width: 1,
-              color: c.channel === this.settings.runtimeChannel ? this.theme.borderHi : this.theme.border
-            })
-            .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-            .onClick(() => {
-              this.touchMascotIdle();
-              this.chooseChannel(c.channel);
-            })
-          }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' +
-            (c.downloaded ? 'd' : 'n') + '_' + c.versionCode.toString())
+
+            Text(this.coreclrRuntimeSubtitle())
+              .fontSize(10)
+              .fontColor(this.theme.dim)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
         }
         .width('100%')
+        .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+        .borderRadius(this.radius.item)
+        .backgroundColor(this.isCoreclrInstalled() ? this.theme.bgCardAlt : this.theme.bgInput)
+        .border({
+          width: 1,
+          color: this.isCoreclrInstalled() ? this.theme.borderSoft : this.theme.border
+        })
+        .onClick(() => {
+          this.touchMascotIdle();
+          router.pushUrl({ url: 'pages/Runtime' });
+        })
       }
       .width('100%')
       .padding(10)
@@ -2229,7 +2319,8 @@ struct Launcher {
             .width('100%')
 
             TextInput({ text: this.editMpHost, placeholder: '可选，如 192.168.1.10:33772' })
-              .height(28)
+              .height(30)
+              .padding({ left: 8, right: 8, top: 0, bottom: 0 })
               .backgroundColor(this.theme.bgInput)
               .fontColor(this.theme.fg)
               .placeholderColor(this.theme.dim)
@@ -2517,30 +2608,6 @@ struct Launcher {
       }
       .width('100%')
 
-      // Non-blocking hint: DLL mods are enabled but the AOT channel cannot load
-      // them, so the game would come up unmodded with no explanation.
-      if (this.dllModsBlocked()) {
-        Row({ space: 8 }) {
-          Text('DLL Mod 需要「' + channelLabel('coreclr') + '」运行时（AOT 通道只能加载资源 Mod）')
-            .fontSize(11)
-            .fontColor(this.theme.warn)
-            .layoutWeight(1)
-          Button('切换', { type: ButtonType.Normal })
-            .height(22)
-            .borderRadius(this.radius.chip)
-            .fontSize(10)
-            .fontColor(this.theme.accentText)
-            .backgroundColor(this.theme.accent)
-            .padding({ left: 9, right: 9 })
-            .onClick(() => { this.switchToCoreclr(); })
-        }
-        .width('100%')
-        .padding({ left: 10, right: 8, top: 5, bottom: 5 })
-        .borderRadius(this.radius.item)
-        .backgroundColor(this.theme.warnSoft)
-        .border({ width: 1, color: this.theme.warn })
-      }
-
       if (this.modEntries.length === 0) {
         Column({ space: 6 }) {
           Text('暂无 Mod')
@@ -2594,11 +2661,7 @@ struct Launcher {
                       this.m3Chip(this.versionLabel(m.version), this.theme.fgSub, this.theme.bgCard)
                     }
                     if (m.hasDll) {
-                      this.m3Chip(
-                        channelSupportsDll(this.settings.runtimeChannel) ? 'DLL' : 'DLL·需 CoreCLR',
-                        channelSupportsDll(this.settings.runtimeChannel) ? this.theme.ok : this.theme.err,
-                        channelSupportsDll(this.settings.runtimeChannel) ? this.theme.okSoft : this.theme.errSoft
-                      )
+                      this.m3Chip('DLL', this.theme.ok, this.theme.okSoft)
                     }
                   }
                   .width('100%')
@@ -2705,7 +2768,7 @@ struct Launcher {
               .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
             }, (m: ModEntry, idx: number) => idx.toString() + '_' + m.fileName + '_' +
               (m.enabled ? '1' : '0') + '_' + (m.hasManifest ? 'j' : 'n') + '_' +
-              this.modEntries.length.toString())
+              m.version + '_' + m.bytes.toString() + '_' + this.modEntries.length.toString())
           }
           .width('100%')
           .justifyContent(FlexAlign.Start)
@@ -2786,17 +2849,16 @@ struct Launcher {
           Column({ space: 2 }) {
             Text(this.statusTip.length > 0
               ? this.statusTip
-              : (isVersionReady(this.editVersionId) ? '准备就绪' : '请导入或一键安装游戏包'))
+              : (!this.downloadPermGranted
+                ? '需要授予下载目录权限'
+                : (isVersionReady(this.editVersionId) ? '准备就绪' : '请导入或一键安装游戏包')))
               .fontSize(12)
               .fontColor(this.theme.fg)
               .fontWeight(FontWeight.Medium)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            Text(channelLabel(this.settings.runtimeChannel) +
-              (this.channelInstalled(this.settings.runtimeChannel)
-                ? ''
-                : (this.channelDownloaded(this.settings.runtimeChannel) ? '（待安装）' : '（未安装）')) +
+            Text((this.isCoreclrInstalled() ? 'CoreCLR (ZIP)' : 'CoreCLR（未安装）') +
               ' · ' +
               (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '未选择游戏包') +
               ' · ' + this.windowModeLabel(this.editWindowMode) +
@@ -2954,23 +3016,33 @@ struct Launcher {
               .fontSize(18)
               .fontColor(this.theme.fg)
               .fontWeight(FontWeight.Medium)
-            Text('从 ' + DEFAULT_GITHUB_REPO + ' Releases 获取运行时 HAP 与 Diet 精简包')
+            Text('下载并自动部署 3.0 CoreCLR ZIP 运行时与 Diet 精简游戏包')
               .fontSize(12)
               .fontColor(this.theme.fgSub)
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
 
-          if (!this.ocRunning) {
-            Button('×', { type: ButtonType.Normal })
-              .width(30)
-              .height(30)
-              .borderRadius(this.radius.btn)
-              .fontSize(16)
-              .fontColor(this.theme.fgSub)
-              .backgroundColor(this.theme.btnSec)
-              .onClick(() => { this.showOneClick = false; })
+          Row({ space: 8 }) {
+            QuarkBackupButton({
+              theme: this.theme,
+              radius: this.radius,
+              btnHeight: 30,
+              onOpen: () => { this.showQuarkBackup = true; }
+            })
+
+            if (!this.ocRunning) {
+              Button('×', { type: ButtonType.Normal })
+                .width(30)
+                .height(30)
+                .borderRadius(this.radius.btn)
+                .fontSize(16)
+                .fontColor(this.theme.fgSub)
+                .backgroundColor(this.theme.btnSec)
+                .onClick(() => { this.showOneClick = false; })
+            }
           }
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
 
@@ -2996,83 +3068,49 @@ struct Launcher {
         .borderRadius(this.radius.item)
         .backgroundColor(this.theme.bgInput)
 
-        if (this.ocSourceMode === 'custom') {
-          Column({ space: 8 }) {
-            TextInput({
-              text: this.ocCustomRuntimeUrl,
-              placeholder: '运行时 HAP 链接（…/hsl-runtime-aot-unsigned.hap 或 .zip）'
-            })
-              .height(36)
-              .fontSize(12)
-              .fontColor(this.theme.fg)
-              .placeholderColor(this.theme.dim)
-              .backgroundColor(this.theme.bgInput)
-              .borderRadius(this.radius.input)
-              .enabled(!this.ocRunning)
-              .onChange((v: string) => { this.ocCustomRuntimeUrl = v; })
-
-            TextInput({
-              text: this.ocCustomDietUrl,
-              placeholder: 'Diet 包链接（…/SlayTheSpire2.diet.zip 或 .pck）'
-            })
-              .height(36)
-              .fontSize(12)
-              .fontColor(this.theme.fg)
-              .placeholderColor(this.theme.dim)
-              .backgroundColor(this.theme.bgInput)
-              .borderRadius(this.radius.input)
-              .enabled(!this.ocRunning)
-              .onChange((v: string) => { this.ocCustomDietUrl = v; })
-          }
-          .width('100%')
-        }
-
-        // Which runtime HAP to fetch. Only CoreCLR hosts .NET, so the choice is
-        // really "stable/resource mods" vs "DLL mods".
-        if (this.ocInstallRuntime) {
-          Column({ space: 6 }) {
-            Text('运行时频道')
+        Column({ space: 4 }) {
+          Row() {
+            Text('下载源 / 自定义镜像 URL')
               .fontSize(11)
               .fontColor(this.theme.dim)
-              .width('100%')
-            Row({ space: 6 }) {
-              ForEach(RUNTIME_CHANNEL_OPTIONS, (opt: SegmentedOption) => {
-                Button(opt.label, { type: ButtonType.Normal })
-                  .height(30)
-                  .borderRadius(this.radius.btn)
-                  .fontSize(12)
-                  .layoutWeight(1)
-                  .backgroundColor(this.ocRuntimeChannel === opt.id ? this.theme.accentSoft : Color.Transparent)
-                  .fontColor(this.ocRuntimeChannel === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
-                  .enabled(!this.ocRunning)
-                  .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-                  .onClick(() => { this.setOneClickChannel(opt.id); })
-              }, (opt: SegmentedOption) => opt.id)
+              .layoutWeight(1)
+            if (this.ocMirrorUrl.length > 0 && !this.ocRunning) {
+              Text('清空')
+                .fontSize(11)
+                .fontColor(this.theme.accent)
+                .onClick(() => {
+                  this.ocMirrorUrl = '';
+                  this.saveOneClickPrefs();
+                })
             }
-            .width('100%')
-            .padding(3)
-            .borderRadius(this.radius.item)
+          }.width('100%')
+
+          TextInput({
+            text: this.ocMirrorUrl,
+            placeholder: '可选镜像基址或 release.json（如 http://192.168.31.10:8765/）'
+          })
+            .height(36)
+            .padding({ left: 10, right: 10, top: 0, bottom: 0 })
+            .fontSize(12)
+            .fontColor(this.theme.fg)
+            .placeholderColor(this.theme.dim)
             .backgroundColor(this.theme.bgInput)
-            Text(this.ocRuntimeChannel === 'coreclr'
-              ? '测试版（CoreCLR）：支持 C# DLL Mod（Harmony / BaseLib / RitsuLib）'
-              : '稳定版（AOT）：启动快，只支持资源 Mod，不支持 C# DLL Mod')
-              .fontSize(10)
-              .fontColor(this.theme.dim)
-              .width('100%')
-            Text('将下载 ' + defaultRuntimeAsset(this.ocRuntimeChannel))
-              .fontSize(10)
-              .fontColor(this.theme.dim)
-              .width('100%')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
+            .borderRadius(this.radius.input)
+            .enabled(!this.ocRunning)
+            .onChange((v: string) => {
+              this.ocMirrorUrl = v;
+              if (v.trim().length > 0 && this.ocSourceMode !== 'custom') {
+                this.ocSourceMode = 'custom';
+              }
+              this.saveOneClickPrefs();
+            })
         }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
 
         Column({ space: 8 }) {
           this.oneClickStepRow(
-            this.ocRuntimeChannel === 'coreclr' ? '运行时 HAP（测试版 CoreCLR）' : '运行时 HAP（稳定版 AOT）',
+            'CoreCLR 运行时（ZIP）',
             this.ocRuntimeNote,
             this.ocInstallRuntime,
             this.ocRuntimeStatus,
@@ -3184,10 +3222,48 @@ struct Launcher {
     .alignContent(Alignment.Center)
   }
 
+  @Builder
+  permissionBanner() {
+    Row({ space: 10 }) {
+      Column({ space: 2 }) {
+        Text('需要下载目录权限')
+          .fontSize(12)
+          .fontColor(this.theme.warn)
+          .fontWeight(FontWeight.Medium)
+        Text('授予 Download/HSL 读写权限后即可初始化配置、下载游戏包与导入 Mod')
+          .fontSize(10)
+          .fontColor(this.theme.fgSub)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Button('授予权限', { type: ButtonType.Normal })
+        .height(28)
+        .borderRadius(this.radius.btn)
+        .padding({ left: 12, right: 12 })
+        .fontSize(11)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.theme.accentText)
+        .backgroundColor(this.theme.accent)
+        .onClick(() => { this.requestPermFromUi(); })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+    .backgroundColor(this.theme.warnSoft)
+    .border({ width: { bottom: 1 }, color: this.theme.warn })
+    .alignItems(VerticalAlign.Center)
+  }
+
   build() {
     Stack() {
       Column() {
         this.topAppBar()
+
+        if (!this.downloadPermGranted) {
+          this.permissionBanner()
+        }
 
         Row({ space: 10 }) {
           this.packagesColumn()
@@ -3211,6 +3287,15 @@ struct Launcher {
 
       if (this.showOneClick) {
         this.oneClickModal()
+      }
+
+      if (this.showQuarkBackup) {
+        QuarkBackupModal({
+          theme: this.theme,
+          radius: this.radius,
+          animMs: this.animMs(180),
+          onClose: () => { this.showQuarkBackup = false; }
+        })
       }
     }
     .width('100%')

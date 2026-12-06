@@ -2,8 +2,10 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LanInbox } from '../common/LanInbox';
-import { storeInit } from '../common/Store';
-import { initStorage, requestDownloadPermission, ensureGameCache } from '../common/GameStorage';
+import {
+  storeInit, isDownloadPermissionGranted, ensureDownloadPermission
+} from '../common/Store';
+import { initStorage, ensureGameCache } from '../common/GameStorage';
 
 const DOMAIN: number = 0x3300;
 const TAG: string = 'HSLLauncher';
@@ -18,23 +20,15 @@ export default class EntryAbility extends UIAbility {
     }
     hilog.info(DOMAIN, TAG, 'launcher onCreate');
     // Public Download/HSL is the single data root (AMCL GameStorage pattern).
-    // Ask for the directory permission, then (re)initialise and start the inbox.
+    // Seed permission state before Launcher renders so it never writes before grant.
     initStorage(this.context);
     storeInit(this.context.filesDir, this.context.resourceManager);
+    AppStorage.setOrCreate<boolean>('hslDownloadPermGranted', isDownloadPermissionGranted());
     const initialMode: number = this.context.config.colorMode ?? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT;
     AppStorage.setOrCreate<number>('hslSystemColorMode', initialMode);
     AppStorage.setOrCreate<number>('hslStorageTick', 0);
     AppStorage.setOrCreate<number>('hslInboxTick', 0);
     AppStorage.setOrCreate<number>('hslThemeTick', 0);
-    requestDownloadPermission(this.context).then((ok: boolean) => {
-      initStorage(this.context);
-      storeInit(this.context.filesDir, this.context.resourceManager);
-      hilog.info(DOMAIN, TAG, 'storage public=%{public}s', ok ? 'yes' : 'no');
-      AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
-      ensureGameCache().then(() => {
-        AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
-      });
-    });
     // Debug-only runtime-pack inbox (TCP 48700).
     LanInbox.start();
   }
@@ -52,7 +46,20 @@ export default class EntryAbility extends UIAbility {
     windowStage.loadContent('pages/Launcher', (err) => {
       if (err.code) {
         hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
+        return;
       }
+      // Ask for READ_WRITE_DOWNLOAD_DIRECTORY only after the window is live so
+      // the system permission dialog renders cleanly on top.
+      ensureDownloadPermission(this.context, false).then((ok: boolean) => {
+        hilog.info(DOMAIN, TAG, 'storage public=%{public}s', ok ? 'yes' : 'no');
+        if (ok) {
+          ensureGameCache().then((cached: boolean) => {
+            if (cached) {
+              AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+            }
+          });
+        }
+      });
     });
   }
 }
