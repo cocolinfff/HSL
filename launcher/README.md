@@ -12,7 +12,7 @@ can crash without taking the UI down.
 | ArkUI only | no Web component, no embedded browser engine: a few MB of UI code instead of a runtime |
 | `EntryAbility` + `GameAbility` in `:game` | engine memory, Vulkan driver and game heap live in the game process; the shell keeps a single ArkUI window |
 | JSON files, not a DB | instances/versions are a handful of records; a readable tree is easier to debug on device |
-| external game data | the HAP carries engine + (for now) AOT payload only — **no PCK**; game data is imported by the user |
+| external game data | the HAP carries `libentry.so` only — **no engine, no .NET, no PCK**; the runtime comes from the zip, game data is imported by the user |
 | stable `active/game.pck` link | `rawfile/_cl_` is read before the engine starts, so it points at a fixed path; the launcher re-points the symlink to the selected version |
 
 ## Data layout
@@ -62,25 +62,34 @@ stdout.log / stderr.log / crash.txt   evidence channels (native host)
 ## Build
 
 ```
-py -3 -I HSL/scripts/build_launcher.py                 # shell only (1.3 MB)
-py -3 -I HSL/scripts/build_launcher.py --with-devhost  # + temporary Godot dev-host HAP
+py -3 -I scripts/build_launcher.py                   # debug HAP, unsigned
+py -3 -I scripts/build_launcher.py --release --sign  # installable, HoKit-signed
 ```
 
-Output: `build/hsl/launcher/hsl-shell-unsigned.hap` (1.3 MB, ArkTS only).
-The 208 MB Godot host module is a development scaffold; it is not part of the
-product after the in-HAP loader can start the engine from a runtime pack.
+Output: `build/hsl/launcher/hsl-launcher[-release]-unsigned.hap`, and
+`…-unsigned-hokit-signed.hap` when `--sign` is used.
+Its `libs/` holds `libentry.so` and **nothing else**: `build_launcher.py` wipes
+`entry/libs/arm64-v8a/` before hvigor and then re-opens the HAP to prove it. The
+engine and the whole .NET payload are mapped out of `hsl-runtime-coreclr.zip` at
+runtime by `hsl_elf_loader.cpp`.
 
-## Runtime packs (data, not installed)
+## Runtime zip (data, not installed)
 
 ```
-py -3 -I HSL/scripts/build_runtime_pack.py --id sts2-dev
-# device: Runtime page -> import zip / URL, or the debug LAN inbox
-py -3 -I HSL/scripts/push_runtime.py --host <device-ip>     --file build/hsl/runtime-pack/runtime-sts2-dev.zip
+py -3 -I scripts/build_runtime_zip.py        # -> build/hsl/runtime-zip/hsl-runtime-coreclr.zip
+# device: Runtime page -> import zip, or push it to the debug LAN inbox
+py -3 -I scripts/push_runtime.py --host <device-ip> \
+    --file build/hsl/runtime-zip/hsl-runtime-coreclr.zip
 ```
 
-The shell verifies `runtime.json` (size + SHA-256 per file) and publishes to
-`<filesDir>/runtime/<id>/` atomically; `active.json` selects the pack. Debug
-inbox listens on TCP 48700 with a 1 MB-ack protocol and is UI-less by design.
+The zip holds `libs/` + `managed/` + `runtime_manifest.json` (per-file md5 + the
+engine md5). There is no runtime HAP and no `runtime.json` pack format any more:
+the shell verifies the archive, unpacks it into el2 once and maps every library
+with its own ELF loader.
+
+The debug inbox listens on TCP 48700 (1 MB-ack protocol) and is UI-less by
+design: a `*.pck` becomes the active game PCK, any other file is handed to the
+runtime-zip import path.
 
 ## Launch chain
 
@@ -105,13 +114,20 @@ inbox listens on TCP 48700 with a 1 MB-ack protocol and is UI-less by design.
 
 ## Sign & install
 
-Same HoKit chain as the rest of the project:
+Same HoKit chain as the rest of the project (`--bundle` must match the HAP:
+the profile is bundle-bound):
 
 ```
 set HOKIT_P12_PWD=...
-py -3 scripts/sign_hap_hokit.py --hap build/hsl/launcher/hsl-launcher-unsigned.hap \
-    --connect <device-ip>:40483
-py -3 -I scripts/run_device.py install --hap build/device/hsl-launcher-unsigned-hokit-signed.hap \
-    --connect <device-ip>:40483
-py -3 -I scripts/run_device.py launch --connect <device-ip>:40483
+py -3 scripts/sign_hap_hokit.py --hap build/hsl/launcher/hsl-launcher-release-unsigned.hap \
+    --bundle com.sts2ohos.hsl --connect <device-ip>:40483
+
+py -3 -I scripts/device.py --connect <device-ip>:40483     # prints target + udid
+hdc -t <target> file send build/hsl/launcher/hsl-launcher-release-unsigned-hokit-signed.hap /data/local/tmp/
+hdc -t <target> shell "bm install -r -g -p /data/local/tmp/hsl-launcher-release-unsigned-hokit-signed.hap"
+hdc -t <target> shell "aa start -b com.sts2ohos.hsl -a EntryAbility"
 ```
+
+`scripts/hsl_device_test.py` wraps the whole loop (install, launch, screenshots, log
+pull) if you would rather not type `hdc` by hand. Signing is `docs/building.md` §8,
+the pre-flight checks §9.

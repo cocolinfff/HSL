@@ -52,8 +52,8 @@
 #define LOG_DOMAIN 0x3200
 #define LOG_TAG "HstsHost"
 
-// Declared by hand like Hunciv does: the C++ header drags in ArkTS refcounted
-// types that do not belong in a libentry translation unit.
+// Declared by hand instead of including the header: it drags in ArkTS
+// refcounted types that do not belong in a libentry translation unit.
 extern "C" int OH_AbilityRuntime_ApplicationContextGetFilesDir(char *buf, int32_t cap, int32_t *written);
 
 namespace {

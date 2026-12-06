@@ -59,9 +59,10 @@ CoreCLR 运行时。**引擎身份不以本文为准**，每次运行看
 [psocache] CREATE compute:  1093 / 1102 / 1112 / 1138 / 1196 ms  →  2.5 / 2.9 / 3.4 / 4.9 / 5.0 ms
 ```
 
-**修法**（`engine/patches/particles_attractor_trim.py`）：两段加
-`#ifndef HSL_NO_ATTRACTORS/HSL_NO_COLLIDERS`，由 `ParticlesStorage` 构造时的 defines 注入，
-受项目设置 `rendering/particles/enable_3d_attractors_colliders`（默认 false）控制。
+**修法**（`engine/godot`：`servers/rendering/renderer_rd/shaders/particles.glsl` 两段加
+`#ifndef HSL_NO_ATTRACTORS/HSL_NO_COLLIDERS`，`…/storage_rd/particles_storage.cpp` 在构造
+shader 时注入 defines），受项目设置
+`rendering/particles/enable_3d_attractors_colliders`（默认 false）控制。
 
 **必须做在 ShaderRD 层**：按材质加 define 时自定义 `.gdshader` 粒子材质拿不到，实测仍是
 `PSC_PIPE … FULL` + 1.1 s。依据是离线扫整份 PCK：1424 个 `ParticleProcessMaterial` 里
@@ -187,12 +188,13 @@ pc in libgodot.so + 0x45849ac -> Callable::Callable(Callable const&)
 RD 的 RID owner / 依赖记账不是线程安全的。加锁解决不了（RD 的锁是私有的，粒度也不对），
 除非给 RD 加一条专门的"管线创建"线程安全入口。**结论：要么改 RD（上游级改动），要么别走。**
 
-### 4.6 turbulence 噪声改写 / `cheap_turbulence_noise`
+### 4.6 turbulence 噪声改写（未入引擎 fork）
 
 turbulence 有 291/1424 个材质在用，而所有 50 条慢管线的 shader 都含 turbulence。换成标量
 hash 值噪声（同 lattice/旋转/curl/值域）能到 0.53–0.62 s，但驱动这一项与指令数近似线性、
 砍不到毫秒级且会改外观；重命名 `noise/grad/...` 怀疑撞 GLSL 内建名 —— 无变化。
-`engine/patches/cheap_turbulence_noise.py` 保留为**默认关**的变体，由轻量档 opt-in。
+`engine/godot` 的粒子 shader 里保留为**默认关**的实验项（同一个 `particles.glsl` 里的
+标量 hash 噪声变体）；它没有进入发布用构建，只作为记录留在这里，由轻量档 opt-in。
 
 ### 4.7 其它已否决
 
@@ -235,7 +237,7 @@ hash 值噪声（同 lattice/旋转/curl/值域）能到 0.53–0.62 s，但驱�
 | `scripts/perf_tail.py <log> --percentile 1` | 最慢 1% 帧的逐帧归因（`dt / cpu / work / wait=`） | **判据以它为准** |
 | `scripts/perf_hitches.py` | 长帧/卡顿清单 | — |
 | `scripts/extract_warmup_plan.py` | 从日志与 PCK 生成预热清单 | — |
-| `engine/patches/pso_cache_probe.py` | `VkPipelineCache` 接受/拒绝原因 + 每条管线真实创建耗时（`[psocache]`） | `HSL_PSO_PROBE=1` 才做 FAIL_ON 探测；`CREATE >=5ms` 一直打印 |
+| `engine/godot`（`drivers/vulkan/rendering_device_driver_vulkan.cpp`） | `VkPipelineCache` 接受/拒绝原因 + 每条管线真实创建耗时（`[psocache]`） | `HSL_PSO_PROBE=1` 才做 FAIL_ON 探测；`CREATE >=5ms` 一直打印 |
 | `mods/hsl-perf-probe/` | C# 探针：帧间隔/GC/alloc/pause + Harmony 计时 + 一次性 VFX 实例化基准（`BENCH`） | `HSL_PERF_PROBE=0` 关闭；输出 `user://hsl_perf_probe.log` |
 | `mods/hsl-autoslay/` | 自动对局机器人（受控 A/B 的载荷发生器） | 存在 `user://hsl_autoslay.on` 才启用，内容即 seed（空 = 随机） |
 

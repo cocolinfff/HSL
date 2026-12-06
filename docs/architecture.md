@@ -18,9 +18,9 @@ HSL 3.0 是**一个 HAP + 一个 ZIP**：
                                               │ 解包一次
                       ┌───────────────────────▼─────────────────────────────┐
                       │ <filesDir>/runtimes/coreclr/                        │
-                      │   libs/      23 个原生库（strip 过的引擎/CoreCLR/    │
+                      │   libs/      24 个原生库（strip 过的引擎 + CoreCLR/   │
                       │              FMOD/Spine/libc++_shared/OpenSSL…）     │
-                      │   managed/   187 .dll + 4 .json（sts2.dll、BCL…）    │
+                      │   managed/   186 .dll + 4 .json（sts2.dll、BCL…）    │
                       │   runtime_manifest.json   引擎 md5 + 每文件 md5      │
                       │   .ready      size+mtime+条目数+引擎大小 戳记        │
                       └─────────────────────────────────────────────────────┘
@@ -95,12 +95,31 @@ HarmonyOS 内核在 `MAP_XPM` 里校验可执行页的代码签名：**只允许
 `dl_iterate_phdr` 会把匿名映射的镜像也报出来，并保留 `PT_GNU_EH_FRAME`，这样 libgcc 的
 unwinder 与 CoreCLR 自己的栈回溯器都能穿过匿名映射。
 
-### 2.5 代价
+### 2.5 为什么 `libgodot.so` 一个 `DT_NEEDED` 都没有
+
+引擎在 `platform/openharmony` 下把依赖全部编译进来（`use_static_cpp=no` 只影响
+`libc++_shared.so` 这一条，由 elf 加载器按 soname 显式解析），所以 `libs/libgodot.so` 的
+`PT_DYNAMIC` 里 **`DT_NEEDED` 条目数为 0**——它不是靠自己的依赖链
+去找 `libcoreclr.so` / `libc++_shared.so` / FMOD，而是靠 `libentry.so`（HAP 里唯一的原生库）
+建立的**全局符号作用域**：`hsl_elf_loader` 先映射 `libentry.so` 让系统把它的导出放进
+`RTLD_DEFAULT`，之后每个自加载对象的重定位都在"自加载对象 → `libentry.so` 导出 →
+`RTLD_DEFAULT` → 桩函数"这条层次里查找（§2.4）。
+
+实际后果有两个：
+
+- 换库顺序/漏库不会表现为 `DT_NEEDED` 报错，而是加载期的 "symbol not found"；
+  `scripts/check_runtime_pack.py` 因此显式核对 `libs/` 的条目集合；
+- 任何**真的**带 `DT_NEEDED` 的自加载对象（`libcoreclr.so` 带
+  `libgcc_s.so.1`/`libstdc++.so.6`/`libc.so`，FMOD 带 `libohaudio.so` 等）都必须由加载器的
+  `DT_NEEDED` 递归逻辑先解析掉，并且名字不能是 musl 的
+  `libc.musl-aarch64.so.1`（`stage_dotnet.py` 原地改写）。
+
+### 2.6 代价
 
 - 每次启动：`libs/` 全量映射 + 重定位 **约 212 ms**；`.ready` 命中时解包 0 ms。
 - 稳态：**~0%** 开销（所有调用点都是正常间接调用，没有解释层）。
 - 只在 `HSL_ELF_LOADER=1` 时引擎侧才把 `OS_Unix::open_dynamic_library` 等改走
-  `hsl_elf_*`（`engine/patches/elf_loader.py`）；3.0 由 `hsl_runtime.cpp` 无条件设置。
+  `hsl_elf_*`（`engine/godot` 的 `drivers/unix/os_unix.cpp`）；3.0 由 `hsl_runtime.cpp` 无条件设置。
 
 ## 3. `audio_cfi_shim`：OHAudio 回调不能落在匿名映射里
 
@@ -203,10 +222,10 @@ files/
 ## 7. `HSL_GameThread`：8 MB 专用游戏线程
 
 ArkUI 的 `OS_VSyncThread` 栈太小，CoreCLR 在 FMOD/Spine 就绪后的 `alloca` 会踩 guard page
-（`SIGSEGV ... addr == sp`，`libcoreclr+0x63077c`）。`engine/patches/hsl_ohos_runtime.py` 把
-整个 `main_loop_iterate`/`godot_step` 搬到一条 8 MB 栈的线程
-（`pthread_setname_np("HSL_GameThread")`），ArkUI 线程只投递窗口与输入事件。这是 CoreCLR
-能跑长局的必要条件，排查时用
+（`SIGSEGV ... addr == sp`，`libcoreclr+0x63077c`）。引擎 fork（`engine/godot` →
+`platform/openharmony/os_openharmory.cpp`）把整个 `main_loop_iterate`/`godot_step` 搬到一条
+8 MB 栈的线程（`pthread_setname_np("HSL_GameThread")`），ArkUI 线程只投递窗口与输入事件。
+这是 CoreCLR 能跑长局的必要条件，排查时用
 
 ```bash
 hdc shell "ps -T -p $(pidof com.sts2ohos.hsl)"
@@ -222,8 +241,9 @@ hdc shell "ps -T -p $(pidof com.sts2ohos.hsl)"
 | Alpine crossrootfs | `libstdc++.so.6`、`libgcc_s.so.1`、`libcrypto.so.3`、`libssl.so.3` |
 
 四者在 `scripts/stage_dotnet.py` 里合成一个自包含目录（`fix_deps.py` 之后改写 deps），再由
-`build_runtime_hap.py --channel coreclr` 打成一个**内部载荷载体 HAP**——它只是
-`build_runtime_zip.py` 的输入（`unpack_hap()`），**从不发布**。详见 `building.md`。
+`scripts/build_runtime_zip.py` **直接拼装**成 `libs/` + `managed/`：引擎 `.so` 加
+`build/hap-payload` 的 FMOD/Spine/GDExtensions，加上 `build/hsl/dotnet` 的全部原生库与托管
+程序集，以及 SDK 的 `libc++_shared.so`。**没有中间载荷 HAP**。详见 `building.md`。
 
 ## 9. 与 2.x 的差异
 

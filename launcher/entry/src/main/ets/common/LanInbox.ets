@@ -1,7 +1,7 @@
 import { socket } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { runtimeDir, installRuntimeZip } from './Runtime';
+import { installRuntimeZip, RuntimeImportResult } from './Runtimes';
 import { mkdirp, versionDir, activeDir, activePck, sandboxRoot, saveInstance, fileSizeNative, listVersions, publicVersionPck, InstanceMeta, VersionMeta } from './Store';
 
 // Debug-only LAN inbox. The shell listens on TCP 48700 and accepts one
@@ -56,6 +56,30 @@ function writeBytes(s: Session, data: Uint8Array): void {
   }
 }
 
+async function installLanRuntime(path: string, name: string): Promise<void> {
+  try {
+    const r: RuntimeImportResult = await installRuntimeZip(
+      undefined,
+      path,
+      undefined,
+      (msg: string) => {
+        hilog.info(DOMAIN, TAG, '%{public}s', msg);
+      }
+    );
+    hilog.info(DOMAIN, TAG, 'install %{public}s: %{public}s', r.ok ? 'ok' : 'FAILED', r.message);
+    notifyUi(r.ok ? ('LAN 已安装运行时 ' + name) : ('LAN 安装失败: ' + r.message));
+  } catch (e) {
+    const errMsg: string = e instanceof Error ? e.message : JSON.stringify(e);
+    hilog.error(DOMAIN, TAG, 'install failed: %{public}s', errMsg);
+    notifyUi('LAN 安装失败: ' + errMsg);
+  } finally {
+    try {
+      fs.unlinkSync(path);
+    } catch (e) {
+    }
+  }
+}
+
 function finish(s: Session): void {
   if (s.conn !== undefined) {
     s.conn.send({ data: 'D' }).catch(() => { });
@@ -73,16 +97,7 @@ function finish(s: Session): void {
     return;
   }
   hilog.info(DOMAIN, TAG, 'received %{public}s (%{public}d bytes), installing', s.name, s.got);
-  installRuntimeZip(path, 'lan', (msg: string) => {
-    hilog.info(DOMAIN, TAG, '%{public}s', msg);
-  }).then((r) => {
-    hilog.info(DOMAIN, TAG, 'install %{public}s: %{public}s', r.ok ? 'ok' : 'FAILED', r.message);
-    notifyUi(r.ok ? ('LAN 已安装运行时 ' + s.name) : ('LAN 安装失败: ' + r.message));
-    try {
-      fs.unlinkSync(path);
-    } catch (e) {
-    }
-  });
+  installLanRuntime(path, s.name);
 }
 
 function publishPck(path: string, name: string): void {

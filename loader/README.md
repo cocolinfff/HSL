@@ -48,13 +48,19 @@ versionCode climbs above the installed one, so `install -r` upgrades in place:
 ```
 set HOKIT_P12_PWD=...            # HoKit keystore password (never committed)
 py -3 scripts/sign_hap_hokit.py --hap build/hsl/probe/hsl-probe-unsigned.hap \
-    --connect <device-ip>:40483
-py -3 -I scripts/run_device.py install --hap build/device/hsl-probe-unsigned-hokit-signed.hap \
-    --connect <device-ip>:40483
-py -3 -I scripts/run_device.py logs  --connect <device-ip>:40483
-py -3 -I scripts/run_device.py launch --connect <device-ip>:40483
-py -3 -I scripts/run_device.py pull   --connect <device-ip>:40483
+    --bundle com.sts2ohos.hslprobe --connect <device-ip>:40483
+
+py -3 -I scripts/device.py --connect <device-ip>:40483     # prints target + udid
+hdc -t <target> file send build/hsl/probe/hsl-probe-unsigned-hokit-signed.hap /data/local/tmp/
+hdc -t <target> shell "bm install -r -g -p /data/local/tmp/hsl-probe-unsigned-hokit-signed.hap"
+hdc -t <target> shell "aa start -b com.sts2ohos.hslprobe -a EntryAbility"
+hdc -t <target> hilog | grep -i hslprobe              # live log
+hdc -t <target> file recv <device path>/stderr.log .
 ```
+
+`scripts/build_probe.py` prints the HAP it produced. `scripts/device.py` is the
+single place the `hdc` binary is resolved (`HDC` in `hsl.env`, default
+`<OHOS_SDK>/toolchains/hdc`).
 
 ## Reading the result
 

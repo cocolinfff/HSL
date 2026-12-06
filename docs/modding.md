@@ -4,7 +4,7 @@
 
 | 类型 | 形态 | 加载者 |
 |---|---|---|
-| 资源 mod | `.pck`（+ 可选 autoload 脚本） | HSL 引擎补丁（`engine/patches/mod_loader.py`） |
+| 资源 mod | `.pck`（+ 可选 autoload 脚本） | HSL 引擎 fork（`engine/godot` 的 `HSL_MODS_DIR` 挂载） |
 | C# / Harmony mod | `.dll` + `.json` 清单（可带 `.pck`） | 游戏自己的 `ModManager`（CoreCLR + JIT + Harmony） |
 
 判定依据是清单里的 `has_dll`。启动器会在列表里标出类型（`资源` / `脚本` / `目录` / `DLL`），
@@ -36,7 +36,7 @@ Download/HSL/instances/<id>/
 
 ## 2. 引擎侧契约（资源 mod）
 
-在 `Main::start()` 实例化 autoload 之前，`mod_loader.py` 会：
+在 `Main::start()` 实例化 autoload 之前，引擎 fork（`engine/godot` 的 `main/main.cpp`）会：
 
 1. 读 `HSL_MODS_DIR`（回退 `HSTS_FILES_DIR/mods`、`user://mods`…）；
 2. 对每个 `*.pck` 调 `ProjectSettings::load_resource_pack(pck, true, 0)`；
@@ -73,7 +73,7 @@ pack 只带 remap 边车就能把已有资源重定向到新的 `.scn`/`.ctex`�
 
 | mod pack 里的文件 | 影响 |
 |---|---|
-| `.godot/global_script_class_cache.cfg` | 会**覆盖**基础全局类表（实测 72 → 0）。`mod_loader.py` 挂载前快照、挂载后 `restore_global_class_list()` |
+| `.godot/global_script_class_cache.cfg` | 会**覆盖**基础全局类表（实测 72 → 0）。引擎侧挂载前快照、挂载后 `restore_global_class_list()` |
 | `.godot/uid_cache.bin` | 无害：`load_from_cache(false)` 是合并语义 |
 | `project.binary` / `project.godot` | 惰性：`_load_resource_pack()` 不会重读项目设置 |
 

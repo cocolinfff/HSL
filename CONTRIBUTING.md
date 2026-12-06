@@ -1,8 +1,8 @@
 # Contributing to HSL
 
 HSL 把《杀戮尖塔 2》搬到 HarmonyOS PC：启动器（ArkTS）、运行时宿主、ELF/CoreCLR loader、
-一组 Godot 引擎补丁与构建脚本。**仓库不含游戏数据、引擎二进制或签名材料**，所有产物都在
-本地 `build/` 里生成。
+一份 OpenHarmony 引擎 fork（子模块 `engine/godot`）与构建脚本。**仓库不含游戏数据、引擎
+二进制或签名材料**，所有产物都在本地 `build/` 里生成。
 
 在动代码之前请先读 `README.md` 的「架构」和「合法边界」两节 —— 不要提交游戏文件、
 FMOD/Spine 二进制、`.p12/.p7b/.cer`、设备 IP 或 UDID。
@@ -12,21 +12,38 @@ FMOD/Spine 二进制、`.p12/.p7b/.cer`、设备 IP 或 UDID。
 ## 1. 环境准备
 
 ```bash
-cp hsl.env.example hsl.env       # SDK / JDK / 游戏目录 / 设备地址
-py -3 scripts/bootstrap_host.py --from <已有 hvigor 工程>
-py -3 -m py_compile engine/patches/*.py scripts/patch_engine.py
+cp hsl.env.example hsl.env       # OHOS_SDK / DEVECO_SDK_HOME / STS2_DIR …（docs/building.md §1）
+git submodule update --init --depth 1 engine/godot    # 引擎源码，约 319 MB
+py -3 -I scripts/bootstrap_host.py --from <已有 hvigor 工程>   # 或 cd host-template && <DevEco>/tools/node/npm.cmd install
+py -3 -I scripts/fetch_runtime.py                     # .NET 9.0.17 linux-musl-arm64 pack
+py -3 -I -m py_compile scripts/*.py
 ```
 
-引擎补丁是**幂等**的：任何 `engine/patches/*.py` 都必须满足
+每个外部输入都必须有一个 `hsl.env` 变量名（`scripts/_hsl_env.py` 里集中解析），新增依赖
+时同时更新 `hsl.env.example` 与 `docs/building.md` §1 的总表。
 
-- 已有标记 → 直接跳过（`print("already patched")`，退出码 0）；
-- 锚点必须唯一（`count == 1`），找不到就**大声失败**，绝不“尽力而为”；
-- 不依赖行号，不重排文件。
+## 1.1 引擎改动怎么提
 
-改完引擎补丁请跑一遍：
+OpenHarmony 平台层与所有 HSL 钩子都在子模块 `engine/godot` 里（fork
+`cocolinfff/godot-hsl-ohos`，分支 `hsl-4.5.1-ohos`，基于上游 `4.5.1-stable`）。
+**构建时不再对引擎源码打补丁**，所以引擎改动走两条路：
+
+| 想改什么 | 提到哪 |
+|---|---|
+| 引擎 / OHOS 平台层 / HSL 钩子 | `cocolinfff/godot-hsl-ohos` 的 `hsl-4.5.1-ohos` 分支，然后在本仓库推进子模块指针 |
+| 构建、打包、诊断 | 本仓库 `scripts/` |
+
+引擎侧改动必须满足：
+
+- 在 `engine/godot` 里是**真实 commit**，不提未提交的工作区改动（`engine_sync.py` 会拒绝）；
+- 不依赖本机路径，不改写与本次目标无关的文件；
+- 提完子模块指针后，`py -3 -I scripts/engine_sync.py` 必须仍旧 `in sync`。
+
+改完引擎请跑一遍：
 
 ```bash
-HSL_ENGINE_SRC=<engine-src> py -3 scripts/patch_engine.py   # 第二次必须 0 patches applied
+py -3 -I scripts/engine_sync.py                 # 干净 clone：子模块工作区无源码改动
+py -3 -I scripts/engine_sync.py --engine <独立构建树>   # 两棵树逐字节比对
 ```
 
 ## 2. Mod 兼容性指南
@@ -35,7 +52,7 @@ HSL_ENGINE_SRC=<engine-src> py -3 scripts/patch_engine.py   # 第二次必须 0 
 
 | 类型 | 形态 | 加载者 | 备注 |
 |---|---|---|---|
-| PCK mod | `<Mod>/*.pck`（可选 `*.json` 清单） | HSL 引擎（`engine/patches/mod_loader.py`） | 资源覆盖 / 新场景；挂载前后保护 `global_script_class_cache` |
+| PCK mod | `<Mod>/*.pck`（可选 `*.json` 清单） | HSL 引擎（`engine/godot` 里的 `HSL_MODS_DIR` 挂载） | 资源覆盖 / 新场景；挂载前后保护 `global_script_class_cache` |
 | DLL mod | `<Mod>/*.json` 清单 + `*.dll` | 游戏自己的 `ModManager`（需 CoreCLR 运行时） | C# / Harmony 补丁；AnyCPU IL 可直接跑 |
 
 目录结构（**必须保持相对路径**，不要用 `hdc file send` 逐文件推平）：
@@ -73,7 +90,7 @@ hdc shell "rm -rf <instance>/mods/<Mod>; mkdir -p <instance>/mods/<Mod>; tar -xm
 | `x64-r2r` | `0x8664` 且非 ILONLY | ❌ 只能改用 arm64 R2R 构建 |
 
 `stage_dotnet.py` 会自动完成 `x64-il` 的重标记；`check_runtime_pack.py` 会把残留的
-`x64-il` 判为 fatal，所以**不要手工往 HAP 里塞 DLL**。
+`x64-il` 判为 fatal，所以**不要手工往运行时 zip 里塞 DLL**。
 
 ### 2.3 `ModManager` 怎么找 mod
 
@@ -85,8 +102,8 @@ HSL 只负责把目录挂进沙箱可读路径并把实例 `release_info.json` �
 ## 3. 工具
 
 ```bash
-# HAP 上机前的唯一闸门：必须 0 problems
-py -3 -I scripts/check_runtime_pack.py --hap <hap> --channel coreclr --allow-unversioned-coreclr
+# 发布产物上机前的唯一闸门：必须 0 problems
+py -3 -I scripts/check_runtime_pack.py --runtime-zip build/release/<label>/hsl-runtime-coreclr.zip --allow-unversioned-coreclr
 
 # PCK 瘦身（丢 CJK 字库/无关资源，保留 eng+zhs）与 mod 体检
 py -3 -I scripts/pck_diet.py --pck "<Steam>/SlayTheSpire2.pck"
@@ -104,9 +121,9 @@ py -3 -I scripts/fix_deps.py
 
 提交前请自检：
 
-- [ ] `py -3 -m py_compile engine/patches/*.py scripts/*.py`
-- [ ] `HSL_ENGINE_SRC=… py -3 scripts/patch_engine.py` 幂等（第二次 0 applied）
-- [ ] `check_runtime_pack.py` 0 problems
+- [ ] `py -3 -I -m py_compile scripts/*.py`
+- [ ] `py -3 -I scripts/engine_sync.py` — `in sync`（子模块工作区无源码改动）
+- [ ] `check_runtime_pack.py --runtime-zip` 0 problems
 - [ ] 没有提交游戏数据 / 二进制 / 证书 / 私钥 / 设备地址 / UDID
 - [ ] 新增第三方组件已写进 `THIRD_PARTY_NOTICES.md`
 
@@ -131,8 +148,11 @@ HarmonyOS 版本：     （设置 → 关于本机）
 ## 5. 代码风格
 
 - Python：3.11+，`from __future__ import annotations`，纯标准库；路径一律走
-  `scripts/_hsl_env.py` / `_hslbin.py` 的入口，不要硬编码本机绝对路径。
-- C++ 补丁：注释要写**为什么**（OS 限制 / ABI 细节 / 崩溃现场），不要只写“fix”。
+  `scripts/_hsl_env.py` / `_hslbin.py` 的入口，不要硬编码本机绝对路径（引擎路径用
+  `env.ENGINE_REPO` / `env.ENGINE_SRC`）。未配置的输入要报**变量名 + 去哪一节看**，
+  不要静默猜一个默认目录。
+- `local.properties`、`node_modules`、`bin/`、`obj/` 一律不入库（都由脚本生成）。
+- C++（引擎侧）：注释要写**为什么**（OS 限制 / ABI 细节 / 崩溃现场），不要只写“fix”。
 - 提交信息用一句话说明行为变化；涉及设备验证的请写清机型、运行时版本与验证结果。
 
 ## 6. 许可

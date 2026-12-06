@@ -306,7 +306,7 @@ func _vanilla_dir_map() -> Dictionary:
 
 func _detect_mod_roots() -> Array:
 	# A Mod .pck mounts its files under its own res:// root (see
-	# engine/patches/mod_loader.py + scripts/build_mod_pck.py -> res://mods/<id>/).
+	# engine/godot (cocolinfff/godot-hsl-ohos) + scripts/build_mod_pck.py -> res://mods/<id>/).
 	# Anything top-level that vanilla does not ship is a Mod root.
 	var out: Array = []
 	var da := DirAccess.open("res://")

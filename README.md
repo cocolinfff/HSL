@@ -128,7 +128,7 @@
 | [RELEASE.md](RELEASE.md) | HSL 3.1.0 发布说明、资产清单与升级注意事项 |
 | [docs/README.md](docs/README.md) | 文档索引与常见问题速查 |
 | [docs/architecture.md](docs/architecture.md) | 单 HAP + `:game` 进程、`hsl_elf_loader`、`audio_cfi_shim` 与目录布局 |
-| [docs/building.md](docs/building.md) | 构建运行时 ZIP / HAP / 发布包、引擎同步与签名 |
+| [docs/building.md](docs/building.md) | 构建运行时 ZIP / HAP / 发布包、引擎子模块与同步、签名 |
 | [docs/performance.md](docs/performance.md) | 已验证收益与已回退方案记录 |
 | [docs/measurement.md](docs/measurement.md) | `scripts/hsl_device_test.py` 测点契约与 A/B 纪律 |
 | [docs/modding.md](docs/modding.md) | PCK 与原版模组加载机制、导入规则与 ARM64 兼容层 |
@@ -152,5 +152,5 @@
 
 ## 版权声明与协议
 
-- **合法边界**：本仓库仅含开源启动器、运行时宿主、引擎补丁与构建脚本，**不包含《杀戮尖塔 2》版权文件、美术/音频素材或 FMOD / Spine 商业二进制**。请支持 Mega Crit 正版。
+- **合法边界**：本仓库仅含开源启动器、运行时宿主、OpenHarmony 引擎 fork（子模块 `engine/godot`）与构建脚本，**不包含《杀戮尖塔 2》版权文件、美术/音频素材或 FMOD / Spine 商业二进制**。请支持 Mega Crit 正版。
 - **开源协议**：基于 [MIT License](LICENSE) 开源。
