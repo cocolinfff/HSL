@@ -1,35 +1,40 @@
 # HSL 文档索引
 
-HSL 把《杀戮尖塔 2》跑在 HarmonyOS PC 上：一个 ArkTS 启动器 HAP + 可安装的运行时 HAP
-（AOT 稳定版 / CoreCLR 测试版），游戏 PCK 原样零拷贝使用。
+HSL 把《杀戮尖塔 2》跑在 HarmonyOS PC 上：**一个启动器 HAP + 一个运行时 ZIP**。
+`libs/` 里只有 `libentry.so`，引擎与 .NET 载荷以 `hsl-runtime-coreclr.zip` 的形式解包到
+应用沙箱，再由进程内 ELF 加载器映射。
 
-文档按主题划分，只描述**当前**实现；迁移过程中的调研与交接记录已删除（历史见 git log）。
+文档只描述**当前（3.0）实现**。调研、状态快照与一次性分析记录已删除（历史见 git log）。
 
 | 文档 | 内容 |
 |---|---|
-| [`architecture.md`](architecture.md) | 方案 2 架构：三层 HAP、Want Protocol、零拷贝 PCK、`libs/arm64` dlopen 边界、`HSL_GameThread` |
-| [`building.md`](building.md) | 从零构建：引擎 / AOT 载荷 / patched CoreCLR 交叉编译 / 载荷整形 / HAP 打包与 HOKIT 签名 |
-| [`modding.md`](modding.md) | mod 的两种类型、`ModManager` 发现规则、智能导入、CoreCLR/Harmony ARM64 兼容层、已验证 mod |
-| [`multiplayer.md`](multiplayer.md) | 局域网与 `HstsRelay` 中转联机、`--force-steam=off`、`release_info.json`、双端 mod 一致性 |
-| [`ohos-quirks.md`](ohos-quirks.md) | HarmonyOS PC 平台坑与排错：dlopen 命名空间、≥1 GiB、路径、seccomp、CFI、错误码 |
+| [`architecture.md`](architecture.md) | 单 HAP + `:game` 进程、`hsl_elf_loader`、`audio_cfi_shim`、运行时解包与 `.ready`、`Download/HSL` 布局 |
+| [`building.md`](building.md) | 构建 `hsl-runtime-coreclr.zip`、启动器 HAP、发布包；引擎同步、载荷整形、签名与安装 |
+| [`performance.md`](performance.md) | 已验证的收益、被否决/回退的方案与原因（防止重复踩坑） |
+| [`measurement.md`](measurement.md) | `scripts/hsl_device_test.py` 的测点契约、正确性闸门、`schema: 2` 报告字段与 A/B 纪律 |
+| [`modding.md`](modding.md) | 资源 mod 与 C# Harmony mod 的加载机制、智能导入、ARM64 兼容层 |
+| [`multiplayer.md`](multiplayer.md) | 局域网直连、`HstsRelay` 中转、`release_info.json` 与双端 mod 一致性 |
+| [`ohos-quirks.md`](ohos-quirks.md) | HarmonyOS 平台坑与排错：`MAP_XPM`、CFI shadow、权限时序、错误码 |
 
 仓库其它文档：
 
 | 文件 | 内容 |
 |---|---|
-| [`../README.md`](../README.md) | 项目概览、能力矩阵、快速上手、合法边界 |
-| [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | 贡献流程、代码风格、提单要求 |
+| [`../README.md`](../README.md) | 项目概览、快速上手、合法边界 |
+| [`../RELEASE.md`](../RELEASE.md) | HSL 3.0 发布说明、资产清单与升级注意事项 |
+| [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | 贡献流程、mod 兼容性、提 issue 要求 |
 | [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) | 第三方组件与许可 |
-| [`../loader/coreclr/README.md`](../loader/coreclr/README.md) | CoreCLR 补丁的逐 hunk 说明与产物校验值 |
-| [`../launcher/README.md`](../launcher/README.md) | 启动器模块结构 |
 
 ## 常见问题速查
 
 | 现象 | 先看 |
 |---|---|
-| 装完没有引擎 / 点启动没反应 | `architecture.md` → 运行时频道与安装；`ohos-quirks.md` → `bm install` |
-| 游戏说“游戏本体缺失” | `ohos-quirks.md` → 公共 Download 与 ≥1 GiB 限制 |
-| mod 放进去没反应 | `modding.md` → 兼容性矩阵与 `mods_enabled` 门控 |
-| DLL mod 不生效 | `modding.md` → CoreCLR 频道与 Harmony 兼容层 |
-| 联机加入失败 | `multiplayer.md` → 端口、`mpHost`、双端 mod 一致性 |
-| CoreCLR 相关崩溃 / 错误码 | `ohos-quirks.md` → 错误码表；`building.md` → patched CoreCLR |
+| 装完启动器，点启动没反应 / 提示未安装运行时 | `architecture.md` §3（运行时目录与 `.ready`）、`ohos-quirks.md` §6（解包与权限） |
+| 游戏说"游戏本体缺失" | `ohos-quirks.md` §5.1（ArkTS `fs` 看不到 ≥1 GiB 文件，必须走原生 `stat`） |
+| 崩溃在 `__cfi_slowpath` / `OS_AudioWriteCB` | `ohos-quirks.md` §3、`architecture.md` §2.3（`audio_cfi_shim`） |
+| `dlopen` 返回 `No such file or directory` | `ohos-quirks.md` §1（`MAP_XPM` 只认 HAP `libs/`） |
+| mod 放进去没反应 | `modding.md` §3（`ModManager` 门控）与 §4（导入规则） |
+| DLL mod 不生效 | `modding.md` §5（兼容层与 `0Harmony` 补丁） |
+| 联机加入失败 / `ModMismatch` | `multiplayer.md` §1、§4 |
+| 数字对不上 / 不知道该信哪次测量 | `measurement.md` §1（闸门）与 §5（报告字段） |
+| 想再"优化"一遍已知无效的方向 | `performance.md` §4（已否决清单） |

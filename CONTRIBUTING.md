@@ -77,7 +77,7 @@ hdc shell "rm -rf <instance>/mods/<Mod>; mkdir -p <instance>/mods/<Mod>; tar -xm
 
 ### 2.3 `ModManager` 怎么找 mod
 
-CoreCLR 频道下由游戏自己扫描 `<instance>/mods/`：每个子目录里的 `*.json` 清单被读取
+运行时由游戏自己扫描 `<instance>/mods/`：每个子目录里的 `*.json` 清单被读取
 （`Found mod manifest file …`），然后按依赖顺序初始化（`Finished mod initialization for 'X'`）。
 HSL 只负责把目录挂进沙箱可读路径并把实例 `release_info.json` 放在实例根目录，
 让版本兼容检查有据可依。
@@ -115,7 +115,7 @@ Issue 模板请附：
 ```
 设备型号：           （例如 MateBook Pro S / MOR-M1）
 HarmonyOS 版本：     （设置 → 关于本机）
-运行时频道：         coreclr / aot，以及 HAP versionCode
+运行时：             coreclr（3.0 唯一频道），HAP versionCode
 复现步骤：           1) … 2) …
 预期 / 实际：
 实例 mod 列表：       mods/ 下的目录名与版本（不要贴路径里的用户名）
@@ -133,7 +133,7 @@ HarmonyOS 版本：     （设置 → 关于本机）
 - Python：3.11+，`from __future__ import annotations`，纯标准库；路径一律走
   `scripts/_hsl_env.py` / `_hslbin.py` 的入口，不要硬编码本机绝对路径。
 - C++ 补丁：注释要写**为什么**（OS 限制 / ABI 细节 / 崩溃现场），不要只写“fix”。
-- 提交信息用一句话说明行为变化；涉及设备验证的请写清机型、频道与验证结果。
+- 提交信息用一句话说明行为变化；涉及设备验证的请写清机型、运行时版本与验证结果。
 
 ## 6. 许可
 
