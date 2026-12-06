@@ -1,8 +1,0 @@
-{
-  "modelVersion": "6.0.1",
-  "name": "hsl-launcher",
-  "version": "1.0.0",
-  "description": "HSL launcher shell (ArkTS only, no webview)",
-  "dependencies": {},
-  "devDependencies": {}
-}

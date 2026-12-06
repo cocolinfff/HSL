@@ -1,0 +1,5 @@
+[submodule "engine/godot"]
+	path = engine/godot
+	url = https://github.com/cocolinfff/godot-hsl-ohos.git
+	branch = hsl-4.5.1-ohos
+	shallow = true
