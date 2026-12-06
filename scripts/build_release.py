@@ -128,9 +128,9 @@ def check_repos(allow_dirty: bool) -> dict:
             "dirty": bool(dirty),
         }
         if dirty and not allow_dirty:
-            die(f"{name} worktree is dirty ({repo}): {' '.join(paths[:5])}
-"
-                "   commit it or pass --allow-dirty")
+            listing = " ".join(paths[:5])
+            die(f"{name} worktree is dirty ({repo}): {listing} "
+                "-- commit it or pass --allow-dirty")
 
     check = subprocess.run([sys.executable, "-I", str(env.HSL / "scripts" / "engine_sync.py"), "--quiet"],
                            capture_output=True, text=True)
