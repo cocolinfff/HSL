@@ -1088,8 +1088,13 @@ struct Launcher {
           break;
         }
       }
-      // The pass flushes the pipeline cache and then kills its own process.
-      await new Promise<void>((resolve) => setTimeout(() => resolve(), 32000));
+      // The pass flushes the pipeline cache and then kills its own process. The
+      // stamp now appears only AFTER that save landed (hsl_warmup.gd polls the
+      // cache file instead of sleeping a blind ~25 s), so the 32 s wait that used
+      // to follow is gone: the settle below only covers the quit itself.
+      if (done) {
+        await new Promise<void>((resolve) => setTimeout(() => resolve(), 3000));
+      }
       this.statusTip = done ? '着色器缓存已重建' : '预热超时，请重试';
       this.getUIContext().getPromptAction().showToast({ message: this.statusTip });
     } catch (e) {

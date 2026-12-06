@@ -50,6 +50,13 @@ const STAMP_GATED_KEYS := ["engine"]
 const CACHE_DIR := "user://vulkan"
 const STAMP_VERSION := "5"
 const CFG_PATH := "user://hsl_warmup_cfg.json"
+## Durable warm/cold evidence. GDScript `print()` does NOT reach a file on this
+## build (stdout/stderr belong to the native host, hilog carries nothing), so a
+## harness could not tell a warm boot from a cold one and called every warm run
+## `warmup_done=false`. The decision goes into its own file instead -- same
+## reasoning as `user://hsl_gctune.log` ("hilog rotates, the file does not").
+const NOTE_PATH := "user://hsl_warmup.log"
+const NOTE_MAX_BYTES := 65536
 
 const OFFSCREEN := Vector2(-8192, -8192)
 const ITEMS_PER_FRAME := 3
@@ -209,10 +216,25 @@ func _ready() -> void:
 		# RAM every launch. So skip Part A entirely, but still run Part B.
 		print("[HslWarmup] cache warm, skipping shader compilation (%d shaders, %d plan materials)"
 			% [_shaders.size(), _plan.get("shader_matrix", {}).size()])
+		_note("warm skip shaders=%d plan=%d" % [_shaders.size(), _plan.get("shader_matrix", {}).size()])
+		if FileAccess.file_exists(WARMUP_ONLY):
+			# Pre-flight pass with nothing to compile: leave instead of sitting in
+			# the launcher's 10-minute deadline while the player waits. Part B is
+			# pointless here -- this process is about to die anyway.
+			print("[HslWarmup] warmup-only: cache already warm, nothing to do; exiting")
+			await get_tree().process_frame
+			if is_inside_tree():
+				get_tree().quit()
+			OS.kill(OS.get_process_id())
+			return
 		_start_vfx_preload()
 		return
 
 	print("[HslWarmup] cold start: %d shaders, %d plan materials, %d particle configs" % [
+		_shaders.size(),
+		_plan.get("shader_matrix", {}).size(),
+		_plan.get("particle_materials", []).size()])
+	_note("cold start shaders=%d plan=%d particles=%d" % [
 		_shaders.size(),
 		_plan.get("shader_matrix", {}).size(),
 		_plan.get("particle_materials", []).size()])
@@ -230,6 +252,25 @@ func _ready() -> void:
 func _is_disabled(env_name: String) -> bool:
 	var v := OS.get_environment(env_name).strip_edges().to_lower()
 	return v == "0" or v == "off" or v == "false"
+
+
+## Append one line of durable evidence: `<unix> <text>`.
+func _note(line: String) -> void:
+	var f := FileAccess.open(NOTE_PATH, FileAccess.READ_WRITE)
+	if f == null:
+		f = FileAccess.open(NOTE_PATH, FileAccess.WRITE)
+	if f == null:
+		print("[HslWarmup] WARN: cannot write %s" % NOTE_PATH)
+		return
+	if f.get_length() > NOTE_MAX_BYTES:
+		f.close()
+		f = FileAccess.open(NOTE_PATH, FileAccess.WRITE)
+		if f == null:
+			return
+	else:
+		f.seek_end()
+	f.store_line("%d %s" % [int(Time.get_unix_time_from_system()), line])
+	f.close()
 
 
 # ------------------------------------------------------------------- v3 config
@@ -642,6 +683,52 @@ func _log_pso_cache(stage: String) -> void:
 	var n := f.get_length()
 	f.close()
 	print("[HslWarmup] pso cache size: %d B (%s)" % [n, stage])
+
+
+## `<mtime>:<bytes>`, or "missing". Both parts matter: a save rewrites the file
+## through a rename (mtime moves) and only happens when the cache actually grew
+## (bytes move), so a change means new pipelines reached the disk.
+func _cache_state(path: String) -> String:
+	if not FileAccess.file_exists(path):
+		return "missing"
+	var f := FileAccess.open(path, FileAccess.READ)
+	var n := -1
+	if f != null:
+		n = f.get_length()
+		f.close()
+	return "%d:%d" % [int(FileAccess.get_modified_time(path)), n]
+
+
+## Wait for the engine to persist the PSOs Part A just compiled.
+##
+## This used to be a blind 1500-frame (~25 s, 32 s from the launcher) sleep, and
+## the sleep is why a pre-warm cost ~25-32 s more than the compilation itself.
+## The engine only saves when it is due (>= 20 s since the last save) AND the
+## cache grew, so the only thing the wait has to guarantee is "one save landed
+## after the last draw". Poll the file for exactly that; FLUSH_MAX_FRAMES stays
+## as the ceiling so a cold cache is never lost.
+func _wait_pso_flush() -> String:
+	var path := _expected_cache_path()
+	var before := _cache_state(path)
+	var t0 := Time.get_ticks_msec()
+	var frames := 0
+	while frames < FLUSH_MAX_FRAMES:
+		if not is_inside_tree():
+			return "left the tree after %d ms" % (Time.get_ticks_msec() - t0)
+		await get_tree().process_frame
+		frames += 1
+		if frames % FLUSH_POLL_EVERY != 0:
+			continue
+		var now_state := _cache_state(path)
+		if now_state != before:
+			for i in FLUSH_SETTLE_FRAMES:
+				if not is_inside_tree():
+					break
+				await get_tree().process_frame
+			return "saved after %d ms (%s -> %s)" % [
+				Time.get_ticks_msec() - t0, before, _cache_state(path)]
+	return "no bigger cache within %d frames (%d ms), leaving anyway" % [
+		FLUSH_MAX_FRAMES, Time.get_ticks_msec() - t0]
 
 # ------------------------------------------------------------------- the plan
 
@@ -1592,8 +1679,16 @@ func _write_stamp(shader_sig: String) -> void:
 ## WITHOUT starting the game. "Compile shaders before the game starts" has to be
 ## a separate process, because an autoload cannot hold back the main scene.
 const WARMUP_ONLY := "user://hsl_warmup_only.on"
-## ~25 s of frames: one engine pipeline-cache save interval plus margin.
-const WARMUP_ONLY_GRACE_FRAMES := 1500
+## CEILING for the post-Part-A flush, not a wait: _wait_pso_flush() returns the
+## moment the cache on disk advances. 1500 frames (~25 s at 60 fps) covers one
+## full engine save interval (HSL_PIPELINE_CACHE_SAVE_INTERVAL_MS = 20000 in
+## rendering_device.cpp) plus margin, which is all a cold cache ever needs.
+const FLUSH_MAX_FRAMES := 1500
+## Frames to keep running after the save was seen: the engine serializes, writes
+## a .tmp and renames, so let the rename land before the process goes away.
+const FLUSH_SETTLE_FRAMES := 30
+## Frames between two file probes (a stat per frame would be pointless).
+const FLUSH_POLL_EVERY := 10
 
 
 func _finish(shader_sig: String) -> void:
@@ -1610,25 +1705,33 @@ func _finish(shader_sig: String) -> void:
 		await get_tree().process_frame
 	_log_pso_cache("part A end")
 
-	_write_stamp(shader_sig)
 	if FileAccess.file_exists(WARMUP_ONLY):
-		print("[HslWarmup] warmup-only pass complete; quitting before the game starts")
-		# Give the engine one periodic pipeline-cache save (20 s in
-		# rendering_device.cpp) so the last batch of pipelines is on disk, then
-		# end the process for real. get_tree().quit() alone is not enough: the
-		# CoreCLR shutdown path is known to stall, which would leave this throw-
-		# away process holding the bundle so the real launch just re-focuses it.
-		for i in WARMUP_ONLY_GRACE_FRAMES:
-			if not is_inside_tree():
-				return
-			await get_tree().process_frame
+		print("[HslWarmup] warmup-only pass complete; flushing the PSO cache")
+		# The stamp is the launcher's "the caches on disk are complete" signal, so
+		# it is written AFTER the flush: a kill in the middle then means the next
+		# boot redoes Part A, instead of measuring a cache that is missing the last
+		# batch of pipelines. The flush is polled, not slept through.
+		var flush := await _wait_pso_flush()
+		_log_pso_cache("after flush")
+		print("[HslWarmup] warmup-only: pso cache %s" % flush)
+		_note("warmup-only flush: %s" % flush)
+		if not is_inside_tree():
+			return
+		_write_stamp(shader_sig)
 		print("[HslWarmup] warmup-only: exiting the process")
+		# get_tree().quit() alone is not enough: the CoreCLR shutdown path is known
+		# to stall, which would leave this throw-away process holding the bundle so
+		# the real launch just re-focuses it.
 		if is_inside_tree():
 			get_tree().quit()
 		OS.kill(OS.get_process_id())
+		return
+
+	_write_stamp(shader_sig)
 	_log_pso_cache("after stamp")
 	var elapsed := Time.get_ticks_msec() - _started_ms
 	print("[HslWarmup] complete: %d/%d drawn, %d skipped (%d ms)" % [_drawn, _total, _skipped, elapsed])
+	_note("complete drawn=%d/%d skipped=%d ms=%d" % [_drawn, _total, _skipped, elapsed])
 	if _skipped_why.size() > 0:
 		print("[HslWarmup] skipped: %s" % ", ".join(PackedStringArray(_skipped_why)))
 
