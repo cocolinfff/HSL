@@ -262,6 +262,68 @@ static bool hsl_tcp_probe(const std::string &p_host, int p_port, int p_timeout_m
 	return ok;
 }
 
+// Optional CoreCLR environment for a single on-device A/B run, so a runtime knob
+// is a file write instead of a HAP rebuild: `<userdata>/hsl_dotnet.env`, one
+// `KEY=VALUE` per line, `#` comments and blank lines ignored. `<userdata>` is
+// HSL_USER_DATA_DIR -- the same directory the hsl_*.on markers live in. It is
+// read AFTER the defaults below (and after crash_guard.cpp's GC caps), so a test
+// can flip or drop any of them. Only DOTNET_*/COMPlus_ are accepted: the file
+// must not be able to rewrite PATH or the loader environment of the process.
+// A missing file costs one failed fopen.
+static void hsl_apply_dotnet_env(const char *p_dir) {
+	if (p_dir == nullptr || p_dir[0] == 0) {
+		return;
+	}
+	const std::string path = std::string(p_dir) + "/hsl_dotnet.env";
+	FILE *f = fopen(path.c_str(), "rb");
+	if (f == nullptr) {
+		return;
+	}
+	auto trim = [](const std::string &p_s) {
+		static const char *kWs = " \t\r\n";
+		const size_t first = p_s.find_first_not_of(kWs);
+		if (first == std::string::npos) {
+			return std::string();
+		}
+		return p_s.substr(first, p_s.find_last_not_of(kWs) - first + 1);
+	};
+	char buf[512];
+	while (fgets(buf, sizeof(buf), f) != nullptr) {
+		std::string line(buf);
+		if (line.find('\n') == std::string::npos && !feof(f)) {
+			// Overlong line: drop the remainder rather than half-apply it.
+			int c;
+			while ((c = fgetc(f)) != EOF && c != '\n') {
+			}
+			fprintf(stderr, "[hsl] DOTNET env: line > %u bytes, skipped\n",
+					(unsigned)sizeof(buf));
+			continue;
+		}
+		const size_t hash = line.find('#');
+		if (hash != std::string::npos) {
+			line.resize(hash);
+		}
+		const size_t eq = line.find('=');
+		if (eq == std::string::npos) {
+			continue;
+		}
+		const std::string key = trim(line.substr(0, eq));
+		const std::string value = trim(line.substr(eq + 1));
+		if (key.empty()) {
+			continue;
+		}
+		if (key.rfind("DOTNET_", 0) != 0 && key.rfind("COMPlus_", 0) != 0) {
+			fprintf(stderr, "[hsl] DOTNET env: ignoring %s (not DOTNET_/COMPlus_)\n",
+					key.c_str());
+			continue;
+		}
+		setenv(key.c_str(), value.c_str(), 1);
+		fprintf(stderr, "[hsl] DOTNET env override: %s=%s\n", key.c_str(), value.c_str());
+	}
+	fclose(f);
+	fflush(stderr);
+}
+
 static void hsl_prepare_launch() {
 	// context.filesDir is per-module (…/haps/entry/files) even for a single-module
 	// app, so probe both locations.
@@ -385,9 +447,11 @@ static void hsl_prepare_launch() {
 		}
 
 		// The env block loader/probe proved on device (coreclr_initialize +
-		// managed delegate ran), minus the probe's heap caps: the probe could
-		// live in 512 MiB, Slay the Spire 2 cannot, so no DOTNET_GCHeapHardLimit
-		// / DOTNET_GCgen0size here - the sandbox already bounds the heap.
+		// managed delegate ran), minus the probe's 512 MiB heap caps. The real cap
+		// is set earlier, in crash_guard.cpp hsts_host_boot()
+		// (DOTNET_GCHeapHardLimit / GCRegionRange = 100000000 hex = 4 GiB), because
+		// the region GC's default 256 GB reservation is what the sandbox refuses.
+		// Nothing here overrides it.
 		setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1); // OHOS ships no ICU
 		// In invariant mode .NET still rejects culture *names* it cannot find
 		// ("en-US is an invalid culture identifier.") because PredefinedCulturesOnly
@@ -401,6 +465,9 @@ static void hsl_prepare_launch() {
 		setenv("DOTNET_gcConcurrent", "0", 1);                   // no background GC threads
 		setenv("DOTNET_GCNoAffinitize", "1", 1);                 // no affinity probing
 		setenv("DOTNET_GCHeapCount", "1", 1);
+		// LAST, and only when a test asked for it: <userdata>/hsl_dotnet.env can
+		// flip/undo everything above without rebuilding this HAP (see the helper).
+		hsl_apply_dotnet_env(getenv("HSL_USER_DATA_DIR"));
 		// MonoMod/Harmony normally writes its exception-helper .so to /tmp via
 		// mkstemp (ENOENT in the OHOS sandbox) and OHOS refuses dlopen from the
 		// app data dir anyway. 0Harmony is patched to return this path as-is and

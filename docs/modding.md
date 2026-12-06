@@ -155,7 +155,9 @@ MONOMOD_HelperDropPath=/data/storage/el1/bundle/libs/arm64/libmm_exhelper.so
 
 ### 5.5 .NET 运行环境
 
-由 `napi_init.cpp` 在进入引擎前注入（与 `loader/probe` 的验证配置一致）：
+由 `crash_guard.cpp` 的 `hsts_host_boot()` 与 `napi_init.cpp` 在进入引擎前注入（与 `loader/probe`
+的验证配置一致）。两者的是调用顺序：`crash_guard.cpp` 先跑（它负责重定向 stdout/stderr、信号处理），
+`napi_init.cpp` 后跑；GC 的两个保留值在**前一个**里设，所以被后一个覆盖不掉。
 
 | 变量 | 值 | 原因 |
 |---|---|---|
@@ -164,9 +166,13 @@ MONOMOD_HelperDropPath=/data/storage/el1/bundle/libs/arm64/libmm_exhelper.so
 | `DOTNET_EnableDiagnostics` | `0` | 没有 EventPipe/IPC socket |
 | `DOTNET_EnableWriteXorExecute` | `0` | 双映射/memfd 路径被内核拒绝 |
 | `DOTNET_gcServer` / `gcConcurrent` / `GCNoAffinitize` / `GCHeapCount` | `0` / `0` / `1` / `1` | workstation GC，避免 OHOS 上的线程亲和与大保留问题 |
-| `DOTNET_GCHeapHardLimit` | **不设置** | 探针时代的 512 MiB 上限会把游戏 OOM，交给沙箱限制 |
+| `DOTNET_GCHeapHardLimit` / `DOTNET_GCRegionRange` | `100000000`（hex，**4 GiB**）| **是设了值的，不是"不设置"**（旧文档在这里写错）。region GC 默认按 `max(256 GB, 2×物理内存)` 保留虚拟地址，OHOS 沙箱直接 `ENOMEM`，GC 初始化会在托管代码跑起来之前就以 `E_OUTOFMEMORY` 失败。这两个值由 `crash_guard.cpp:489` 在 `napi_init.cpp` 之前 `setenv`；RhConfig 按**无 `0x` 前缀的十六进制**解析，所以字面量是 `100000000` 而不是 `0x100000000` |
 | 预加载顺序 | `libcrypto.so.3` → `libssl.so.3` → `libSystem.Security.Cryptography.Native.OpenSsl.so` | 缺 OpenSSL 3 会 `SIGABRT`（`No usable version of libssl was found`） |
 | `COREHOST_TRACE` | 仅 `HSL_DOTNET_TRACE=1` 时开 | trace 写到 `<logDir>/hostfxr.log`，默认关闭以加快启动 |
+
+> 历史注：`loader/probe/entry/src/main/cpp/probe.cpp` 里的 `DOTNET_GCHeapHardLimit=20000000`
+> （512 MiB）是**探针专用**的小堆，游戏进程不用这个值；`napi_init.cpp:389` 那句
+> "no DOTNET_GCHeapHardLimit" 的注释只描述它自己那一层，别把它当成全局事实。
 
 ## 6. 已验证的 mod
 
