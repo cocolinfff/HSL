@@ -4,15 +4,15 @@
 
 # HSL
 
-**《杀戮尖塔 2》（Slay the Spire 2）HarmonyOS PC 原生启动器与运行时**
+**《杀戮尖塔 2》（Slay the Spire 2）HarmonyOS 手机 / 平板 / PC 原生启动器与运行时**
 
-[![HarmonyOS PC](https://img.shields.io/badge/HarmonyOS%20PC-ARM64%20%7C%20API%2023%2B-0A59F7?style=flat-square)](https://github.com/cocolinfff/HSL)
+[![HarmonyOS](https://img.shields.io/badge/HarmonyOS%20Phone%20%7C%20Tablet%20%7C%20PC-ARM64%20%7C%20API%2023%2B-0A59F7?style=flat-square)](https://github.com/cocolinfff/HSL)
 [![GitHub Release](https://img.shields.io/github/v/release/cocolinfff/HSL?style=flat-square&label=Releases)](https://github.com/cocolinfff/HSL/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)](LICENSE)
 
-非模拟器、非云串流，在 HarmonyOS PC 上原生 60 FPS 畅玩《杀戮尖塔 2》，完整支持 Spine 动画、FMOD 音频、C# / Harmony 模组与 Steam 好友联机。
+非模拟器、非云串流，在 HarmonyOS 手机 / 平板 / PC 上原生 60 FPS 畅玩《杀戮尖塔 2》，一个 HAP 三设备通用，完整支持 Spine 动画、FMOD 音频、C# / Harmony 模组与 Steam 好友联机。
 
-[实机画面](#实机画面) · [HSL 3.0](#hsl-30单-hap--zip-运行时) · [快速上手](#快速上手) · [联机与-mod](#联机与-mod) · [开发者文档](#开发者文档)
+[实机画面](#实机画面) · [HSL 3.1](#hsl-31手机--平板--pc单-hap--zip-运行时) · [快速上手](#快速上手) · [联机与-mod](#联机与-mod) · [开发者文档](#开发者文档)
 
 <br />
 
@@ -43,14 +43,24 @@
 
 ---
 
-## HSL 3.0：单 HAP + ZIP 运行时
+## HSL 3.1：手机 / 平板 / PC（单 HAP + ZIP 运行时）
 
-3.0 只有**两个下载物**，没有运行时 HAP、没有 AOT 通道、没有外挂运行时包：
+3.1 只有**两个下载物**，没有运行时 HAP、没有 AOT 通道、没有外挂运行时包，
+**也没有按设备区分的第二个包**：
 
 | 产物 | 体积 | 内容 |
 | :--- | :--- | :--- |
-| `hsl-launcher.hap`（`com.sts2ohos.hsl`） | **~5.5 MiB** | ArkTS 启动器 UI + `GameAbility`（独立 `:game` 进程）。`libs/` 里**只有** `libentry.so` |
-| `hsl-runtime-coreclr.zip` | **~66.6 MiB** | 引擎（`libgodot.so`）、CoreCLR、FMOD、Spine、187 个托管程序集 |
+| `hsl-launcher.hap`（`com.sts2ohos.hsl`） | **~3.7 MiB** | ArkTS 启动器 UI + `GameAbility`（独立 `:game` 进程）。`deviceTypes: ["phone","tablet","2in1"]`，`libs/` 里**只有** `libentry.so` |
+| `hsl-runtime-coreclr.zip` | **~66.6 MiB** | 引擎（`libgodot.so`）、CoreCLR、FMOD、Spine、187 个托管程序集（三设备共用一份） |
+
+**同一份 HAP 原生支持三设备**（HarmonyOS SDK **26.0.1** 编译，`targetSdkVersion` 23 /
+`compatibleSdkVersion` 20）：
+
+| 设备形态 | 实测机型 | 存储根目录 |
+| :--- | :--- | :--- |
+| 手机 `phone` | Huawei Mate 90 Pro | `<filesDir>/HSL`（**零权限沙盒**，不弹授权框） |
+| 平板 `tablet` | Huawei MatePad Mini | `<Download>/HSL`（紧凑横屏布局） |
+| PC `2in1` | Huawei MateBook Pro S | `<Download>/HSL` |
 
 - **进程内 ELF 加载器**：HarmonyOS 的内核 `MAP_XPM` 校验拒绝 `dlopen()` 任何不属于已签名
   HAP 的 `.so`，所以 zip 里的原生库由 `libentry.so` 内的 `hsl_elf_loader` 映射进匿名内存
@@ -62,6 +72,14 @@
   链接器加载 DSO）里再转发给引擎，`audio_cfi_shim` 就干这件事。
 - **一键装**：启动器内「一键安装」直接下载并解包 zip 到 `filesDir/runtimes/coreclr`，
   原子落盘（`.unpack` → rename）+ `.ready` 戳记，中断不会留下半个运行时。
+- **手机适配**：HarmonyOS 手机 SELinux 在 `el2` 沙盒里同时禁 `link()` / `symlink()`，
+  `.NET` 的 `NATIVE_DLL_SEARCH_DIRECTORIES` 因此由 `hsl_runtime.cpp` 用**原子拷贝回退**
+  （`.tmp` → `chmod 0644` → `rename`，同尺寸即跳过）补齐；并预加载 `librawfile.z.so`
+  修掉 `OH_ResourceManager_*` 未解析符号。手机用零权限沙盒存储，平板 / PC 不变。
+- **可诊断的失败**：`setup()` 返回错误字符串而非 `null`，缺 JIT ACL
+  （`ALLOW_WRITABLE_CODE_MEMORY`）时设置页直接显示；引导日志 `runtime_boot.log` 与
+  `crash.txt` 的每一帧都经 `hsl_elf_loader` 的 `dladdr` **符号化成「模块 + 偏移」**，
+  手机 39 位地址空间下也能走出完整帧链。
 
 ### 核心亮点
 
@@ -132,11 +150,12 @@
 
 ## 已验证环境与模组
 
-- **真机平台**：华为 MateBook Pro S（`Kirin XE90` / HarmonyOS 7.0 / OpenHarmony 7.0），
-  原版与 Diet 包稳定 60 FPS。
+- **真机平台（三设备）**：华为 MateBook Pro S（PC / `2in1`）、MatePad Mini（`tablet`）、
+  Mate 90 Pro（`phone`）—— 原版与 Diet 包均能原生启动，PC 稳定 60 FPS。
 - **已验证 mod**：`BaseLib`、`RitsuLib`、`RandomForeseer`、`LexNinja2`、`LieRenTVmod`、
   `HslLanMultiplayer`（本仓库）。
-- **存档兼容**：`Download/HSL/saves/` 下的存档在 2.x → 3.0 升级后继续可用。
+- **存档兼容**：`Download/HSL/saves/` 下的存档在 2.x → 3.0 → 3.1 升级后继续可用
+  （手机沙盒模式为 `<filesDir>/HSL/saves/`）。
 
 ---
 
@@ -144,7 +163,7 @@
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [RELEASE.md](RELEASE.md) | HSL 3.0 发布说明、资产清单、升级注意事项 |
+| [RELEASE.md](RELEASE.md) | HSL 3.1.0 发布说明（三设备支持）、资产清单、升级注意事项 |
 | [docs/README.md](docs/README.md) | 文档索引与常见问题速查 |
 | [docs/architecture.md](docs/architecture.md) | 单 HAP + `:game` 进程、`hsl_elf_loader`、`audio_cfi_shim`、运行时解包与目录布局 |
 | [docs/building.md](docs/building.md) | 构建 `hsl-runtime-coreclr.zip` / 启动器 HAP / 发布包，引擎同步与签名 |
