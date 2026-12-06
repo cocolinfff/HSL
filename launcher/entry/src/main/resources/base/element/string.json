@@ -13,6 +13,10 @@
       "value": "Godot game process"
     },
     {
+      "name": "game_name",
+      "value": "Slay the Spire 2"
+    },
+    {
       "name": "user_permissions",
       "value": ""
     },
