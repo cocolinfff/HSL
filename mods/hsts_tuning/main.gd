@@ -1,12 +1,13 @@
 extends Node
 ## HSL tuning mod (render scale + VFX density), loaded from a mounted mod pack.
 ##
-## Originally the Hsts1 autoload injected into the game PCK; now it is a mod so
+## Originally the HSL autoload injected into the game PCK; now it is a mod so
 ## the original Steam PCK stays byte-identical. Requires the engine mod loader
-## (HSL/phase3-mods/patch_mod_loader.py) and Window.render_scale (patch_engine).
+## (`HSL_MODS_DIR` mounting in `engine/godot`'s `main/main.cpp`) and
+## `Window.render_scale`.
 ##
-## Engine patch (scripts/patch_engine.py, "G. render scale") adds
-## `Window.render_scale`: the root viewport is allocated at
+## The engine fork (`cocolinfff/godot-hsl-ohos`) adds `Window.render_scale`: the
+## root viewport is allocated at
 ## screen_size * render_scale and upscaled by the compositor, while the
 ## 1920x1280 UI layout and mouse mapping stay unchanged.
 ##

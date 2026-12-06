@@ -61,11 +61,13 @@ USER_INFO = HOKIT_ROOT / "auth" / "user_info.json"
 LOCAL_STATE = ROAMING / "ho-kit" / "Local State"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import _env  # noqa: E402
+import _hsl_env as env  # noqa: E402
 
-JAVA = _env.HOST_JDK / "java.exe"
+JAVA = env.HOST_JDK / "java.exe"
 TOOLS = HOKIT_INSTALL / "resources" / "assets" / "tools" / "sign"
 HAP_SIGN_TOOL = TOOLS / "libs" / "hap-sign-tool.jar"
+# Fallback when HoKit's bundled copy is absent: the same tool ships with the SDK.
+SDK_HAP_SIGN_TOOL = env.OHOS_SDK / "toolchains" / "lib" / "hap-sign-tool.jar"
 KEYSTORE = TOOLS / "store" / "ho-kit.p12"
 
 API_HOST = "https://connect-api.cloud.huawei.com"
@@ -73,7 +75,7 @@ TOKEN_URL = "https://cn.devecostudio.huawei.com/authrouter/auth/api/jwToken/chec
 ACL = "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY"
 USER_AGENT = "DevEcoStudio/5.0.3 (WindowsNT)"
 
-PROFILE_DIR = _env.BUILD / "hokit-provision"
+PROFILE_DIR = env.BUILD / "hokit-provision"
 
 
 def fail(msg: str) -> None:
@@ -295,9 +297,8 @@ def profile_content(profile: Path) -> dict:
     """Run hap-sign-tool verify-profile and return the signed JSON payload."""
     if not JAVA.is_file():
         fail(f"java not at {JAVA}")
-    tool = HAP_SIGN_TOOL if HAP_SIGN_TOOL.is_file() else Path(
-        str(_env.HAP_SIGN_TOOL))
-    tmp = _env.BUILD / "hokit-provision" / "verify-profile.json"
+    tool = HAP_SIGN_TOOL if HAP_SIGN_TOOL.is_file() else SDK_HAP_SIGN_TOOL
+    tmp = PROFILE_DIR / "verify-profile.json"
     tmp.parent.mkdir(parents=True, exist_ok=True)
     run([JAVA, "-jar", tool, "verify-profile",
          "-inFile", profile.resolve(), "-outFile", tmp.resolve()])
@@ -394,8 +395,7 @@ def main() -> None:
     log(f"cert    {cert_chain.name}")
     if not args.keystore.is_file():
         fail(f"keystore {args.keystore} missing")
-    tool = HAP_SIGN_TOOL if HAP_SIGN_TOOL.is_file() else Path(
-        str(_env.HAP_SIGN_TOOL))
+    tool = HAP_SIGN_TOOL if HAP_SIGN_TOOL.is_file() else SDK_HAP_SIGN_TOOL
 
     run([JAVA, "-Xmx6g", "-jar", tool, "sign-app",
          "-mode", "localSign",

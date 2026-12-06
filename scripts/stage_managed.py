@@ -8,7 +8,9 @@ them out of the user's own Steam installation:
     py -3 -I scripts/stage_managed.py            # -> build/managed-game/
     py -3 -I scripts/stage_managed.py --out DIR
 
-`build_runtime_pack.py --with-managed` then packs that directory as `managed/`.
+`stage_dotnet.py` then copies that directory into `build/hsl/dotnet` (first, so
+the official arm64 framework wins every name clash), and `build_runtime_zip.py`
+packs the result as `managed/`.
 """
 from __future__ import annotations
 

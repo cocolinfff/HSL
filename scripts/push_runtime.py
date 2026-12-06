@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Push a runtime pack to the debug inbox (TCP 48700) of a running shell.
+"""Push one file to the debug inbox (TCP 48700) of a running launcher.
 
 No UI on the device by design; this is the dev loop:
-    1. install/start the shell HAP
-    2. py -3 -I HSL/scripts/push_runtime.py --host <device-ip> --file build/hsl/runtime-pack/runtime-sts2-dev.zip
-    3. the shell verifies and publishes it under files/runtime/<id>/ (watch HSLRuntime / HSLLanInbox in hilog)
+    1. install/start the launcher HAP
+    2. py -3 -I scripts/push_runtime.py --host <device-ip>
+           --file build/hsl/runtime-zip/hsl-runtime-coreclr.zip
+    3. the shell writes it to the sandbox, then hands it to the matching import:
+       `*.pck` becomes the active game PCK, anything else goes through the
+       launcher's runtime-zip import. Watch HSLLanInbox / HSLRuntime in hilog.
+
+The receiver is `launcher/entry/src/main/ets/common/LanInbox.ets`; the host
+defaults to `HSTS_DEVICE_HOST` (hsl.env).
 
 Wire format: b"HSL1 <name> <size>\\n" + raw bytes.
 """

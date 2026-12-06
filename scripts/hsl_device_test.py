@@ -416,7 +416,7 @@ def engine_identity(ttl: int) -> dict:
         import engine_sync as sync                  # noqa: PLC0415
         repo = Path(sync.DEFAULT_REPO)
     except Exception:                              # noqa: BLE001
-        repo = Path(os.environ.get("HSL_ENGINE_REPO", r"D:/py/godot-hsl-ohos"))
+        repo = Path(os.environ.get("HSL_ENGINE_REPO", str(ROOT / "engine" / "godot")))
     if (repo / ".git").exists():
         ident["repo"] = str(repo)
         ident["commit"] = _git(repo, "rev-parse", "--short", "HEAD") or None
@@ -1111,7 +1111,7 @@ def main() -> int:
                     help="write <userdata>/hsl_dotnet.env for this run, repeatable: "
                          "DOTNET_*/COMPlus_* only (e.g. --dotnet-env DOTNET_gcConcurrent=1). "
                          "napi_init.cpp applies it right before CoreCLR starts, so a "
-                         "runtime env A/B needs no runtime-host rebuild. The file is "
+                         "runtime env A/B needs no runtime zip rebuild. The file is "
                          "removed (or restored) when the run ends")
     ap.add_argument("--flush-timeout", type=int, default=40,
                     help="seconds to wait for the pipeline-cache save that follows the "
@@ -1195,15 +1195,15 @@ def run(args, instance: str, overrides: dict, warm_note: dict,
     # log_ident): otherwise the pulled file already starts at this boot.
     if ctx["stderr_off"] and log_ident(f"{FILES}/stderr.log") == ctx["stderr_ident"]:
         err_text = err_text[ctx["stderr_off"]:]
-    # Proof that hsl_dotnet.env was consumed by THIS boot's runtime host: it logs
-    # one line per accepted key. A HAP older than the feature ignores the file
-    # silently, which would quietly turn an A/B into two identical runs.
+    # Proof that hsl_dotnet.env was consumed by THIS boot's host: it logs one
+    # line per accepted key. A launcher HAP older than the feature ignores the
+    # file silently, which would quietly turn an A/B into two identical runs.
     env_seen = dict(re.findall(r"\[hsl\] DOTNET env override: (\S+?)=(\S+)", err_text))
     if dotnet:
         missing = [k for k in (dotnet.get("applied") or {}) if k not in env_seen]
         if missing:
             print(f"   !! hsl_dotnet.env NOT applied by the host: {', '.join(missing)}"
-                  "  (the installed runtime-host HAP predates hsl_dotnet.env?)")
+                  "  (the installed launcher HAP predates hsl_dotnet.env?)")
         else:
             print(f"   hsl_dotnet.env applied by the host: {', '.join(env_seen)}")
 

@@ -4,9 +4,14 @@
 Inputs, in copy order (the order is load-bearing, see below):
 
     game assemblies    build/managed-game            (sts2.*, GodotSharp, Harmony)
-    official framework build/hsl/fx-arm64/managed    (System.*, CoreLib, arm64 R2R)
-    native runtime     build/hsl/fx-arm64/native     (pristine linux-musl-arm64)
-                     + build/hsl/runtime/native      (patched CoreCLR, wins)
+    official framework HSL_DOTNET_FX/managed         (System.*, CoreLib, arm64 R2R)
+    native runtime     HSL_DOTNET_FX/native          (pristine linux-musl-arm64)
+                     + HSL_CORECLR_NATIVE            (patched CoreCLR, wins)
+
+`HSL_DOTNET_FX` defaults to `build/hsl/fx-arm64` (what `fetch_runtime.py`
+produces), `HSL_CORECLR_NATIVE` to `build/hsl/runtime/native`. Both are
+environment variables, so nothing here depends on where the SDK or the game
+happen to live on this machine.
 
     py -3 -I scripts/stage_dotnet.py [--out build/hsl/dotnet]
     py -3 -I scripts/fix_deps.py    # afterwards: rewrites sts2.deps/runtimeconfig
@@ -29,14 +34,15 @@ Three gates run before the script reports success:
           ReadyToRun image.
   3. presence of the handful of files hostfxr/coreclr cannot start without.
 
-`build_runtime_hap.py --channel coreclr` then ships the directory: managed
-assemblies and the .NET natives share the HAP libs dir, because OHOS only
-allows `dlopen()` from there.
+`build_runtime_zip.py` then packs the directory directly: its `*.so*` become the
+zip's `libs/`, its `.dll`/`.json` become `managed/`. The zip is not installed as
+a HAP -- the launcher unpacks it into the app data dir and maps every library
+with its own ELF loader, because OHOS refuses `dlopen()` of a `.so` that did not
+arrive inside a signed HAP.
 """
 from __future__ import annotations
 
 import argparse
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -74,6 +80,11 @@ REQUIRED_NATIVE = [
 # disables (DOTNET_EnableDiagnostics=0). fix_deps.py drops it from deps.json too.
 DROP_NATIVE = {"libcoreclrtraceptprovider.so"}
 
+# Never staged on the managed side. `HslStartupProbe.dll` is a debug-only helper
+# from the Phase-0 probe; it was never part of the proven payload and loading it
+# just adds a dead assembly to the binder's search set.
+DROP_MANAGED = {"HslStartupProbe.dll"}
+
 # Files hostfxr/GDMono cannot come up without.
 REQUIRED_MANAGED = [
     "System.Private.CoreLib.dll",
@@ -88,7 +99,7 @@ def copy_tree(src: Path, dst: Path, pattern: str = "*") -> int:
     """Copy the plain files of one flat directory, overwriting the destination."""
     n = 0
     for f in sorted(src.glob(pattern)):
-        if not f.is_file():
+        if not f.is_file() or f.name in DROP_MANAGED:
             continue
         shutil.copyfile(f, dst / f.name)
         n += 1
@@ -106,6 +117,9 @@ def copy_game_payload(game: Path, out: Path) -> tuple[int, int]:
     copied = skipped = 0
     for f in sorted(game.iterdir()):
         if not f.is_file():
+            continue
+        if f.name in DROP_MANAGED:
+            skipped += 1
             continue
         if f.suffix.lower() == ".dll":
             info = binlib.pe_info(f.read_bytes())
@@ -126,7 +140,7 @@ def patch_elf(out: Path) -> tuple[int, list[str]]:
     """Rewrite libc.musl-aarch64.so.1 -> libc.so in every staged shared object.
 
     Done in place inside `.dynstr`, so sizes and offsets never move (that is why
-    build_runtime_hap.py has to compare content hashes, not sizes).
+    the payload checks compare content hashes, not sizes).
     """
     patched = 0
     problems: list[str] = []
@@ -207,21 +221,27 @@ def stage_steam_shim(out: Path) -> str:
     (`Steamworks.NET, Version=1.0.0.0`) that speaks the HstsRelay wire protocol
     over TCP (`HSTS_MP_HOST`, default port 33772), so the same game code works on
     device against `HstsRelay.exe` on the LAN.
+
+    Sources, in order: `HSL_STEAMWORKS_SHIM`, the project's own build output
+    (`loader/coreclr/shims/steamworks/bin/Release/net9.0/Steamworks.NET.dll`),
+    then a prebuilt `loader/coreclr/shims/Steamworks.NET.dll`.
     """
     dst = out / "Steamworks.NET.dll"
-    candidates = []
-    env_shim = os.environ.get("HSTS_STEAM_SHIM")
-    if env_shim:
-        candidates.append(Path(env_shim))
-    candidates.append(env.HSL / "loader" / "coreclr" / "shims" / "Steamworks.NET.dll")
-    candidates.append(Path("D:/py/Hsts1/build/shim/Steamworks.NET.dll"))
+    shims = env.HSL / "loader" / "coreclr" / "shims"
+    candidates = [
+        env.STEAMWORKS_SHIM,
+        shims / "steamworks" / "bin" / "Release" / "net9.0" / "Steamworks.NET.dll",
+        shims / "Steamworks.NET.dll",
+    ]
     for src in candidates:
         if src.is_file():
             if dst.is_file() and src.read_bytes() == dst.read_bytes():
                 return f"already shimmed ({src})"
             shutil.copyfile(src, dst)
             return f"{src} -> Steamworks.NET.dll ({src.stat().st_size / 1024:.0f} KB)"
-    return "missing (kept the game's copy)"
+    return ("missing (kept the game's Windows-only copy)\n"
+            "   build it: dotnet build loader/coreclr/shims/steamworks/Shim.csproj -c Release\n"
+            f"   looked in: {', '.join(str(c) for c in candidates)}")
 
 
 def main() -> int:
@@ -230,13 +250,25 @@ def main() -> int:
     args = ap.parse_args()
     out: Path = args.out
 
-    framework = env.HSL_BUILD / "fx-arm64" / "managed"
-    framework_native = env.HSL_BUILD / "fx-arm64" / "native"
-    native = env.HSL_BUILD / "runtime" / "native"
+    framework = env.DOTNET_FX_MANAGED
+    framework_native = env.DOTNET_FX_NATIVE
+    native = env.CORECLR_NATIVE
     game = env.BUILD / "managed-game"
-    for d in (framework, native, game):
+    for label, d, how in (
+        ("HSL_DOTNET_FX/managed", framework,
+         "run scripts/fetch_runtime.py (needs "
+         "Microsoft.NETCore.App.Runtime.linux-musl-arm64.9.0.17.nupkg in downloads/)"),
+        ("HSL_CORECLR_NATIVE", native,
+         "cross-build dotnet/runtime release/9.0 + loader/coreclr/ohos-coreclr.patch "
+         "(docs/building.md section 5.1)"),
+        ("build/managed-game", game,
+         "run scripts/stage_managed.py (needs STS2_DIR)"),
+    ):
         if not d.is_dir():
-            sys.exit(f"!! {d} missing")
+            sys.exit(f"!! {label} missing: {d}\n   {how}")
+    if not framework_native.is_dir():
+        print(f"  -- {framework_native} missing (HSL_DOTNET_FX/native); only the "
+              "patched CoreCLR will be staged")
 
     if out.is_dir():
         shutil.rmtree(out)

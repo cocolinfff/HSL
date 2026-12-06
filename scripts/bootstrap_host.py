@@ -1,13 +1,29 @@
 #!/usr/bin/env python3
-"""Copy the hvigor/ohpm toolchain (node_modules) from an existing project.
+"""Populate `host-template/node_modules` (the hvigor/ohpm toolchain).
 
-The repo never ships node_modules. On a machine that has already built any
-HarmonyOS project with hvigor, point this at that project:
+The repository never ships `node_modules`. There are two ways to get it:
 
-    py -3 tools/bootstrap_host.py --from D:/py/Hunciv/poc/host
+1. **From scratch** (no other HarmonyOS project needed) with the npm that ships
+   inside DevEco Studio. `host-template/package.json` already pins the two
+   packages hvigor needs (`@ohos/hvigor` and `@ohos/hvigor-ohos-plugin`), and
+   `host-template/.npmrc` already points at the Huawei registry:
 
-It copies node_modules into phase4-launcher/ (and the probe project when
-present). Re-run after changing hvigor versions.
+       cd host-template
+       "<DevEco>/tools/node/npm.cmd" install          # Windows
+       "<DevEco>/tools/node/bin/npm" install          # Linux / macOS
+
+   (`<DevEco>` is usually `C:/Program Files/Huawei/DevEco Studio`. Using that
+   npm matters: it is the Node 24 build hvigor 6.x is tested against.)
+
+2. **Copied from a project that has already built once**, which is faster and
+   works offline:
+
+       py -3 -I scripts/bootstrap_host.py --from <that project>
+       py -3 -I scripts/bootstrap_host.py            # or HSL_HOST_TEMPLATE
+
+`--from` takes the project *directory*; its `node_modules` is copied into
+`launcher/` (and `loader/probe/` unless `--only launcher`). Re-run after
+changing the hvigor version in `host-template/package.json`.
 """
 from __future__ import annotations
 
@@ -16,18 +32,32 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _hsl_env as env  # noqa: E402
+
+ROOT = env.ROOT
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--from", dest="src", required=True, type=Path,
-                    help="project directory that contains node_modules")
+    ap.add_argument("--from", dest="src", type=Path, default=None,
+                    help="project directory that contains node_modules "
+                         "(default: HSL_HOST_TEMPLATE from hsl.env)")
     ap.add_argument("--only", choices=["launcher", "probe", "both"], default="both")
     args = ap.parse_args()
-    src = args.src / "node_modules"
+
+    src_project = args.src or env.HOST_TEMPLATE
+    if src_project is None:
+        sys.exit(
+            "!! no source project given\n"
+            "   either: cd host-template && \"<DevEco>/tools/node/npm.cmd\" install\n"
+            "   or    : py -3 -I scripts/bootstrap_host.py --from <project with node_modules>\n"
+            "   docs/building.md section 1.5 covers both")
+    src = Path(src_project) / "node_modules"
     if not src.is_dir():
-        sys.exit(f"!! {src} missing")
+        sys.exit(f"!! {src} missing -- point --from at a project that already has "
+                 "node_modules (or run npm install in host-template/)")
+
     targets = []
     if args.only in ("launcher", "both"):
         targets.append(ROOT / "launcher")

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Single source of truth for hdc device access (Windows host only).
+"""Single source of truth for hdc device access.
 
-The HDC path is pinned ONCE here, instead of being duplicated in run_device.py
-and sign_hap.py (Hunciv's layout has two copies). Every script imports from here.
+The HDC path comes from `scripts/_hsl_env.py` (`HDC` in hsl.env, default
+`<OHOS_SDK>/toolchains/hdc[.exe]`), so every script that needs a device uses the
+same one. Nothing here is pinned to one host's directory layout.
 
 Connection model (user's note): on-device work is hdc over USB; "remote" is a
 wired real device. A wireless target is the SAME hdc commands once the target
@@ -28,8 +29,11 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-HDC = Path(r"D:\py\Hunciv\sdk\ohos\23\toolchains\hdc.exe")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _hsl_env as env  # noqa: E402
+
+ROOT = env.ROOT
+HDC = env.HDC
 LOCK = ROOT / "sts2.lock.json"
 
 # Endpoint from the lock file (<device-ip>:40483, direct LAN) -- the
@@ -93,7 +97,10 @@ def connected_target(prefer: str | None = None) -> str | None:
 def ensure_device(connect: str | None = None, wait: int = 15) -> str:
     """Return a connected target key, doing `tconn` first if needed."""
     if not HDC.is_file():
-        raise RuntimeError(f"hdc not found at {HDC} (Windows SDK path is pinned)")
+        raise RuntimeError(
+            f"hdc not found at {HDC}\n"
+            "  set HDC in hsl.env, or OHOS_SDK so <OHOS_SDK>/toolchains/hdc is used"
+            " (docs/building.md)")
     endpoint = connect or os.environ.get("HSTS1_HDC_ENDPOINT") or default_endpoint()
     key = connected_target(prefer=endpoint)
     if key:

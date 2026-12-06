@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Build, sign and PROVE provenance for the two HSL 3.0 artifacts.
+"""Build, sign and PROVE provenance for the two HSL artifacts.
 
-HSL 3.0 ships exactly two files and nothing else:
+A release ships exactly two files and nothing else:
 
     hsl-launcher.hap          ~6-8 MB  `libs/` holds libentry.so ONLY
     hsl-runtime-coreclr.zip   ~70 MB   stripped engine + CoreCLR + FMOD + Spine
-                                       + 187 managed assemblies
+                                       + 186 managed assemblies
 
 There is no runtime HAP, no AOT channel and no external runtime pack: the zip is
 pushed to the device once, `hsl_runtime.cpp` unpacks it into el2 and maps it with
@@ -31,7 +31,9 @@ Usage
     py -3 -I scripts/build_release.py                       # zip + launcher HAP
     py -3 -I scripts/build_release.py --skip-sign            # unsigned
     py -3 -I scripts/build_release.py --label 20261207-a
+    py -3 -I scripts/build_release.py --release-name "HSL 3.1"
     py -3 -I scripts/build_release.py --skip-runtime-zip     # reuse the last zip
+    py -3 -I scripts/build_release.py --no-expect-md5        # engine not yet proven
 
 `HOKIT_P12_PWD` is needed for signing (see scripts/sign_hap_hokit.py).
 """
@@ -51,7 +53,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _hsl_env as env  # noqa: E402
 
-ENGINE_REPO = Path(r"D:/py/godot-hsl-ohos")
+ENGINE_REPO = env.ENGINE_REPO
 ENGINE_SO = "libgodot.openharmony.template_release.arm64.so"
 ZIP_NAME = "hsl-runtime-coreclr.zip"
 LAUNCHER_BUNDLE = env.BUNDLE_LAUNCHER
@@ -61,7 +63,7 @@ ALLOWED_LIB = "libentry.so"
 # state, not work in progress: a release build snapshots them first and puts the
 # exact bytes back afterwards, so the worktree is clean again and an uncommitted
 # edit by someone else is never thrown away.
-GENERATED = ("launcher/AppScope/app.json5", "runtime-host/AppScope/app.json5")
+GENERATED = ("launcher/AppScope/app.json5",)
 
 
 def die(msg: str) -> "NoReturn":  # noqa: F821
@@ -97,6 +99,18 @@ def git(repo: Path, *args: str) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+def rel_to_repo(p: Path) -> str:
+    """How a path is recorded in a publishable manifest: repo-relative.
+
+    `manifest.json` travels with the artifacts, so an absolute path would leak
+    the builder's directory layout and mean nothing to anyone reading it.
+    """
+    try:
+        return Path(p).resolve().relative_to(env.HSL.resolve()).as_posix()
+    except ValueError:
+        return Path(p).name
+
+
 def snapshot_generated() -> dict[Path, bytes]:
     return {p: p.read_bytes() for p in (env.HSL / rel for rel in GENERATED) if p.is_file()}
 
@@ -125,7 +139,7 @@ def check_repos(allow_dirty: bool) -> dict:
             die(f"{name} repo missing: {repo}")
         paths = dirty_paths(repo)
         info[name] = {
-            "path": str(repo),
+            "path": rel_to_repo(repo),
             "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
             "head": git(repo, "rev-parse", "HEAD"),
             "head_short": git(repo, "rev-parse", "--short", "HEAD"),
@@ -138,7 +152,7 @@ def check_repos(allow_dirty: bool) -> dict:
 
 
 # ------------------------------------------------------------ runtime zip ----
-def build_runtime_zip(skip: bool) -> dict:
+def build_runtime_zip(skip: bool, expect_md5: bool = True) -> dict:
     out_dir = env.HSL_BUILD / "runtime-zip"
     zip_path = out_dir / ZIP_NAME
     if skip:
@@ -146,7 +160,10 @@ def build_runtime_zip(skip: bool) -> dict:
             die(f"--skip-runtime-zip but {zip_path} does not exist")
         print(f"  reusing {zip_path}")
     else:
-        sh([sys.executable, "-I", str(env.HSL / "scripts" / "build_runtime_zip.py")])
+        cmd = [sys.executable, "-I", str(env.HSL / "scripts" / "build_runtime_zip.py")]
+        if not expect_md5:
+            cmd.append("--no-expect-md5")
+        sh(cmd)
     if not zip_path.is_file():
         die(f"runtime zip not produced: {zip_path}")
 
@@ -173,7 +190,7 @@ def build_runtime_zip(skip: bool) -> dict:
             f"{m.get('engine_md5_stripped')} -- the archive is not the one just built")
 
     entry = {
-        "path": str(zip_path),
+        "path": rel_to_repo(zip_path),
         "bytes": zip_path.stat().st_size,
         "uncompressed_bytes": raw,
         "sha256": sha256_file(zip_path),
@@ -207,15 +224,16 @@ def build_launcher(skip_sign: bool) -> dict:
     if not unsigned.is_file():
         die(f"launcher HAP not produced: {unsigned}")
 
-    entry = {"unsigned_hap": str(unsigned), "unsigned_md5": md5_file(unsigned),
+    entry = {"unsigned_hap": rel_to_repo(unsigned),
+             "unsigned_md5": md5_file(unsigned),
              "unsigned_bytes": unsigned.stat().st_size}
     chosen = unsigned
     if signed.is_file() and not skip_sign:
         chosen = signed
-        entry.update({"hap": str(signed), "md5": md5_file(signed),
+        entry.update({"hap": rel_to_repo(signed), "md5": md5_file(signed),
                       "bytes": signed.stat().st_size})
     else:
-        entry.update({"hap": str(unsigned), "md5": entry["unsigned_md5"],
+        entry.update({"hap": entry["unsigned_hap"], "md5": entry["unsigned_md5"],
                       "bytes": entry["unsigned_bytes"]})
 
     with zipfile.ZipFile(chosen) as z:
@@ -253,22 +271,30 @@ def build_launcher(skip_sign: bool) -> dict:
 
 # --------------------------------------------------------------------- main --
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build + sign + verify HSL 3.0 release")
-    ap.add_argument("--label", default="")
+    ap = argparse.ArgumentParser(description="Build + sign + verify an HSL release")
+    ap.add_argument("--label", default="",
+                    help="artifact directory name, default <UTC timestamp>")
+    ap.add_argument("--release-name", default="",
+                    help="manifest `release` string, default \"HSL <label>\" "
+                         "(or \"HSL 3.1\" when no label is given)")
     ap.add_argument("--skip-sign", action="store_true")
     ap.add_argument("--skip-runtime-zip", action="store_true",
                     help="reuse build/hsl/runtime-zip/hsl-runtime-coreclr.zip")
     ap.add_argument("--skip-launcher", action="store_true")
     ap.add_argument("--allow-dirty", action="store_true")
+    ap.add_argument("--no-expect-md5", action="store_true",
+                    help="do not assert the author's proven engine md5 in "
+                         "build_runtime_zip.py (a new engine has not been measured yet)")
     args = ap.parse_args()
     label = args.label or time.strftime("%Y%m%d-%H%M%S")
+    release = args.release_name or (f"HSL {args.label}" if args.label else "HSL 3.1")
 
-    print(f"== HSL 3.0 release {label}")
+    print(f"== {release} release {label}")
     snap = snapshot_generated()
     repos = check_repos(args.allow_dirty)
 
     print("== runtime zip (engine + CoreCLR + FMOD + Spine + managed)")
-    runtime = build_runtime_zip(args.skip_runtime_zip)
+    runtime = build_runtime_zip(args.skip_runtime_zip, not args.no_expect_md5)
 
     launcher = {}
     if args.skip_launcher:
@@ -289,7 +315,7 @@ def main() -> int:
                         "md5": md5_file(dst), "sha256": sha256_file(dst)})
 
     manifest = {
-        "release": "HSL 3.0",
+        "release": release,
         "label": label,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "artifacts": "single launcher HAP + runtime zip (no runtime HAP, no AOT channel)",

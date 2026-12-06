@@ -10,14 +10,16 @@ packing step, so they are implemented here with `struct` only:
     patch_needed(path, old, new)   in-place .dynstr rewrite (same byte length)
     so_files(root)                 every `*.so*` below a directory
 
-The rewrite keeps the file size and every offset intact, which is why
-`build_runtime_hap.py` compares SHA-256 instead of sizes.
+The rewrite keeps the file size and every offset intact, which is why the payload
+checks compare SHA-256 instead of sizes.
 
 Self-check: `py -3 scripts/_hslbin.py <dir>` prints what both gates would report.
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -318,24 +320,59 @@ def _elf_extent(data: bytes, off: int) -> tuple[int, bytes] | None:
     return off + size, data[off:off + size]
 
 
+def _ascii_tail(proc, limit: int = 300) -> str:
+    """Printable tail of a failed subprocess' output.
+
+    Captured as **bytes** on purpose: `text=True` plus a WSL localised (UTF-16)
+    warning kills the stdout/stderr reader thread and leaves `returncode` None,
+    so a strict decode turns a working call into a phantom failure. Only ASCII
+    survives here, because the caller prints it to a console that may be GBK.
+    """
+    raw = (proc.stderr or b"") + (proc.stdout or b"")
+    text = raw.decode("utf-8", "replace")
+    kept = "".join(c if " " <= c <= "~" else " " for c in text)
+    return " ".join(kept.split())[-limit:]
+
+
 def add_dt_needed(path, needed=("libgcc_s.so.1", "libc.so")) -> list[str]:
-    """Give a NEEDED-less ELF its dependencies (via WSL patchelf).
+    """Give a NEEDED-less ELF its dependencies (via `patchelf`).
 
     musl only resolves an undefined symbol for a dlopen'd object through that
     object's own DT_NEEDED chain. MonoMod's embedded exception helper has no
     DT_NEEDED at all, so `_Unwind_RaiseException` (libgcc_s) and the libc symbols
     failed with "symbol not found" even though both libraries were already
     loaded. Returns the resulting NEEDED list.
+
+    `patchelf` is the one external tool the staging step needs. It is called
+    natively when it is on `PATH` (Linux, macOS, WSL, MSYS2/Git-Bash) and only
+    falls back to `wsl -e bash -lc patchelf ...` on Windows when no native copy
+    exists -- so a Linux/macOS builder never grows a dependency on WSL.
     """
     p = Path(path)
     if not p.is_file():
         raise ValueError(f"{p} missing")
-    wsl_path = "/mnt/" + str(p.drive).rstrip(":").lower() + "/" + str(p)[len(p.drive) + 1:].replace("\\", "/")
-    args = " ".join(f"--add-needed {n}" for n in needed)
-    cmd = f"patchelf {args} '{wsl_path}'"
-    proc = subprocess.run(["wsl", "-e", "bash", "-lc", cmd], capture_output=True, text=True)
+    absolute = p.resolve()
+    exe = shutil.which("patchelf")
+    if exe:
+        cmd = [exe]
+        for n in needed:
+            cmd += ["--add-needed", n]
+        cmd.append(str(absolute))
+        proc = subprocess.run(cmd, capture_output=True)
+    elif os.name == "nt":
+        drive = absolute.drive.rstrip(":").lower()
+        rest = absolute.as_posix().split(":", 1)[-1].lstrip("/")
+        wsl_path = f"/mnt/{drive}/{rest}"
+        args = " ".join(f"--add-needed {n}" for n in needed)
+        proc = subprocess.run(["wsl", "-e", "bash", "-lc",
+                               f"patchelf {args} '{wsl_path}'"],
+                              capture_output=True)
+    else:
+        raise ValueError(
+            "patchelf not found on PATH; install it "
+            "(apt install patchelf / brew install patchelf) -- see docs/building.md")
     if proc.returncode != 0:
-        raise ValueError(f"patchelf failed: {(proc.stderr or proc.stdout).strip()[:200]}")
+        raise ValueError(f"patchelf exited {proc.returncode}: {_ascii_tail(proc)}")
     info = elf_dynamic(p.read_bytes())
     if info is None or info.error:
         raise ValueError(f"patched ELF unreadable: {info.error if info else 'n/a'}")

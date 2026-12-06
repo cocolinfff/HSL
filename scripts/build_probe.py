@@ -49,7 +49,7 @@ def build_managed() -> Path:
     for name in ("0Harmony.dll", "MonoMod.Backports.dll", "MonoMod.ILHelpers.dll"):
         src = steam / name
         if not src.is_file():
-            sys.exit(f"!! {src} missing (set STS2_DIR in hsts.env)")
+            sys.exit(f"!! {src} missing (set STS2_DIR in hsl.env, docs/building.md 1)")
         copy_if_different(src, libs / name)
 
     out = OUT / "managed"
@@ -165,7 +165,7 @@ def stage_libs() -> None:
     # Loader test payloads: a real GDExtension-shaped library and a tiny TLS
     # probe, so the runtime-pack path can be exercised without shipping 220 MB.
     extra = [
-        (env.BUILD / "hap-payload" / "libspine_godot.android.template_release.arm64.so",
+        (env.PAYLOAD / "libspine_godot.android.template_release.arm64.so",
          "libspine_godot.android.template_release.arm64.so"),
         (env.HSL / "loader" / "probe" / "prebuilt" / "libtlsprobe.so", "libtlsprobe.so"),
         (env.BUILD / "syslibs" / "libc++_shared.so", "libc++_shared.so"),
@@ -192,14 +192,15 @@ def stage_libs() -> None:
 
 def prepare_project() -> None:
     poc = env.ROOT / "host-template"
-    alt = os.environ.get("HSL_HOST_TEMPLATE")
+    alt = env.HOST_TEMPLATE
     if alt and not (poc / "build-profile.json5").is_file():
-        poc = Path(alt)
+        poc = alt
         print(f"  host template: {poc}")
-    for name in ("package.json", ".npmrc", "local.properties", "hvigorfile.ts", "build-profile.json5"):
+    for name in ("package.json", ".npmrc", "hvigorfile.ts", "build-profile.json5"):
         if (poc / name).is_file():
             copy_if_different(poc / name, PROJECT / name)
     copy_if_different(poc / "hvigor" / "hvigor-config.json5", PROJECT / "hvigor" / "hvigor-config.json5")
+    env.write_local_properties(PROJECT)
 
     nm_src, nm_dst = poc / "node_modules", PROJECT / "node_modules"
     marker = Path("@ohos/hvigor/src/base/boot/hooks/exit.js")
@@ -233,7 +234,7 @@ def build_hap() -> None:
     run([env.NODE, hvigor, "assembleHap", "-p", "product=default", "-p", "buildMode=debug", "--no-daemon"],
         cwd=PROJECT,
         env_extra={
-            "DEVECO_SDK_HOME": str(env.OHOS_SDK.parent),
+            "DEVECO_SDK_HOME": str(env.deveco_sdk_home()),
             "OHOS_BASE_SDK_HOME": str(env.OHOS_SDK.parent),
             "PATH": str(env.HOST_JDK) + ";" + os.environ.get("PATH", ""),
         })

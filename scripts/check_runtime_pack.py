@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
-"""Validate a runtime pack, or a coreclr-channel runtime HAP.
+"""Validate a runtime pack, a coreclr-channel runtime HAP, or the 3.x runtime zip.
 
-Two modes:
+Three modes:
 
 1. Legacy engine pack (what the packed-engine runtime maps through hsl_elf):
 
     py -3 -I scripts/check_runtime_pack.py --zip build/release/runtime/runtime-sts2-lan-1.1.0-pack.zip
     py -3 -I scripts/check_runtime_pack.py --dir Download/HSL/runtimes/sts2-lan
 
-2. coreclr channel payload (`--hap` takes a .hap zip *or* a staged/unpacked
-   directory, i.e. anything with `libs/arm64-v8a/` or `libs/arm64/` below it):
+2. The shipped 3.x artifact, `hsl-runtime-coreclr.zip` (`libs/` + `managed/` at
+   the archive root, plus `runtime_manifest.json`):
+
+    py -3 -I scripts/check_runtime_pack.py --runtime-zip build/release/v3.1.0/hsl-runtime-coreclr.zip
+
+3. A coreclr-channel runtime HAP (`--hap` takes a .hap zip *or* a staged/unpacked
+   directory, i.e. anything with `libs/arm64-v8a/` or `libs/arm64/` below it).
+   This is the 2.x payload carrier; the layout check still applies to any staged
+   payload tree that keeps libs and assemblies in one directory:
 
     py -3 -I scripts/check_runtime_pack.py --hap build/hsl/runtime-app/coreclr/hsl-runtime-coreclr-unsigned.hap --channel coreclr
-    py -3 -I scripts/check_runtime_pack.py --hap runtime-host/entry
 
-   It gates on the failures we actually hit:
-     * every native + managed file the CLR needs is in the libs dir,
+   Modes 2 and 3 gate on the failures we actually hit:
+     * every native + managed file the CLR needs is present,
      * every `.dll` is a CLI assembly and none is an x64 ReadyToRun image
        (0x8007000B on `System.Private.CoreLib.dll`),
      * no `.so` still needs `libc.musl-aarch64.so.1` and no RPATH points outside
-       the HAP,
+       the payload,
      * `sts2.deps.json` targets linux-musl-arm64, its framework version matches
        `sts2.runtimeconfig.json`, and every asset it lists is really shipped,
      * `libcoreclr.so` carries a version stamp (not `Version N/A`),
@@ -177,7 +183,11 @@ def resolve_libs_root(root: Path) -> tuple[Path, str] | None:
     return None
 
 
-def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
+def coreclr_check(src: Source, libs_prefix: str, managed_prefix: str,
+                  allow_unversioned: bool) -> int:
+    """Gate a coreclr payload. `libs_prefix`/`managed_prefix` may be the same
+    (HAP: natives and assemblies share one directory) or different (the 3.x zip:
+    `libs/` and `managed/`)."""
     problems = 0
 
     def bad(msg: str) -> None:
@@ -185,29 +195,38 @@ def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
         problems += 1
         print(f"  !! {msg}")
 
-    libs = {n[len(prefix):]: n for n in src.names if n.startswith(prefix)}
-    print(f"  {prefix}*: {len(libs)} files")
+    libs = {n[len(libs_prefix):]: n for n in src.names if n.startswith(libs_prefix)}
+    managed = ({n[len(managed_prefix):]: n for n in src.names
+                if n.startswith(managed_prefix)}
+               if managed_prefix != libs_prefix else {})
+    shipped = {**libs, **managed}
+    print(f"  {libs_prefix}*: {len(libs)} files")
+    if managed_prefix != libs_prefix:
+        print(f"  {managed_prefix}*: {len(managed)} files")
     if not libs:
-        bad(f"no entries under {prefix}")
+        bad(f"no entries under {libs_prefix}")
         return problems
     for name in libs:
         if "/" in name:
-            bad(f"{prefix}{name}: nested directories are not loadable on OHOS")
+            bad(f"{libs_prefix}{name}: nested directories are not loadable on OHOS")
 
     # 1. required files ------------------------------------------------------
-    for name in CORECLR_NATIVE + CORECLR_MANAGED:
+    for name in CORECLR_NATIVE:
         if name not in libs:
-            bad(f"missing {prefix}{name}")
+            bad(f"missing {libs_prefix}{name}")
+    for name in CORECLR_MANAGED:
+        if name not in shipped:
+            bad(f"missing {managed_prefix}{name}")
 
     # 2. managed PE gate -----------------------------------------------------
     counts: dict[str, int] = {}
-    for name, full in sorted(libs.items()):
+    for name, full in sorted(shipped.items()):
         if not name.lower().endswith(".dll"):
             continue
         verdict = binlib.managed_verdict(binlib.pe_info(src.read(full)))
         counts[verdict.bucket] = counts.get(verdict.bucket, 0) + 1
         if not verdict.ok:
-            bad(f"{prefix}{name}: {verdict.problem}")
+            bad(f"{full}: {verdict.problem}")
     print("  assemblies: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
 
     # 3. ELF gate -----------------------------------------------------------
@@ -217,7 +236,7 @@ def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
             continue
         bad_msgs, notes = binlib.elf_gate(name, src.read(full))
         for msg in bad_msgs:
-            bad(f"{prefix}{msg}")
+            bad(msg)
         for note in notes:
             print(f"  -- {note}")
         info = binlib.elf_dynamic(src.read(full))
@@ -230,37 +249,37 @@ def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
     # 4. deps.json / runtimeconfig.json -------------------------------------
     deps_name, rc_name = "sts2.deps.json", "sts2.runtimeconfig.json"
     deps = rc = None
-    if deps_name in libs:
+    if deps_name in shipped:
         try:
-            deps = json.loads(src.read(libs[deps_name]).decode("utf-8-sig"))
+            deps = json.loads(src.read(shipped[deps_name]).decode("utf-8-sig"))
         except (ValueError, UnicodeDecodeError) as exc:
-            bad(f"{prefix}{deps_name}: not valid JSON ({exc})")
-    if rc_name in libs:
+            bad(f"{shipped[deps_name]}: not valid JSON ({exc})")
+    if rc_name in shipped:
         try:
-            rc = json.loads(src.read(libs[rc_name]).decode("utf-8-sig"))
+            rc = json.loads(src.read(shipped[rc_name]).decode("utf-8-sig"))
         except (ValueError, UnicodeDecodeError) as exc:
-            bad(f"{prefix}{rc_name}: not valid JSON ({exc})")
+            bad(f"{shipped[rc_name]}: not valid JSON ({exc})")
 
     if deps is not None:
         target_name = deps.get("runtimeTarget", {}).get("name", "")
         print(f"  runtimeTarget: {target_name}")
         if not target_name.endswith("/" + RID):
-            bad(f"{prefix}{deps_name}: runtimeTarget does not end with /{RID}")
+            bad(f"{shipped[deps_name]}: runtimeTarget does not end with /{RID}")
         rid = target_name.rsplit("/", 1)[-1]
         keys = [k for k in deps.get("targets", {}) if k.endswith("/" + rid)]
         if not keys:
-            bad(f"{prefix}{deps_name}: no target for {rid}")
+            bad(f"{shipped[deps_name]}: no target for {rid}")
         for key in keys:
             pack_versions = set()
             for lib, assets in deps["targets"][key].items():
                 for section in ("runtime", "native", "resources"):
                     for asset in assets.get(section, {}):
-                        # The HAP ships every managed assembly flat in libs/, so
-                        # a package path such as lib/net8.0/Foo.dll is satisfied
-                        # by libs/arm64/Foo.dll.
+                        # Assemblies ship flat, so a package path such as
+                        # lib/net8.0/Foo.dll is satisfied by libs/Foo.dll or
+                        # managed/Foo.dll.
                         base = asset.rsplit("/", 1)[-1]
-                        if base not in libs:
-                            bad(f"{prefix}{deps_name}: {lib}/{section} asset {asset} "
+                        if base not in shipped:
+                            bad(f"{shipped[deps_name]}: {lib}/{section} asset {asset} "
                                 f"({base}) is not shipped")
                 # e.g. "Microsoft.NETCore.App.Runtime.linux-musl-arm64/9.0.17"
                 if lib.startswith("Microsoft.NETCore.App.Runtime.") and "/" in lib:
@@ -275,7 +294,7 @@ def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
                     got = wanted.get("Microsoft.NETCore.App")
                     print(f"  runtimeconfig Microsoft.NETCore.App: {got}")
                     if got not in pack_versions:
-                        bad(f"{prefix}{rc_name}: Microsoft.NETCore.App {got} != deps "
+                        bad(f"{shipped[rc_name]}: Microsoft.NETCore.App {got} != deps "
                             f"{'/'.join(sorted(pack_versions))}")
 
     # 5. libcoreclr.so version stamp ---------------------------------------
@@ -284,7 +303,7 @@ def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
         m = LIBCODECLR_VERSION.search(blob)
         if m is None:
             if not allow_unversioned:
-                bad(f"{prefix}libcoreclr.so: no '@(#)Version ... @Commit: ...' stamp")
+                bad(f"{libs['libcoreclr.so']}: no '@(#)Version ... @Commit: ...' stamp")
             else:
                 print("  -- libcoreclr.so: no version stamp (allowed)")
         else:
@@ -292,16 +311,16 @@ def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
             commit = m.group(2).decode("ascii", "replace")
             print(f"  libcoreclr.so Version {version} Commit {commit}")
             if version == "N/A" and not allow_unversioned:
-                bad(f"{prefix}libcoreclr.so is an unstamped build (Version N/A); "
+                bad(f"{libs['libcoreclr.so']} is an unstamped build (Version N/A); "
                     "pass --allow-unversioned-coreclr to accept it")
 
     # 6. Windows leftovers ---------------------------------------------------
-    for name, full in sorted(libs.items()):
+    for name, full in sorted(shipped.items()):
         low = name.lower()
         if low in WINDOWS_NATIVE or (low.startswith("mscordaccore_") and low.endswith(".dll")):
-            bad(f"{prefix}{name}: Windows native .NET library")
+            bad(f"{full}: Windows native .NET library")
         elif low.endswith(".exe"):
-            bad(f"{prefix}{name}: Windows executable")
+            bad(f"{full}: Windows executable")
     for name in src.names:
         if name.startswith("resources/rawfile/dotnet"):
             bad(f"{name}: stale extracted payload (rawfile/dotnet is dead since hsl_extract_dotnet was removed)")
@@ -311,16 +330,68 @@ def coreclr_check(src: Source, prefix: str, allow_unversioned: bool) -> int:
     return problems
 
 
+def runtime_zip_check(src: Source) -> int:
+    """Cross-check hsl-runtime-coreclr.zip against the manifest inside it."""
+    problems = 0
+    if "runtime_manifest.json" not in src.names:
+        print("  !! runtime_manifest.json missing: the archive cannot say what built it")
+        return 1
+    manifest = json.loads(src.read("runtime_manifest.json").decode("utf-8"))
+    print(f"  manifest: format={manifest.get('format')} channel={manifest.get('channel')} "
+          f"version={manifest.get('version')}")
+    if "libs/libgodot.so" in src.names:
+        engine_md5 = hashlib.md5(src.read("libs/libgodot.so")).hexdigest()
+        if engine_md5 != manifest.get("engine_md5_stripped"):
+            print(f"  !! libs/libgodot.so md5 {engine_md5} != manifest "
+                  f"{manifest.get('engine_md5_stripped')}")
+            problems += 1
+        else:
+            print(f"  libs/libgodot.so md5 {engine_md5} (matches the manifest)")
+    stray = [n for n in src.names
+             if n != "runtime_manifest.json" and not n.startswith(("libs/", "managed/"))]
+    for name in stray:
+        print(f"  !! {name}: only libs/, managed/ and runtime_manifest.json may ship")
+        problems += 1
+    counts = manifest.get("counts") or {}
+    actual = {
+        "so": len([n for n in src.names if n.startswith("libs/")]),
+        "dll": len([n for n in src.names if n.startswith("managed/") and n.endswith(".dll")]),
+        "json": len([n for n in src.names if n.startswith("managed/") and n.endswith(".json")]),
+    }
+    for key, got in actual.items():
+        want = counts.get(key)
+        if want is not None and want != got:
+            print(f"  !! manifest counts.{key}={want} but the archive has {got}")
+            problems += 1
+    print("  counts: " + ", ".join(f"{k}={v}" for k, v in actual.items()))
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--zip", type=Path, help="legacy engine runtime pack (.zip)")
     ap.add_argument("--dir", type=Path, help="legacy engine runtime pack (directory)")
     ap.add_argument("--hap", type=Path, help="runtime HAP (.hap) or staged/unpacked directory")
+    ap.add_argument("--runtime-zip", type=Path,
+                    help="hsl-runtime-coreclr.zip (libs/ + managed/ at the archive root)")
     ap.add_argument("--channel", default="coreclr", choices=["coreclr"],
                     help="payload flavour to validate for --hap (default: coreclr)")
     ap.add_argument("--allow-unversioned-coreclr", action="store_true",
                     help="accept a libcoreclr.so built without a version stamp (Version N/A)")
     args = ap.parse_args()
+
+    if args.runtime_zip:
+        p = args.runtime_zip
+        if not p.is_file():
+            sys.exit(f"!! {p} does not exist")
+        src = Source(p)
+        print(f"runtime zip {p} ({p.stat().st_size / 1048576.0:.1f} MiB, "
+              f"channel={args.channel})")
+        problems = runtime_zip_check(src)
+        problems += coreclr_check(src, "libs/", "managed/", args.allow_unversioned_coreclr)
+        src.close()
+        print("OK" if problems == 0 else f"{problems} problem(s)")
+        return 0 if problems == 0 else 1
 
     if args.hap:
         root = args.hap
@@ -335,13 +406,13 @@ def main() -> int:
         if prefix is None:
             sys.exit(f"!! {root} contains no {' or '.join(LIBS_PREFIXES)} entries")
         print(f"coreclr check {root} (channel={args.channel})")
-        problems = coreclr_check(src, prefix, args.allow_unversioned_coreclr)
+        problems = coreclr_check(src, prefix, prefix, args.allow_unversioned_coreclr)
         src.close()
         print("OK" if problems == 0 else f"{problems} problem(s)")
         return 0 if problems == 0 else 1
 
     if not args.zip and not args.dir:
-        sys.exit("pass --zip/--dir (engine pack) or --hap (coreclr payload)")
+        sys.exit("pass --zip/--dir (engine pack), --runtime-zip (3.x zip) or --hap (coreclr payload)")
 
     if args.zip:
         with zipfile.ZipFile(args.zip) as z:

@@ -13,10 +13,25 @@ and maps every library with `hsl_elf_loader` (anonymous RW -> RX, because OHOS
 refuses dlopen() of a .so that did not arrive inside a signed HAP).
 
 What goes in
-    libs/      the *stripped* engine (`libgodot.so`) + 22 CoreCLR/FMOD/Spine/
-               C++/OpenSSL/exhelper libraries
-    managed/   187 `.dll` + 4 `.json` (sts2.dll, GodotSharp, 0Harmony, BCL, ...)
+    libs/      the *stripped* engine (`libgodot.so`) + 23 CoreCLR/FMOD/Spine/
+               libc++/OpenSSL/exhelper libraries
+    managed/   186 `.dll` + 4 `.json` (sts2.dll, GodotSharp, 0Harmony, BCL, ...;
+               debug-only leftovers such as HslStartupProbe.dll are dropped)
     runtime_manifest.json   format/channel/version + engine md5 + per-file md5
+
+Where it comes from (assembled directly, no HAP carrier involved)
+    libs/libgodot.so     HSL_ENGINE_SRC/bin, `llvm-strip --strip-all`
+    libs/*               `build/hap-payload` (HSL_PAYLOAD: FMOD, Spine, the
+                         GDExtensions) and `build/hsl/dotnet` (every `.so` that
+                         stage_dotnet.py + fix_deps.py staged: CoreCLR, OpenSSL,
+                         libstdc++/libgcc, libmm_exhelper, ...), plus the SDK's
+                         `libc++_shared.so`
+    managed/*            every `.dll`/`.json` of `build/hsl/dotnet`
+
+`libc++_shared.so` used to arrive implicitly: the 2.x runtime HAP linked the
+shared STL, so hvigor injected it. The SDK copy shipped here
+(`native/llvm/lib/aarch64-linux-ohos/libc++_shared.so`) is byte-identical to the
+one inside the 3.1.0 release zip (md5 5297ec9b394612dc8602abae70b1444d).
 
 What never goes in
     `sts2.so`    the 123 MiB AOT composite image; CoreCLR does not need it and
@@ -29,8 +44,9 @@ to do while packaging, so the proven on-device behaviour is unchanged.
 
 Usage
     py -3 -I scripts/build_runtime_zip.py
-    py -3 -I scripts/build_runtime_zip.py --engine D:/py/godot-hsl-ohos/bin/libgodot....so
+    py -3 -I scripts/build_runtime_zip.py --engine engine/godot/bin/libgodot....so
     py -3 -I scripts/build_runtime_zip.py --payload-dir build/hsl/runtime-zip/payload
+    py -3 -I scripts/build_runtime_zip.py --hap <runtime HAP>   # explicit only
     py -3 -I scripts/build_runtime_zip.py --no-strip          # keep symbols
 
 Output (all under build/, git-ignored)
@@ -68,14 +84,34 @@ RUNTIME_VERSION = "3.0.0"
 EXPECT_ENGINE_MD5 = "99f2f62985b13dd1450904177fdc00fa"
 EXPECT_ENGINE_MD5_STRIPPED = "fe8e12b43834fdbf1e312d1cee64a175"
 
+# `libc++_shared.so` as taken from the OpenHarmony NDK the payload was proven with
+# (API 23). Advisory only: with another NDK the archive is still valid, just not
+# byte-identical to the measured one.
+LIBCXX_PROVEN_MD5 = "5297ec9b394612dc8602abae70b1444d"
+
 # The 123 MiB AOT composite image and the HAP's own library.
 EXCLUDE_SO = {"sts2.so", "libentry.so"}
+# Owned by stage_engine(): a payload source must never overwrite the *stripped*
+# engine that build_release.py verifies by md5.
+ENGINE_NAME_ZIP = "libgodot.so"
 
-# The proven payload carrier: the CoreCLR runtime HAP built by
-# scripts/build_runtime_hap.py. It is an *input* here (it is never shipped in
-# 3.0); taking the file set from it is what stops the zip from drifting away from
-# the combination that actually booted on the device.
-RUNTIME_HAP_DIR = env.HSL_BUILD / "runtime-app" / CHANNEL
+# Staged inputs for direct assembly. `build/hap-payload` (HSL_PAYLOAD) holds the
+# engine's GDExtension side: FMOD and Spine. Everything .NET -- CoreCLR host,
+# OpenSSL 3, the Alpine libstdc++/libgcc pair, the Harmony MM exception helper --
+# is what stage_dotnet.py + fix_deps.py left patched in build/hsl/dotnet.
+DOTNET_DIR = env.HSL_BUILD / "dotnet"
+ENGINE_LIBS = [
+    "libGodotFmod.android.template_release.arm64.so",
+    "libfmod.so",
+    "libfmodstudio.so",
+    "libspine_godot.android.template_release.arm64.so",
+]
+# libc++_shared.so is resolved by soname from the engine and both GDExtensions.
+LIBCXX_CANDIDATES = (
+    env.PAYLOAD / "libc++_shared.so",
+    env.OHOS_SDK / "native" / "llvm" / "lib" / "aarch64-linux-ohos" / "libc++_shared.so",
+    env.BUILD / "syslibs" / "libc++_shared.so",
+)
 
 OUT_DIR = env.HSL_BUILD / "runtime-zip"
 
@@ -83,6 +119,18 @@ OUT_DIR = env.HSL_BUILD / "runtime-zip"
 def die(msg: str) -> "NoReturn":  # noqa: F821
     print(f"!! {msg}")
     raise SystemExit(1)
+
+
+def rel_to_repo(p: Path) -> str:
+    """A path as written into a manifest: repo-relative when possible.
+
+    Manifests are published next to the artifacts, so an absolute path would
+    both leak the builder's directory layout and mean nothing to anyone else.
+    """
+    try:
+        return p.resolve().relative_to(env.HSL.resolve()).as_posix()
+    except ValueError:
+        return p.name
 
 
 def md5_file(path: Path) -> str:
@@ -191,7 +239,7 @@ def stage_engine(engine: Path, dest: Path, strip: bool) -> dict:
         shutil.copy2(engine, dest)
         stripped_md5 = raw_md5
 
-    info = {"source": str(engine), "engine_md5": raw_md5,
+    info = {"source": rel_to_repo(engine), "engine_md5": raw_md5,
             "engine_md5_stripped": stripped_md5,
             "engine_bytes": dest.stat().st_size,
             "stripped": bool(strip)}
@@ -206,22 +254,77 @@ def stage_engine(engine: Path, dest: Path, strip: bool) -> dict:
 
 
 # ------------------------------------------------------------------ payload ---
-def newest_runtime_hap() -> Path | None:
-    """The payload carrier. Prefer the unsigned build: the signed copy is the same
-    archive plus a signature block, so either answers and unsigned is cheaper."""
-    if not RUNTIME_HAP_DIR.is_dir():
-        return None
-    for pattern in ("hsl-runtime-*-unsigned.hap", "*-unsigned.hap"):
-        found = sorted(RUNTIME_HAP_DIR.glob(pattern), key=lambda p: p.stat().st_mtime)
-        if found:
-            return found[-1]
-    signed = sorted(RUNTIME_HAP_DIR.glob("*-signed.hap"), key=lambda p: p.stat().st_mtime)
-    return signed[-1] if signed else None
+def find_libcxx() -> Path:
+    for cand in LIBCXX_CANDIDATES:
+        if cand.is_file():
+            return cand
+    die("libc++_shared.so not found; looked in:\n   "
+        + "\n   ".join(str(c) for c in LIBCXX_CANDIDATES)
+        + "\n   it normally comes from <OHOS_SDK>/native/llvm/lib/aarch64-linux-ohos/"
+          " -- set OHOS_SDK in hsl.env (docs/building.md 1.1)")
+
+
+def stage_engine_libs(libs: Path) -> int:
+    """FMOD, Spine and the two GDExtensions straight out of HSL_PAYLOAD."""
+    missing = [n for n in ENGINE_LIBS if not (env.PAYLOAD / n).is_file()]
+    if missing:
+        die("engine payload incomplete: " + ", ".join(missing) + "\n"
+            f"   expected in {env.PAYLOAD} (HSL_PAYLOAD); stage it first "
+            "(docs/building.md)")
+    for name in ENGINE_LIBS:
+        shutil.copy2(env.PAYLOAD / name, libs / name)
+    libcxx = find_libcxx()
+    shutil.copy2(libcxx, libs / "libc++_shared.so")
+    print(f"  libc++_shared.so <- {libcxx} ({human(libcxx.stat().st_size)})")
+    # A note, not a gate: the NDK decides these bytes. The proven archive used the
+    # API 23 copy; DevEco's bundled SDK (API 26) ships a different one.
+    actual = md5_file(libs / "libc++_shared.so")
+    if actual != LIBCXX_PROVEN_MD5:
+        print(f"  --  libc++_shared.so md5 {actual} != the proven {LIBCXX_PROVEN_MD5};\n"
+              "      it came from the NDK in OHOS_SDK, so pin OHOS_SDK to the NDK the "
+              "payload\n      was verified with (docs/building.md 1.1) before shipping")
+    return len(ENGINE_LIBS) + 1
+
+
+def stage_dotnet(dotnet: Path, libs: Path, managed: Path) -> int:
+    """`.so*` -> libs/, `.dll`/`.json` -> managed/ out of the staged .NET tree.
+
+    `build/hsl/dotnet` is the single source of truth: fix_deps.py rewrote the
+    DT_NEEDED entries of every native in place, so nothing may copy an unpatched
+    original over them.
+    """
+    if not dotnet.is_dir():
+        die(f"{dotnet} missing; run scripts/stage_dotnet.py then scripts/fix_deps.py")
+    natives = assemblies = 0
+    extra: list[str] = []
+    for f in sorted(dotnet.iterdir()):
+        if not f.is_file():
+            continue
+        name = f.name
+        if ".so" in name:
+            if name in EXCLUDE_SO or name == ENGINE_NAME_ZIP:
+                die(f"{dotnet / name} is a HAP/AOT leftover and must not be staged")
+            shutil.copy2(f, libs / name)
+            natives += 1
+        elif name.endswith(".dll") or name.endswith(".json"):
+            shutil.copy2(f, managed / name)
+            assemblies += 1
+        else:
+            extra.append(name)
+    if extra:
+        print(f"  skipped {len(extra)} non-payload file(s) in {dotnet.name}: "
+              + ", ".join(extra[:6]) + (" ..." if len(extra) > 6 else ""))
+    print(f"  dotnet: {natives} native, {assemblies} managed")
+    return assemblies
 
 
 def unpack_hap(hap: Path, libs: Path, managed: Path) -> int:
-    """libs/arm64-v8a/* from the runtime HAP -> libs/ (minus sts2.so, libentry.so)
-    and managed/ (the .dll/.json that sat next to them)."""
+    """libs/arm64-v8a/* of an existing runtime HAP -> libs/ and managed/.
+
+    Deprecated escape hatch (`--hap` only, never automatic): reproduces the file
+    set of an archive that already booted. libgodot.so is skipped so the freshly
+    built stripped engine is never replaced by the HAP's copy.
+    """
     prefix = "libs/arm64-v8a/"
     count = 0
     with zipfile.ZipFile(hap) as z:
@@ -239,33 +342,62 @@ def unpack_hap(hap: Path, libs: Path, managed: Path) -> int:
                 dst = managed / name
             else:
                 continue
+            if dst.name == ENGINE_NAME_ZIP:
+                print(f"  payload {prefix}{name} ignored (engine comes from --engine)")
+                continue
             dst.write_bytes(z.read(info))
             count += 1
     return count
 
 
-def stage_payload(payload_src: str, libs: Path, managed: Path) -> dict:
+def copy_payload_dir(src: Path, libs: Path, managed: Path) -> int:
+    """`--payload-dir`: an already-unpacked libs/ + managed/ pair."""
+    if not (src / "libs").is_dir() or not (src / "managed").is_dir():
+        die(f"--payload-dir {src} must contain libs/ and managed/")
+    stray = sorted(p.name for p in (src / "libs").iterdir() if p.name in EXCLUDE_SO)
+    if stray:
+        die(f"{stray} must not be in libs/ (sts2.so is AOT-only, libentry.so is the HAP)")
+    count = 0
+    for group, dst in (("libs", libs), ("managed", managed)):
+        for p in sorted((src / group).iterdir()):
+            if not p.is_file():
+                continue
+            if group == "libs" and p.name == ENGINE_NAME_ZIP:
+                print("  payload libs/libgodot.so ignored (engine comes from --engine)")
+                continue
+            shutil.copy2(p, dst / p.name)
+            count += 1
+    return count
+
+
+def stage_payload(payload_src: str, hap_src: str, libs: Path, managed: Path) -> dict:
+    """Fill libs/ (engine already staged) and managed/ from the staged trees.
+
+    Default is direct assembly -- no runtime HAP carrier, which is what made the
+    zip depend on a v2 build step:
+
+        libs/     build/hap-payload (FMOD/Spine/GDExtensions) + libc++_shared.so
+                  + every `.so` of build/hsl/dotnet
+        managed/  every `.dll`/`.json` of build/hsl/dotnet
+    """
     libs.mkdir(parents=True, exist_ok=True)
     managed.mkdir(parents=True, exist_ok=True)
 
     if payload_src:
         src = Path(payload_src)
-        if not (src / "libs").is_dir() or not (src / "managed").is_dir():
-            die(f"--payload-dir {src} must contain libs/ and managed/")
-        for group, dst in (("libs", libs), ("managed", managed)):
-            for p in sorted((src / group).iterdir()):
-                if p.is_file():
-                    shutil.copy2(p, dst / p.name)
-        origin = str(src)
-    else:
-        hap = newest_runtime_hap()
-        if hap is None:
-            die("no payload source: pass --payload-dir <dir with libs/ and managed/>, or\n"
-                f"   build the CoreCLR payload carrier first (expected a HAP in\n"
-                f"   {RUNTIME_HAP_DIR})")
-        print(f"  payload <- {hap} ({human(hap.stat().st_size)})")
+        copy_payload_dir(src, libs, managed)
+        origin = rel_to_repo(src)
+    elif hap_src:
+        hap = Path(hap_src)
+        if not hap.is_file():
+            die(f"--hap {hap} does not exist")
+        print(f"  payload <- {hap} ({human(hap.stat().st_size)})  [deprecated carrier]")
         unpack_hap(hap, libs, managed)
-        origin = str(hap)
+        origin = rel_to_repo(hap)
+    else:
+        stage_engine_libs(libs)
+        stage_dotnet(DOTNET_DIR, libs, managed)
+        origin = f"staged: {rel_to_repo(env.PAYLOAD)} + {rel_to_repo(DOTNET_DIR)}"
 
     # Nothing from the AOT world may sneak back in.
     stray = sorted(p.name for p in libs.iterdir() if p.name in EXCLUDE_SO)
@@ -278,8 +410,8 @@ def stage_payload(payload_src: str, libs: Path, managed: Path) -> dict:
     print(f"  libs: {len(sos)} files, managed: {len(dlls)} .dll + {len(jsons)} .json")
     if not (managed / "sts2.dll").is_file():
         die(f"managed/sts2.dll missing in {managed} -- the payload is incomplete")
-    if not (libs / "libgodot.so").is_file():
-        die(f"libs/libgodot.so missing in {libs}")
+    if not (libs / ENGINE_NAME_ZIP).is_file():
+        die(f"libs/{ENGINE_NAME_ZIP} missing in {libs}")
     return {"origin": origin, "so": len(sos), "dll": len(dlls), "json": len(jsons)}
 
 
@@ -326,7 +458,8 @@ def main() -> int:
     ap.add_argument("--payload-dir", default="",
                     help="already-unpacked payload with libs/ and managed/")
     ap.add_argument("--from-hap", default="",
-                    help="runtime HAP to take libs/ + managed/ from (default: newest)")
+                    help="deprecated: take libs/ + managed/ from this runtime HAP "
+                         "instead of the staged trees (never automatic)")
     ap.add_argument("--out-dir", default=str(OUT_DIR))
     ap.add_argument("--no-strip", action="store_true", help="keep the engine's symbols")
     ap.add_argument("--allow-stale-engine", action="store_true",
@@ -353,7 +486,7 @@ def main() -> int:
     engine = pick_engine(args.engine, args.allow_stale_engine)
     print(f"  engine <- {engine} ({human(engine.stat().st_size)})")
     engine_info = stage_engine(engine, libs / "libgodot.so", not args.no_strip)
-    files_info = stage_payload(args.from_hap or args.payload_dir, libs, managed)
+    files_info = stage_payload(args.payload_dir, args.from_hap, libs, managed)
 
     manifest = {
         "format": FORMAT,

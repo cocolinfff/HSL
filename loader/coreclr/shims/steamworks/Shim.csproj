@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Drop-in replacement for Steamworks.NET.
+
+       Same assembly name and version as the one the game ships with
+       (Steamworks.NET, Version=1.0.0.0, PublicKeyToken=null), so the game's
+       IL binds to it unchanged. Everything Steam would do is asked of a relay
+       process on the PC over TCP instead.
+
+       gen/ is produced by the StS2Patcher emit-shim mode, which copies the
+       declarations (enum values, field names, handle types) out of the real
+       assembly. Only the types that do something are written by hand. -->
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <AssemblyName>Steamworks.NET</AssemblyName>
+    <RootNamespace>Steamworks</RootNamespace>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>CS0649;CS0169;CS1591;CS8618;CS0414;CS0162;CS0067</NoWarn>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="gen/Types.g.cs" />
+    <Compile Include="gen/Stubs.g.cs" />
+    <Compile Include="*.cs" />
+  </ItemGroup>
+
+</Project>

@@ -103,26 +103,25 @@ def die(msg: str) -> None:
 
 def sdk_tool_dir() -> Path:
     """`<devEco>/sdk/default/<openharmony|hms>/toolchains/lib` -- the directory
-    that holds hap-sign-tool.jar / app_packing_tool.jar."""
-    roots = []
-    override = os.environ.get("DEVECO_SDK_HOME", "").strip()
-    if override:
-        roots.append(Path(override))
-    roots.append(Path("C:/Program Files/Huawei/DevEco Studio/sdk"))
-    for root in roots:
+    that holds hap-sign-tool.jar / app_packing_tool.jar.
+
+    The SDK root comes from `DEVECO_SDK_HOME` (hsl.env or env); no path is
+    assumed beyond what that variable names.
+    """
+    for root in dict.fromkeys((env.deveco_sdk_home(), env.OHOS_SDK.parent)):
         for flavour in ("openharmony", "hms"):
             d = root / "default" / flavour / "toolchains" / "lib"
             if (d / "hap-sign-tool.jar").is_file():
                 return d
-    die("hap-sign-tool.jar not found (set DEVECO_SDK_HOME to DevEco Studio's sdk dir)")
+    die("hap-sign-tool.jar not found (set DEVECO_SDK_HOME to DevEco Studio's sdk dir, "
+        "docs/building.md section 1.1)")
 
 
 def java() -> Path:
-    for cand in (env.HOST_JDK / "java.exe", env.HOST_JDK / "java",
-                 Path("C:/Program Files/Huawei/DevEco Studio/jbr/bin/java.exe")):
+    for cand in (env.HOST_JDK / "java.exe", env.HOST_JDK / "java"):
         if cand.is_file():
             return cand
-    die(f"java not found (HOST_JDK={env.HOST_JDK})")
+    die(f"java not found (set HOST_JDK to a JDK 21 bin directory; now {env.HOST_JDK})")
 
 
 def mask(cmd: list, secrets: list) -> str:
@@ -230,7 +229,7 @@ def assemble(version_code: int | None, bundle: str | None,
              "-p", "buildMode=release", "--no-daemon"],
             cwd=PROJECT,
             env_extra={
-                "DEVECO_SDK_HOME": launcher._deveco_sdk_home(),
+                "DEVECO_SDK_HOME": str(env.deveco_sdk_home()),
                 "OHOS_BASE_SDK_HOME": str(env.OHOS_SDK.parent),
                 "PATH": str(env.HOST_JDK) + os.pathsep + os.environ.get("PATH", ""),
             })
@@ -558,7 +557,7 @@ def sign_via_hvigor(version_code: int, args, bundle: str) -> Path:
              "-p", "buildMode=release", "--no-daemon"],
             cwd=PROJECT,
             env_extra={
-                "DEVECO_SDK_HOME": launcher._deveco_sdk_home(),
+                "DEVECO_SDK_HOME": str(env.deveco_sdk_home()),
                 "OHOS_BASE_SDK_HOME": str(env.OHOS_SDK.parent),
                 "PATH": str(env.HOST_JDK) + os.pathsep + os.environ.get("PATH", ""),
             },

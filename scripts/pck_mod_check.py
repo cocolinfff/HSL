@@ -7,8 +7,8 @@ plain `load_resource_pack`), or does it *add* content the game has to register
 in C# (`ModManager`, which cannot run here)?
 
     py -3 -I scripts/pck_mod_check.py \
-        --base "D:/SteamLibrary/steamapps/common/Slay the Spire 2/SlayTheSpire2.pck" \
-        --mod "D:/.../3787753911/LieRenTVmod.pck"
+        --base "<Steam>/steamapps/common/Slay the Spire 2/SlayTheSpire2.pck" \
+        --mod "<Workshop>/3787753911/LieRenTVmod.pck"
 
 Exit code 0 = pack is mountable, 2 = pack needs ModManager, 3 = dangerous
 overrides found (reported but still mountable).

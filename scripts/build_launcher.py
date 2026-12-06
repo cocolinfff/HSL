@@ -139,16 +139,19 @@ def prepare_project() -> None:
     (PROJECT / "build-profile.json5").write_text(BUILD_PROFILE, encoding="utf-8")
 
     template = env.ROOT / "host-template"
-    for name in ("package.json", ".npmrc", "local.properties", "hvigorfile.ts"):
+    for name in ("package.json", ".npmrc", "hvigorfile.ts"):
         copy_if_different(template / name, PROJECT / name)
     copy_if_different(template / "hvigor" / "hvigor-config.json5",
                       PROJECT / "hvigor" / "hvigor-config.json5")
+    # `local.properties` is generated, not copied: it only carries the SDK path
+    # and used to be a tracked file with the author's own directory in it.
+    print(f"  local.properties sdk.dir={env.gradle_quote(env.deveco_sdk_home())}")
+    env.write_local_properties(PROJECT)
 
     nm_src, nm_dst = template / "node_modules", PROJECT / "node_modules"
-    if not nm_src.is_dir():
-        alt = os.environ.get("HSL_HOST_TEMPLATE")
-        if alt:
-            nm_src = Path(alt) / "node_modules"
+    if not nm_src.is_dir() and env.HOST_TEMPLATE:
+        nm_src = env.HOST_TEMPLATE / "node_modules"
+        print(f"  host template: {env.HOST_TEMPLATE}")
     marker = Path("@ohos/hvigor/src/base/boot/hooks/exit.js")
     if nm_src.is_dir() and not (nm_dst / marker).is_file():
         if nm_dst.exists():
@@ -204,28 +207,17 @@ def purge_stale_native_outputs() -> None:
     ENTRY_LIBS.mkdir(parents=True, exist_ok=True)
 
 
-def _deveco_sdk_home() -> str:
-    override = os.environ.get("DEVECO_SDK_HOME", "").strip()
-    if override and Path(override).is_dir():
-        return override
-    cand = Path("C:/Program Files/Huawei/DevEco Studio/sdk")
-    if cand.is_dir():
-        return str(cand)
-    return str(env.OHOS_SDK.parent)
-
-
 def build_hap() -> Path:
     hvigor = PROJECT / "node_modules" / "@ohos" / "hvigor" / "bin" / "hvigor.js"
     if not hvigor.is_file():
         sys.exit(f"!! {hvigor} missing")
     if HAP_BUILD.is_file():
         HAP_BUILD.unlink()
-    deveco_sdk = _deveco_sdk_home()
     run([env.NODE, hvigor, "assembleHap", "-p", "product=default",
          "-p", f"buildMode={BUILD_MODE}", "--no-daemon"],
         cwd=PROJECT,
         env_extra={
-            "DEVECO_SDK_HOME": deveco_sdk,
+            "DEVECO_SDK_HOME": str(env.deveco_sdk_home()),
             "OHOS_BASE_SDK_HOME": str(env.OHOS_SDK.parent),
             "PATH": str(env.HOST_JDK) + os.pathsep + os.environ.get("PATH", ""),
         })

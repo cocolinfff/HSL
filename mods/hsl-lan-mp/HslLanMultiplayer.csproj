@@ -2,8 +2,8 @@
   <!--
     Built-in HSL mod for the CoreCLR runtime channel.
 
-    The AOT channel bakes LanMultiplayerPatches.cs into sts2.so (see
-    D:/py/Hsts1/patches/STS2Ohos + scripts/weave-and-aot.sh). The CoreCLR
+    The (retired) AOT channel used to bake LanMultiplayerPatches.cs into
+    sts2.so. The CoreCLR
     channel runs the *unpatched* sts2.dll, so "Join Friend" still dials the
     hardcoded 127.0.0.1:33771. This assembly restores the same behaviour with
     a Harmony prefix, which is now possible because MonoMod detours work on

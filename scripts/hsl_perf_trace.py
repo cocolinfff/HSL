@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Dev-only frame/hitch tracer for the OpenHarmony engine build.
 
-NOT part of the normal patch set: `scripts/patch_engine.py` does not run this.
-Apply it by hand when hunting a hitch, and rebuild the engine afterwards:
+NOT part of the engine build: `engine/godot` (and `engine_sync.py`, which proves the
+build tree matches it) knows nothing about this tracer, so it makes the tree drift
+on purpose. Apply it by hand when hunting a hitch, rebuild the engine afterwards,
+and `--revert` removes it again:
 
-    HSL_ENGINE_SRC=D:/py/Hsts1/build/engine-src py -3 scripts/hsl_perf_trace.py
+    py -3 -I scripts/hsl_perf_trace.py               # engine tree = HSL_ENGINE_SRC
+    py -3 -I scripts/hsl_perf_trace.py --revert
 
 What it adds (all behind a runtime file switch, zero cost when off):
 
@@ -41,7 +44,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENGINE = Path(os.environ.get("HSL_ENGINE_SRC", ROOT / "build" / "engine-src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _hsl_env as env  # noqa: E402
+
+ENGINE = env.ENGINE_SRC
 REVERT = "--revert" in sys.argv
 
 HEADER_REL = "core/hsl_perf.h"
@@ -916,9 +922,11 @@ def apply() -> int:
         # patch is the only local delta in them), so they are restored from the
         # pristine tree; main.cpp carries other HSL patches and is edited in
         # place by deleting only the added spans.
-        pristine = Path(os.environ.get(
-            "HSL_GODOT_PRISTINE",
-            ROOT.parent / "Hsts1" / "third_party" / "godot-4.5.1-stable"))
+        pristine = Path(os.environ.get("HSL_GODOT_PRISTINE", ""))
+        if not pristine.is_dir():
+            sys.exit("!! --revert restores the five touched files from a pristine Godot "
+                     "4.5.1 tree\n   set HSL_GODOT_PRISTINE to one (e.g. a "
+                     "godot-4.5.1-stable checkout) and re-run")
         restored = [
             "servers/rendering/renderer_rd/renderer_canvas_render_rd.cpp",
             "servers/rendering/renderer_rd/shader_rd.cpp",

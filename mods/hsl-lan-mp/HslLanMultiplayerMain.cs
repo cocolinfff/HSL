@@ -2,8 +2,8 @@
 //
 // WHY THIS EXISTS
 // ---------------
-// The AOT channel bakes D:/py/Hsts1/patches/STS2Ohos/LanMultiplayerPatches.cs
-// into sts2.so. That patch is a single Harmony prefix on
+// The (retired) AOT channel used to bake the same patch into sts2.so. It is a
+// single Harmony prefix on
 //   MegaCrit.Sts2.Core.Multiplayer.Connection.ENetClientConnectionInitializer..ctor
 // which rewrites the address the game hardcodes in
 //   NJoinFriendScreen.FastMpJoin():
@@ -377,8 +377,8 @@ public static class HslLanMultiplayerMain
         }
 
         // 3) Steam bring-up: run it for real when the relay/Steam is reachable,
-        //    otherwise report success so the game continues offline. Mirrors
-        //    D:/py/Hsts1/patches/STS2Ohos/PlatformPatches.cs:57-66.
+        //    otherwise report success so the game continues offline. Same shape
+        //    as the AOT channel's PlatformPatches.cs steam bring-up switch.
         try
         {
             MethodInfo? steamInit = AccessTools.Method(
