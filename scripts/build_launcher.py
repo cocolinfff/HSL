@@ -95,9 +95,10 @@ BUILD_PROFILE = '''{
     "products": [
       {
         "name": "default",
-        "compileSdkVersion": 23,
-        "compatibleSdkVersion": 20,
-        "runtimeOS": "OpenHarmony",
+        "compileSdkVersion": "26.0.1",
+        "targetSdkVersion": "6.1.0(23)",
+        "compatibleSdkVersion": "6.0.0(20)",
+        "runtimeOS": "HarmonyOS",
         "buildOption": {
           "strictMode": { "caseSensitiveCheck": true, "useNormalizedOHMUrl": true }
         }
@@ -203,17 +204,28 @@ def purge_stale_native_outputs() -> None:
     ENTRY_LIBS.mkdir(parents=True, exist_ok=True)
 
 
+def _deveco_sdk_home() -> str:
+    override = os.environ.get("DEVECO_SDK_HOME", "").strip()
+    if override and Path(override).is_dir():
+        return override
+    cand = Path("C:/Program Files/Huawei/DevEco Studio/sdk")
+    if cand.is_dir():
+        return str(cand)
+    return str(env.OHOS_SDK.parent)
+
+
 def build_hap() -> Path:
     hvigor = PROJECT / "node_modules" / "@ohos" / "hvigor" / "bin" / "hvigor.js"
     if not hvigor.is_file():
         sys.exit(f"!! {hvigor} missing")
     if HAP_BUILD.is_file():
         HAP_BUILD.unlink()
+    deveco_sdk = _deveco_sdk_home()
     run([env.NODE, hvigor, "assembleHap", "-p", "product=default",
          "-p", f"buildMode={BUILD_MODE}", "--no-daemon"],
         cwd=PROJECT,
         env_extra={
-            "DEVECO_SDK_HOME": str(env.OHOS_SDK.parent),
+            "DEVECO_SDK_HOME": deveco_sdk,
             "OHOS_BASE_SDK_HOME": str(env.OHOS_SDK.parent),
             "PATH": str(env.HOST_JDK) + os.pathsep + os.environ.get("PATH", ""),
         })
