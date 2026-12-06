@@ -634,17 +634,30 @@ static void hsl_prepare_launch() {
 	fflush(stderr);
 }
 
+// Returns "" on success, or a human-readable error string. The ArkTS side shows
+// that string instead of a bare black screen / hard crash, and godot_init() is
+// never entered unless the whole runtime (zip unpack + ELF loader + RW->RX) came
+// up cleanly.
 static napi_value NAPI_Global_setup(napi_env env, napi_callback_info info) {
+	auto fail = [env](const char *msg) -> napi_value {
+		napi_value out = nullptr;
+		napi_create_string_utf8(env, msg != nullptr ? msg : "setup failed", NAPI_AUTO_LENGTH, &out);
+		return out;
+	};
 	size_t argc = 1;
 	napi_value args[1] = { nullptr };
 	if (napi_ok != napi_get_cb_info(env, info, &argc, args, nullptr, nullptr)) {
 		OH_LOG_ERROR(LOG_APP, "GetContext napi_get_cb_info failed");
-		return nullptr;
+		return fail("napi_get_cb_info failed");
+	}
+	if (argc < 1 || args[0] == nullptr) {
+		OH_LOG_ERROR(LOG_APP, "setup called without arguments");
+		return fail("missing setup arguments");
 	}
 	char allowed_permissions[2048];
 	if (napi_ok != napi_get_value_string_utf8(env, args[0], &allowed_permissions[0], 2048, nullptr)) {
 		OH_LOG_ERROR(LOG_APP, "Get array length failed");
-		return nullptr;
+		return fail("allowed_permissions is not a string");
 	}
 	hsts_host_boot();
 	hsl_prepare_launch();
@@ -656,14 +669,20 @@ static napi_value NAPI_Global_setup(napi_env env, napi_callback_info info) {
 		char pack_err[512] = { 0 };
 		if (!hsl_engine_load_pack(pack_err, sizeof(pack_err))) {
 			OH_LOG_ERROR(LOG_APP, "HSL runtime unusable: %{public}s", pack_err);
-			return nullptr;
+			return fail(pack_err[0] != 0 ? pack_err : "HSL runtime unusable");
 		}
 		OH_LOG_INFO(LOG_APP, "HSL engine from %{public}s", hsl_engine_pack_id());
 	}
 
+	if (godot_init == nullptr) {
+		OH_LOG_ERROR(LOG_APP, "libgodot.so did not export godot_init");
+		return fail("libgodot.so did not export godot_init");
+	}
 	godot_init(resourceManager, nativeWindow, windowId, windowWidth, windowHeight, &allowed_permissions[0]);
 	initialized = true;
-	return nullptr;
+	napi_value out = nullptr;
+	napi_create_string_utf8(env, "", 0, &out);
+	return out;
 }
 
 static napi_value NAPI_Global_inputTouch(napi_env env, napi_callback_info info) {
@@ -969,19 +988,25 @@ static napi_value NAPI_Global_inputMouse(napi_env env, napi_callback_info info) 
 
 // <path> size in bytes, -1 when it does not exist. Used by the launcher UI to
 // size the install/space checks without another ArkTS file-system round trip.
-// The implementation is an engine patch (libgodot.so), so it is resolved through
-// the engine table and answers -1 when the runtime has no such export.
+// The engine patch (libgodot.so) is used when the runtime has already booted;
+// before that - and on builds without the patch - libentry.so answers the same
+// question with a plain POSIX stat(), so the UI never sees a spurious -1.
 static napi_value NAPI_Global_hslPathSize(napi_env env, napi_callback_info info) {
 	size_t argc = 1;
 	napi_value args[1] = { nullptr };
 	napi_value out = nullptr;
 	double size = -1.0;
-	if (napi_ok == napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) && argc >= 1) {
+	if (napi_ok == napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) && argc >= 1 &&
+			args[0] != nullptr) {
 		char path[4096] = { 0 };
 		size_t len = 0;
-		if (napi_ok == napi_get_value_string_utf8(env, args[0], path, sizeof(path), &len) &&
-				g_hsl_engine_api.hsl_path_size != nullptr) {
-			size = (double)g_hsl_engine_api.hsl_path_size(path);
+		if (napi_ok == napi_get_value_string_utf8(env, args[0], path, sizeof(path), &len)) {
+			if (g_hsl_engine_api.hsl_path_size != nullptr) {
+				size = (double)g_hsl_engine_api.hsl_path_size(path);
+			} else {
+				struct stat st {};
+				if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) size = (double)st.st_size;
+			}
 		}
 	}
 	napi_create_double(env, size, &out);

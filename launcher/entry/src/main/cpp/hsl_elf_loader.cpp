@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <hilog/log.h>
 #include <link.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -71,6 +72,25 @@ void logf(const char *fmt, ...) {
         fprintf(g_log, "[hsl_elf_loader] %s\n", buf);
         fflush(g_log);
     }
+}
+
+// Fatal diagnostics bypass both the verbose switch and the line cap, and are
+// ALWAYS mirrored to HiLog: when the RX transition fails the process is about to
+// be unusable, and `hdc hilog` / DevEco is often the only output a tester has.
+void logf_error(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "[hsl_elf_loader] %s\n", buf);
+    fflush(stderr);
+    if (g_log != nullptr) {
+        g_log_lines++;
+        fprintf(g_log, "[hsl_elf_loader] %s\n", buf);
+        fflush(g_log);
+    }
+    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x3301, "HSLElfLoader", "%{public}s", buf);
 }
 
 uintptr_t page_down(uintptr_t v) { return v & ~(uintptr_t)0xfff; }
@@ -1108,7 +1128,15 @@ int prot_of(uint32_t flags) {
     return p;
 }
 
-void protect_object(Impl *o) {
+// Make every PT_LOAD segment of `o` match its final protection, then drop
+// PT_GNU_RELRO to read-only. Returns false when an EXECUTABLE segment could not
+// be made executable: on HarmonyOS that means the HAP's signing profile does not
+// carry ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY, so the kernel refuses
+// the RW->RX transition (EACCES/EPERM). The caller MUST NOT run initialisers in
+// that case; jumping into a writable mapping faults with SEGV_ACCERR inside an
+// unnamed anonymous region, which is indistinguishable from a real engine crash.
+bool protect_object(Impl *o, std::string *err) {
+    bool ok = true;
     for (int i = 0; i < o->eh->e_phnum; i++) {
         const Elf64_Phdr &p = o->ph[i];
         if (p.p_type != PT_LOAD) continue;
@@ -1117,9 +1145,23 @@ void protect_object(Impl *o) {
         const size_t delta = (size_t)(seg_vaddr - seg_page);
         void *seg = (void *)(o->pub.bias + seg_page);
         const size_t len = page_up(delta + (size_t)p.p_memsz);
-        if (mprotect(seg, len, prot_of(p.p_flags)) != 0) {
-            logf("mprotect %p (%zu) failed: %s", seg, len, strerror(errno));
+        if (mprotect(seg, len, prot_of(p.p_flags)) == 0) continue;
+        const int saved_errno = errno;
+        if ((p.p_flags & PF_X) == 0) {
+            // A non-exec segment that stays writable is harmless (only RELRO
+            // loses its hardening), so this stays a warning.
+            logf("mprotect %p (%zu) failed for %s: %s", seg, len, o->pub.soname.c_str(),
+                 strerror(saved_errno));
+            continue;
         }
+        const std::string what = "mprotect RX failed for " + o->pub.soname + ": " +
+                                 strerror(saved_errno) +
+                                 " (errno=" + std::to_string(saved_errno) +
+                                 "; check ALLOW_WRITABLE_CODE_MEMORY ACL in signing profile)";
+        logf_error("%s [seg=%p len=%zu flags=0x%x]", what.c_str(), seg, len,
+                   (unsigned)p.p_flags);
+        if (ok && err != nullptr && err->empty()) *err = what;
+        ok = false;
     }
     if (o->relro_size != 0) {
         // PT_GNU_RELRO: writable during relocation, read-only afterwards, so a
@@ -1129,11 +1171,13 @@ void protect_object(Impl *o) {
         const uintptr_t start = page_down(o->relro_start);
         const uintptr_t end = page_down(o->relro_start + o->relro_size);
         if (end > start && mprotect((void *)start, end - start, PROT_READ) != 0) {
-            logf("mprotect RELRO %p (%lu) failed: %s", (void *)start,
-                 (unsigned long)(end - start), strerror(errno));
+            logf("mprotect RELRO %p (%lu) failed for %s: %s", (void *)start,
+                 (unsigned long)(end - start), o->pub.soname.c_str(), strerror(errno));
         }
     }
+    if (!ok) return false;
     __builtin___clear_cache((char *)o->pub.bias, (char *)(o->pub.bias + o->pub.span));
+    return true;
 }
 
 void init_object(Impl *o) {
@@ -1170,13 +1214,34 @@ void begin_batch() {
     g_batching = true;
 }
 
-void end_batch(std::string *err) {
-    (void)err;
+bool end_batch(std::string *err) {
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
     g_batching = false;
     for (Impl *o : g_order) relocate_object(o);
-    for (Impl *o : g_order) protect_object(o);
+
+    // Every object must be executable BEFORE any initialiser runs: an init that
+    // calls into its own (still writable) .text faults with SEGV_ACCERR inside an
+    // anonymous mapping, which no stack trace can attribute to the loader.
+    bool all_exec = true;
+    std::string first_err;
+    for (Impl *o : g_order) {
+        std::string perr;
+        if (!protect_object(o, &perr)) {
+            all_exec = false;
+            if (first_err.empty()) first_err = perr;
+        }
+    }
+    if (!all_exec) {
+        if (err != nullptr) {
+            *err = first_err.empty() ? std::string("mprotect(PROT_EXEC) failed") : first_err;
+        }
+        logf_error("batch aborted: %s (%zu object(s) mapped, no initialiser run)",
+                   first_err.empty() ? "mprotect(PROT_EXEC) failed" : first_err.c_str(),
+                   g_order.size());
+        return false;
+    }
     for (Impl *o : g_order) init_object(o);
+    return true;
 }
 
 Object *load(const char *path, std::string *err) {
@@ -1186,7 +1251,23 @@ Object *load(const char *path, std::string *err) {
     if (o == nullptr) return nullptr;
     if (!g_batching) {
         for (Impl *it : g_order) relocate_object(it);
-        for (Impl *it : g_order) protect_object(it);
+        bool all_exec = true;
+        std::string first_err;
+        for (Impl *it : g_order) {
+            std::string perr;
+            if (!protect_object(it, &perr)) {
+                all_exec = false;
+                if (first_err.empty()) first_err = perr;
+            }
+        }
+        if (!all_exec) {
+            const std::string msg = first_err.empty() ? std::string("mprotect(PROT_EXEC) failed")
+                                                      : first_err;
+            logf_error("load(%s) aborted: %s", path, msg.c_str());
+            if (err != nullptr) *err = msg;
+            g_last_error = msg;
+            return nullptr;
+        }
         for (Impl *it : g_order) init_object(it);
     } else {
         o->open_refs++;

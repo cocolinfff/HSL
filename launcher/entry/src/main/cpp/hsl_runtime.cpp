@@ -31,6 +31,7 @@
 #include <dlfcn.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <hilog/log.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -64,6 +65,24 @@ void rt_log(const char *fmt, ...) {
 		fprintf(g_log, "[hsl-rt] %s\n", buf);
 		fflush(g_log);
 	}
+}
+
+// Fatal runtime errors are mirrored to HiLog as well as the boot log: when boot
+// dies before the engine starts, `hdc hilog` is the only channel a tester has
+// (runtime_boot.log lives in the sandbox and needs hdc file recv).
+void rt_log_error(const char *fmt, ...) {
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	fprintf(stderr, "[hsl-rt] %s\n", buf);
+	fflush(stderr);
+	if (g_log != nullptr) {
+		fprintf(g_log, "[hsl-rt] %s\n", buf);
+		fflush(g_log);
+	}
+	OH_LOG_Print(LOG_APP, LOG_ERROR, 0x3301, "HSLRuntime", "%{public}s", buf);
 }
 
 double now_ms() {
@@ -505,23 +524,47 @@ ExtractResult extract_zip(const std::string &zip, const std::string &dest) {
 // ------------------------------------------------------- platform preloading --
 // The official FMOD OpenHarmony build NEEDs libohaudio.so, and several libgodot
 // symbols (audio, vsync, drawing, input method) only exist in the /system/lib64
-// "ndk" directory, which an app namespace does not inherit. Loading by path with
+// "ndk" directory, which an app namespace does not inherit. Loading them with
 // RTLD_GLOBAL puts them in the process-wide scope hsl_elf_loader falls back to.
+//
+// ORDER MATTERS since HarmonyOS 6.x: dlopen() of an absolute /system/lib64 path
+// is refused by MUSL-LDSO's namespace check (`check ns accessible failed
+// namespace=moduleNs_default`) because moduleNs_default is not reachable from the
+// app namespace. A bare soname is resolved *through* the app namespace and does
+// succeed on 6.x, while older OpenHarmony PC images only answer the absolute
+// path. So: short soname first, absolute path as the fallback.
 void preload_platform() {
-	static const char *kPreload[] = {
-		"/system/lib64/ndk/libohaudio.so",
-		"/system/lib64/ndk/libnative_vsync.so",
-		"/system/lib64/ndk/libnative_window.so",
-		"/system/lib64/ndk/libnative_display_manager.so",
-		"/system/lib64/ndk/libnative_drawing.so",
-		"/system/lib64/ndk/libhilog_ndk.z.so",
-		"/system/lib64/libvulkan.so",
+	static const char *kPreload[][2] = {
+		{ "libohaudio.so", "/system/lib64/ndk/libohaudio.so" },
+		{ "libnative_vsync.so", "/system/lib64/ndk/libnative_vsync.so" },
+		{ "libnative_window.so", "/system/lib64/ndk/libnative_window.so" },
+		{ "libnative_display_manager.so", "/system/lib64/ndk/libnative_display_manager.so" },
+		{ "libnative_drawing.so", "/system/lib64/ndk/libnative_drawing.so" },
+		{ "libhilog_ndk.z.so", "/system/lib64/ndk/libhilog_ndk.z.so" },
+		// libgodot.so, libfmod.so and libfmodstudio.so import OH_ResourceManager_*
+		// (rawfile access for pck:// and the image loaders); the symbol lives in
+		// librawfile.z.so, which is not in an app namespace. Preloading it keeps
+		// those relocations from dangling (unresolved=0 instead of 26).
+		{ "librawfile.z.so", "/system/lib64/ndk/librawfile.z.so" },
+		{ "libvulkan.so", "/system/lib64/libvulkan.so" },
 	};
-	for (const char *path : kPreload) {
-		void *h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
-		if (h == nullptr) {
-			rt_log("platform preload %s: %s", path, dlerror());
+	for (const auto &entry : kPreload) {
+		void *h = dlopen(entry[0], RTLD_NOW | RTLD_GLOBAL);
+		if (h != nullptr) {
+			rt_log("platform preload %s (soname)", entry[0]);
+			continue;
 		}
+		// dlerror() is consumed by the next call, so take a copy immediately.
+		const char *first_error = dlerror();
+		std::string soname_err = first_error != nullptr ? first_error : "unknown dlopen error";
+		h = dlopen(entry[1], RTLD_NOW | RTLD_GLOBAL);
+		if (h != nullptr) {
+			rt_log("platform preload %s (path; soname failed: %s)", entry[1], soname_err.c_str());
+			continue;
+		}
+		const char *second_error = dlerror();
+		rt_log("platform preload %s FAILED: soname: %s | %s: %s", entry[0], soname_err.c_str(),
+				entry[1], second_error != nullptr ? second_error : "unknown dlopen error");
 	}
 }
 
@@ -565,36 +608,98 @@ std::string g_runtime_managed;
 std::string g_files_dir;
 
 // ------------------------------------------------------- managed/ natives ----
+// Chunked byte copy with an atomic publish step, used only when the kernel
+// refuses to create either kind of link (Phone SELinux).
+bool copy_file_atomic(const std::string &src, const std::string &dst) {
+	const std::string tmp = dst + ".tmp";
+	unlink(tmp.c_str());
+	FILE *in = fopen(src.c_str(), "rb");
+	if (in == nullptr) return false;
+	FILE *out = fopen(tmp.c_str(), "wb");
+	if (out == nullptr) {
+		fclose(in);
+		return false;
+	}
+	bool ok = true;
+	std::vector<char> buf(1 << 20);
+	for (;;) {
+		const size_t n = fread(buf.data(), 1, buf.size(), in);
+		if (n > 0 && fwrite(buf.data(), 1, n, out) != n) {
+			ok = false;
+			break;
+		}
+		if (n < buf.size()) {
+			if (feof(in) == 0) ok = false;
+			break;
+		}
+	}
+	fclose(in);
+	if (fclose(out) != 0) ok = false;
+	if (ok) chmod(tmp.c_str(), 0644);
+	if (ok && rename(tmp.c_str(), dst.c_str()) != 0) ok = false;
+	if (!ok) unlink(tmp.c_str());
+	return ok;
+}
+
 // hostpolicy derives NATIVE_DLL_SEARCH_DIRECTORIES from the *app* directory, which
 // in this layout is `<root>/managed`, while the native libraries live in
 // `<root>/libs`. A P/Invoke of "libSystem.Native.so" is therefore answered by the
 // loader only if the file is reachable from managed/. Hard-linking every native
 // into managed/ restores parity at zero disk cost (same filesystem, same inode);
 // hsl_elf_loader de-duplicates by basename, so nothing is mapped twice.
+//
+// HarmonyOS Phone SELinux forbids BOTH link() and symlink() inside el2, so there
+// is a third path: copy the bytes (`<dst>.tmp` -> chmod 0644 -> rename, so a
+// half-written file is never visible under the real name). The non-libgodot.so
+// natives are ~25 MiB together, which is one ~30 ms pass on the first phone boot
+// and 0 ms on every later one, because the size check below short-circuits it.
+// PC/2in1 keeps the zero-cost 0-byte hardlink.
 void link_natives_into_managed() {
 	DIR *d = opendir(g_runtime_libs.c_str());
 	if (d == nullptr) return;
 	int linked = 0;
+	int copied = 0;
 	int failed = 0;
+	int skipped = 0;
 	while (struct dirent *ent = readdir(d)) {
 		const std::string name(ent->d_name);
-		if (name.find(".so") == std::string::npos) continue;
 		if (name == "." || name == "..") continue;
+		if (name.find(".so") == std::string::npos) continue;
+		// The engine itself is ~80 MiB and is loaded by hsl_elf_loader, never by
+		// hostfxr/hostpolicy/CoreCLR/P-Invoke, so it has no business in managed/.
+		if (name == "libgodot.so") {
+			skipped++;
+			continue;
+		}
 		const std::string src = g_runtime_libs + "/" + name;
 		const std::string dst = g_runtime_managed + "/" + name;
-		if (file_exists(dst)) {
-			linked++;
+		const long long src_size = file_size(src);
+		if (src_size <= 0) {
+			failed++;
 			continue;
+		}
+		if (file_exists(dst)) {
+			// Same size == already synced (hardlink, symlink or a finished copy),
+			// so a warm boot is a stat() per library. A mismatch is debris from an
+			// interrupted copy and has to go before retrying.
+			if (file_size(dst) == src_size) {
+				linked++;
+				continue;
+			}
+			unlink(dst.c_str());
 		}
 		if (link(src.c_str(), dst.c_str()) == 0 || symlink(src.c_str(), dst.c_str()) == 0) {
 			linked++;
+		} else if (copy_file_atomic(src, dst)) {
+			copied++;
 		} else {
 			failed++;
 		}
 	}
 	closedir(d);
-	rt_log("managed/native links: %d ok, %d failed (NATIVE_DLL_SEARCH_DIRECTORIES parity)", linked,
-			failed);
+	rt_log("managed/native links: %d ok (%d copied), %d failed (NATIVE_DLL_SEARCH_DIRECTORIES parity)",
+			linked, copied, failed);
+	if (skipped > 0) rt_log("managed/native links: %d engine lib(s) left in libs/ (not needed by .NET)", skipped);
 }
 
 // ----------------------------------------------- .NET hosting self-check ----
@@ -708,7 +813,7 @@ bool load_runtime_libs(char *err, size_t err_len) {
 		map_ms += dt;
 		if (o == nullptr) {
 			failed++;
-			rt_log("lib %s FAILED to map: %s", name, lerr.c_str());
+			rt_log_error("lib %s FAILED to map: %s", name, lerr.c_str());
 			if (first_error.empty()) first_error = std::string(name) + ": " + lerr;
 			continue;
 		}
@@ -720,7 +825,15 @@ bool load_runtime_libs(char *err, size_t err_len) {
 	}
 	const double t_reloc = now_ms();
 	std::string berr;
-	hslelf::end_batch(&berr);
+	if (!hslelf::end_batch(&berr)) {
+		// Relocation succeeded but the RW->RX transition did not: no initialiser
+		// was run, and entering the engine now would SIGSEGV (SEGV_ACCERR) in an
+		// unnamed anonymous mapping. Report it instead.
+		const std::string why = berr.empty() ? std::string("mprotect(PROT_EXEC) failed") : berr;
+		snprintf(err, err_len, "elf loader: %s", why.c_str());
+		rt_log_error("%s", err);
+		return false;
+	}
 	const double reloc_ms = now_ms() - t_reloc;
 
 	rt_log("elf_load_total_ms=%.1f map_ms=%.1f libgodot_load_ms=%.1f coreclr_load_ms=%.1f relocate+init_ms=%.1f loaded=%d failed=%d",
@@ -851,7 +964,7 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 			const ExtractResult ex = extract_zip(zip, g_runtime_root);
 			if (!ex.ok) {
 				snprintf(err, err_len, "unpack %s failed: %s", zip.c_str(), ex.error.c_str());
-				rt_log("%s", err);
+				rt_log_error("%s", err);
 				return false;
 			}
 			rt_log("extract_ms=%.1f files=%d uncompressed=%.1f MiB", ex.ms, ex.files,
@@ -865,7 +978,7 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 				"no runtime: %s has no libs/libgodot.so and no hsl-runtime-%s.zip was found "
 				"(looked next to %s and in the HSL Download directories)",
 				g_runtime_root.c_str(), channel.c_str(), g_files_dir.c_str());
-		rt_log("%s", err);
+		rt_log_error("%s", err);
 		return false;
 	}
 
@@ -875,7 +988,7 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 			!file_exists(g_runtime_managed + "/sts2.dll")) {
 		snprintf(err, err_len, "runtime layout invalid under %s (need libs/ and managed/sts2.dll)",
 				g_runtime_root.c_str());
-		rt_log("%s", err);
+		rt_log_error("%s", err);
 		return false;
 	}
 
@@ -886,7 +999,7 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 	// 5. Map every runtime library from el2.
 	const double t_elf = now_ms();
 	if (!load_runtime_libs(err, err_len)) {
-		rt_log("%s", err);
+		rt_log_error("%s", err);
 		return false;
 	}
 	const double elf_ms = now_ms() - t_elf;
@@ -908,7 +1021,7 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 		snprintf(err, err_len,
 				"libgodot.so did not export the godot_* entry points (init=%p resize=%p)",
 				init_fn, resize_fn);
-		rt_log("%s", err);
+		rt_log_error("%s", err);
 		return false;
 	}
 	g_hsl_engine_api.godot_init =

@@ -44,6 +44,13 @@
 #include <link.h>
 #include <string>
 
+// Critical loader diagnostics (mprotect/mmap failures) are mirrored to HiLog so
+// they survive even when the boot log file cannot be opened - a failed RX
+// transition with ALLOW_WRITABLE_CODE_MEMORY missing is a hard error, never a
+// warning: jumping into a still-W-protected (or still-RW) segment SIGSEGVs with
+// SEGV_ACCERR inside an unnamed anonymous mapping.
+#include <hilog/log.h>
+
 namespace hslelf {
 
 struct Object {
@@ -62,14 +69,23 @@ struct Object {
 // for bare filenames passed to hsl_dlopen.
 void add_search_dir(const char *dir);
 
-// Map + register everything eagerly (no batch). Never null on success.
+// Map + register everything eagerly (no batch). Never null on success; null
+// with *err populated when mapping OR the final mprotect(RX) fails (in which
+// case no initialiser is run - see end_batch).
 Object *load(const char *path, std::string *err);
 
 // Batch: map/parse all objects, then relocate with every symbol visible, then
 // mprotect + run initialisers in dependency order. Needed whenever modules
 // reference each other (libhostpolicy -> libcoreclr, engine -> libc++).
+//
+// end_batch returns false when ANY object could not be made executable (i.e.
+// mprotect(PROT_EXEC) failed, typically EACCES/EPERM because the HAP's signing
+// profile does not grant ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY).
+// In that case NO initialiser is run at all and *err carries the diagnostic:
+// entering init code in a non-executable mapping only produces an unexplained
+// SIGSEGV deep inside an anonymous region.
 void begin_batch();
-void end_batch(std::string *err);
+bool end_batch(std::string *err);
 
 // Diagnostics: every loader decision goes to stderr and to this file.
 void set_log_file(FILE *f);

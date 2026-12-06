@@ -6,8 +6,14 @@
 //
 //   1. stdout/stderr redirected to <filesDir>/stdout.log / stderr.log
 //   2. a fatal-signal handler writing <filesDir>/crash.txt with si_code,
-//      fault pc, registers, thread name and an .eh_frame backtrace
+//      fault pc, registers, thread name and an .eh_frame backtrace, and
+//      mirroring the headline + every resolved module offset to HiLog
 //   3. a boot banner (paths, library addresses) in both hilog and stdout.log
+//
+// Addresses are resolved through hsl_elf_loader's dladdr, not the platform one:
+// on HSL 3.0 the engine (libgodot.so), CoreCLR and FMOD are mapped by our own
+// loader, so the system resolver has no name for them at all and every frame in
+// the interesting region came out as `0x...` with no module.
 //
 // Previous evidence is rotated to *.prev on the next start, never deleted.
 //
@@ -16,6 +22,10 @@
 // /data/app/el2/100/base/<bundle>/files (see docs/DEVICE.md).
 
 #include "crash_guard.h"
+
+// hsl_dladdr / owns_address: the only resolver that knows about images mapped by
+// the in-process ELF loader (see the header for why they are not dlopen()ed).
+#include "hsl_elf_loader.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -68,6 +78,83 @@ void append_str(int fd, const char *s) {
     append_raw(fd, s, strlen(s));
 }
 
+// ---- address resolution ----------------------------------------------------
+//
+// The platform dladdr() walks the kernel link map, which only holds what the
+// system linker loaded. Every image HSL 3.0 actually runs (libgodot.so,
+// libcoreclr.so, libfmod.so, the managed assemblies' native deps) was mapped by
+// hsl_elf_loader into anonymous memory, so the system resolver returns 0 for the
+// faulting pc and ALL its frames - that is exactly the blind spot that made a
+// SEGV_ACCERR inside godot_init unreportable.
+//
+// hsl_dladdr() consults the loader's own object table first and only then falls
+// back to the platform resolver, so it is the correct entry point for both cases.
+// Cost: it takes the loader's g_mutex, which hsl_elf_loader.cpp declares as a
+// std::recursive_mutex. Re-entry from the faulting thread is therefore safe when
+// the fault happens while that thread is inside the loader (init_array,
+// relocation) - the usual shape of a loader bug. If the loader is mid-operation
+// on ANOTHER thread, taking the lock here can stall the handler, so the raw
+// pc/lr/addr are written to crash.txt and HiLog BEFORE any resolution and the
+// re-raise at the end still lets the platform fault logger produce its own dump.
+bool resolve_addr(const void *addr, Dl_info *info) {
+    if (addr == nullptr || info == nullptr) {
+        return false;
+    }
+    memset(info, 0, sizeof(*info));
+    if (hsl_dladdr(addr, info) != 0 && info->dli_fname != nullptr) {
+        return true;
+    }
+    memset(info, 0, sizeof(*info));
+    return dladdr(addr, info) != 0 && info->dli_fname != nullptr;
+}
+
+// Module file name (last path component) and offset relative to the image base -
+// the pair addr2line / llvm-symbolizer / IDA want.
+const char *module_name(const Dl_info &info) {
+    if (info.dli_fname == nullptr) {
+        return "?";
+    }
+    const char *slash = strrchr(info.dli_fname, '/');
+    return slash ? slash + 1 : info.dli_fname;
+}
+
+void format_in_module(char *out, size_t cap, const char *label, const void *addr) {
+    Dl_info info{};
+    if (!resolve_addr(addr, &info)) {
+        snprintf(out, cap, "  %s in 0x%lx (no module)\n", label,
+                 static_cast<unsigned long>(reinterpret_cast<uintptr_t>(addr)));
+        return;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+    const unsigned long off = static_cast<unsigned long>(
+        reinterpret_cast<uintptr_t>(addr) - base);
+    if (info.dli_sname != nullptr) {
+        const unsigned long symoff = static_cast<unsigned long>(
+            reinterpret_cast<uintptr_t>(info.dli_saddr) - base);
+        snprintf(out, cap, "  %s in %s + 0x%lx (%s+0x%lx)\n", label, module_name(info), off,
+                 info.dli_sname, symoff);
+    } else {
+        snprintf(out, cap, "  %s in %s + 0x%lx\n", label, module_name(info), off);
+    }
+}
+
+// HiLog is the only channel that survives when the sandbox files are unreadable
+// or the process is killed before the file is flushed; every resolved address
+// therefore goes to both.
+void log_crash_line(const char *s) {
+    OH_LOG_ERROR(LOG_APP, "%{public}s", s);
+}
+
+void report_address(int fd, const char *label, const void *addr) {
+    if (addr == nullptr) {
+        return;
+    }
+    char line[600];
+    format_in_module(line, sizeof(line), label, addr);
+    append_str(fd, line);
+    log_crash_line(line);
+}
+
 // _Unwind_Backtrace needs no malloc in practice on this toolchain: it walks
 // .eh_frame and only touches dladdr via our callback. Do not call printf here.
 _Unwind_Reason_Code bt_callback(struct _Unwind_Context *ctx, void *arg) {
@@ -79,7 +166,7 @@ _Unwind_Reason_Code bt_callback(struct _Unwind_Context *ctx, void *arg) {
     }
     Dl_info info{};
     char line[600];
-    if (dladdr(reinterpret_cast<void *>(ip), &info) && info.dli_fname) {
+    if (resolve_addr(reinterpret_cast<void *>(ip), &info) && info.dli_fname) {
         const char *base = strrchr(info.dli_fname, '/');
         base = base ? base + 1 : info.dli_fname;
         unsigned long off = static_cast<unsigned long>(ip) -
@@ -156,22 +243,50 @@ void fp_backtrace(int fd, const ucontext_t *uc) {
     // musl has no CFI for its signal trampoline, so _Unwind_Backtrace stops at
     // the handler. Walk the interrupted frame-pointer chain instead. NativeAOT
     // keeps x29 as a frame pointer on arm64 (verified on device).
+    //
+    // Bounds are STACK-RELATIVE, never absolute: Mate 90 Pro uses a 39-bit VA
+    // space where the stack lives around 0x5a..-0x7f.., so the old hardcoded
+    // 0x7e0000000000..0x800000000000 window rejected every frame on that device
+    // (and the matching report showed an empty chain).
     uintptr_t fp = uc->uc_mcontext.regs[29];
+    const uintptr_t sp = uc->uc_mcontext.sp;
+    const uintptr_t limit = sp + (16UL * 1024 * 1024);
+    int logged = 0;
     append_str(fd, "  frame-pointer chain (lr of each frame):\n");
     for (int i = 0; i < 40; i++) {
-        if (fp < 0x7e0000000000UL || fp > 0x800000000000UL || (fp & 7) != 0) {
+        if (fp < sp || fp > limit || (fp & 7) != 0) {
             break;
         }
         const uintptr_t *rec = reinterpret_cast<const uintptr_t *>(fp);
         uintptr_t next = rec[0];
         uintptr_t lr = rec[1];
         if (lr != 0) {
-            char line[160];
-            snprintf(line, sizeof(line), "  fp#%02d 0x%lx\n", i,
-                     static_cast<unsigned long>(lr));
+            char line[600];
+            Dl_info info{};
+            if (resolve_addr(reinterpret_cast<void *>(lr), &info)) {
+                const uintptr_t base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+                const unsigned long off = static_cast<unsigned long>(lr - base);
+                if (info.dli_sname != nullptr) {
+                    snprintf(line, sizeof(line), "  fp#%02d 0x%lx (%s+0x%lx %s)\n", i,
+                             static_cast<unsigned long>(lr), module_name(info), off,
+                             info.dli_sname);
+                } else {
+                    snprintf(line, sizeof(line), "  fp#%02d 0x%lx (%s+0x%lx)\n", i,
+                             static_cast<unsigned long>(lr), module_name(info), off);
+                }
+            } else {
+                snprintf(line, sizeof(line), "  fp#%02d 0x%lx (no module)\n", i,
+                         static_cast<unsigned long>(lr));
+            }
             append_str(fd, line);
+            // HiLog carries the first 12 frames: that is enough to reach the
+            // faulting function and stays far below hilog's per-line budget.
+            if (logged < 12) {
+                log_crash_line(line);
+                logged++;
+            }
         }
-        if (next <= fp) {
+        if (next <= fp || next > limit || (next & 7) != 0) {
             break;
         }
         fp = next;
@@ -292,6 +407,14 @@ void on_fatal_signal(int sig, siginfo_t *info, void *uctx) {
                      sig, info ? info->si_code : -1, info ? info->si_addr : nullptr,
                      static_cast<long>(gettid()), tn);
     append_raw(fd, head, n > 0 ? static_cast<size_t>(n) : 0);
+    // The headline goes to HiLog as well: crash.txt lives in the app sandbox and
+    // a launch that dies before the file is synced leaves the log as the only
+    // record of what happened.
+    char loghead[320];
+    snprintf(loghead, sizeof(loghead), "*** FATAL SIGNAL %d (si_code=%d) addr=%p tid=%ld thread=%s ***",
+             sig, info ? info->si_code : -1, info ? info->si_addr : nullptr,
+             static_cast<long>(gettid()), tn);
+    log_crash_line(loghead);
 
     if (sig == SIGSYS && info && emulate_syscall(info->si_syscall)) {
         log_emulated_syscall(info->si_syscall);
@@ -345,26 +468,28 @@ void on_fatal_signal(int sig, siginfo_t *info, void *uctx) {
             rn += snprintf(regs + rn, sizeof(regs) - rn, "  x%d=0x%lx\n", i,
                            static_cast<unsigned long>(uc->uc_mcontext.regs[i]));
         }
-        Dl_info pi{};
-        if (dladdr(reinterpret_cast<void *>(uc->uc_mcontext.pc), &pi) && pi.dli_fname) {
-            const char *b = strrchr(pi.dli_fname, '/');
-            rn += snprintf(regs + rn, sizeof(regs) - rn, "  pc in %s + 0x%lx\n",
-                           b ? b + 1 : pi.dli_fname,
-                           static_cast<unsigned long>(uc->uc_mcontext.pc -
-                                                      reinterpret_cast<uintptr_t>(pi.dli_fbase)));
-        }
 #else
         rn = snprintf(regs, sizeof(regs), "  (no register dump for this arch)\n");
 #endif
         append_raw(fd, regs, rn > 0 ? static_cast<size_t>(rn) : 0);
 
+        // pc AND lr, each as <soname> + 0x<offset> (<sym>): the lr is what names
+        // the CALLER when the fault lands in a leaf that no .eh_frame row covers
+        // (a hand-written assembly stub, a JIT'd method, a corrupted chain).
+        report_address(fd, "pc", reinterpret_cast<const void *>(uc->uc_mcontext.pc));
+        report_address(fd, "lr", reinterpret_cast<const void *>(uc->uc_mcontext.regs[30]));
+        if (info != nullptr && info->si_addr != nullptr) {
+            report_address(fd, "addr", info->si_addr);
+        }
+
         BtState st{fd, 0};
-        append_str(fd, "  backtrace (eh_frame, resolve against libgodot.so):\n");
+        append_str(fd, "  backtrace (eh_frame, resolve against the loader's images):\n");
         _Unwind_Backtrace(bt_callback, &st);
         fp_backtrace(fd, static_cast<const ucontext_t *>(uctx));
     }
 
     append_str(fd, "*** end of report ***\n");
+    log_crash_line("*** end of crash report (see crash.txt for the full dump) ***");
     if (fd != 2) {
         close(fd);
     }
@@ -661,6 +786,18 @@ extern "C" void hsts_host_boot() {
     // exists in the system ndk directory that app namespaces do not inherit.
     // Loading it by path before Godot initialises GDExtensions makes the
     // NEEDED lookup resolve when libGodotFmod*.so is dlopen()ed later.
-    void *ohaudio = dlopen("/system/lib64/ndk/libohaudio.so", RTLD_NOW | RTLD_GLOBAL);
-    OH_LOG_INFO(LOG_APP, "host boot: libohaudio %{public}s", ohaudio ? "ok" : dlerror());
+    //
+    // Soname first: on HarmonyOS 6.x the system libs ARE in the default
+    // namespace, so `libohaudio.so` resolves cleanly, whereas the absolute ndk
+    // path trips the MUSL-LDSO "namespace" warning for a library the app is
+    // perfectly allowed to use. The path stays as the fallback for builds where
+    // the namespace really does not export it.
+    void *ohaudio = dlopen("libohaudio.so", RTLD_NOW | RTLD_GLOBAL);
+    if (ohaudio != nullptr) {
+        OH_LOG_INFO(LOG_APP, "host boot: libohaudio %{public}s", "ok (soname)");
+    } else {
+        ohaudio = dlopen("/system/lib64/ndk/libohaudio.so", RTLD_NOW | RTLD_GLOBAL);
+        OH_LOG_INFO(LOG_APP, "host boot: libohaudio %{public}s (soname lookup failed, used ndk path)",
+                    ohaudio ? "ok" : dlerror());
+    }
 }

@@ -67,7 +67,9 @@ export const destroySurface: (id: BigInt) => any;
 
 export const sendWindowEvent: (id: number) => any;
 
-export const setup: (allowed_permissions: string) => any;
+// Returns "" on success, or a human-readable error description (the ArkTS side
+// shows it instead of a black screen). godot_init() is only entered on success.
+export const setup: (allowed_permissions: string) => string;
 
 export const inputTouch: (events: SimplifiedTouchEvent[]) => any;
 
