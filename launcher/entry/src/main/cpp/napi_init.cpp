@@ -30,23 +30,37 @@
 
 #include "bridge_openharmony.h"
 #include "crash_guard.h"
-#include "pck_format.h"
-#ifdef HSL_PACKED_ENGINE
 #include "hsl_engine_api.h"
-// The engine is not linked into the HAP in this build: every entry point comes
-// from the runtime pack through hsl_elf.
+#include "hsl_runtime.h"
+#include "pck_format.h"
+
+// HSL 3.0 has exactly one engine-loading mode: the engine is never linked into
+// this HAP, every entry point comes from libgodot.so mapped out of the runtime
+// zip by hsl_elf_loader. There is no linked-engine and no AOT variant any more,
+// so the calls below are plain through-the-table calls with no #ifdef.
 #define godot_init g_hsl_engine_api.godot_init
 #define godot_touch g_hsl_engine_api.godot_touch
 #define godot_mouse g_hsl_engine_api.godot_mouse
 #define godot_key g_hsl_engine_api.godot_key
 #define godot_resize g_hsl_engine_api.godot_resize
 #define godot_window_event g_hsl_engine_api.godot_window_event
-#endif
 #include <hilog/log.h>
 #include <napi/native_api.h>
 #include <native_window/external_window.h>
 #include <rawfile/raw_file_manager.h>
+#include <dlfcn.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
 #undef LOG_DOMAIN
@@ -152,6 +166,474 @@ static napi_value NAPI_Global_destroySurface(napi_env env, napi_callback_info in
 	return nullptr;
 }
 
+// `"key": ["a", "b"]` -> {"a", "b"}. Tolerant on purpose: launch.json is
+// written by our own ArkTS, but a malformed file must not take the app down.
+static std::vector<std::string> json_string_array(const std::string &json, const char *key) {
+	std::vector<std::string> out;
+	const std::string needle = std::string(1, '"') + key + std::string(1, '"');
+	size_t k = json.find(needle);
+	if (k == std::string::npos) {
+		return out;
+	}
+	const size_t open = json.find('[', k + needle.size());
+	if (open == std::string::npos) {
+		return out;
+	}
+	size_t at = open + 1;
+	while (at < json.size()) {
+		const size_t q1 = json.find('"', at);
+		if (q1 == std::string::npos) {
+			break;
+		}
+		// A ']' before the next quote closes the array.
+		const size_t close = json.find(']', at);
+		if (close != std::string::npos && close < q1) {
+			break;
+		}
+		std::string item;
+		size_t q = q1 + 1;
+		for (; q < json.size() && json[q] != '"'; q++) {
+			if (json[q] == '\\' && q + 1 < json.size()) {
+				q++;
+			}
+			item.push_back(json[q]);
+		}
+		out.push_back(item);
+		at = q + 1;
+	}
+	return out;
+}
+
+static std::string json_field(const std::string &json, const char *key) {
+	std::string needle = std::string(1, '"') + key + std::string(1, '"');
+	size_t k = json.find(needle);
+	if (k == std::string::npos) {
+		return std::string();
+	}
+	size_t colon = json.find(':', k + needle.size());
+	if (colon == std::string::npos) {
+		return std::string();
+	}
+	size_t q1 = json.find('"', colon);
+	if (q1 == std::string::npos) {
+		return std::string();
+	}
+	std::string out;
+	for (size_t q = q1 + 1; q < json.size() && json[q] != '"'; q++) {
+		if (json[q] == '\\' && q + 1 < json.size()) {
+			q++;
+		}
+		out.push_back(json[q]);
+	}
+	return out;
+}
+
+
+// Recursive mkdir; only <files>/ exists when the app starts, everything the
+// runtime needs below it is ours to create.
+static bool hsl_mkdir_p(const std::string &path) {
+	if (path.empty()) {
+		return false;
+	}
+	size_t pos = 0;
+	while (pos != std::string::npos) {
+		const size_t slash = path.find('/', pos + 1);
+		const std::string cur = path.substr(0, slash == std::string::npos ? path.size() : slash);
+		if (!cur.empty() && cur != "/" && mkdir(cur.c_str(), 0777) != 0 && errno != EEXIST) {
+			return false;
+		}
+		pos = slash;
+	}
+	return true;
+}
+
+static bool hsl_dir_writable(const char *dir) {
+	return dir != nullptr && dir[0] != 0 && access(dir, W_OK) == 0;
+}
+
+// Reads <files>/launch.json written by GameAbility and prepares the engine launch:
+// command line (HSL_CL_ARGS_FILE) plus the HSL_* environment hooks.
+// --- remote Steam / relay helpers -------------------------------------------
+// `HstsRelay.exe` speaks plain TCP, so a 300 ms non-blocking connect is enough
+// to tell "relay is up" from "nobody is listening" without ever blocking boot.
+static void hsl_parse_host_port(const std::string &p_value, std::string &r_host, int &r_port) {
+	r_host = p_value;
+	r_port = 33772;
+	const size_t colon = p_value.rfind(':');
+	if (colon != std::string::npos && colon + 1 < p_value.size()) {
+		const std::string port = p_value.substr(colon + 1);
+		if (!port.empty() && port.find_first_not_of("0123456789") == std::string::npos) {
+			const int parsed = atoi(port.c_str());
+			if (parsed > 0 && parsed < 65536) {
+				r_host = p_value.substr(0, colon);
+				r_port = parsed;
+			}
+		}
+	}
+}
+
+static bool hsl_tcp_probe(const std::string &p_host, int p_port, int p_timeout_ms) {
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons((uint16_t)p_port);
+	if (inet_pton(AF_INET, p_host.c_str(), &addr.sin_addr) != 1) {
+		return false; // IPv6 literals and hostnames are not probed
+	}
+	const int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return false;
+	}
+	const int flags = fcntl(fd, F_GETFL, 0);
+	fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	bool ok = false;
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+		ok = true;
+	} else if (errno == EINPROGRESS) {
+		struct pollfd pfd = { fd, POLLOUT, 0 };
+		if (poll(&pfd, 1, p_timeout_ms) == 1) {
+			int err = 0;
+			socklen_t len = sizeof(err);
+			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
+				ok = true;
+			}
+		}
+	}
+	close(fd);
+	return ok;
+}
+
+// Optional CoreCLR environment for a single on-device A/B run, so a runtime knob
+// is a file write instead of a HAP rebuild: `<userdata>/hsl_dotnet.env`, one
+// `KEY=VALUE` per line, `#` comments and blank lines ignored. `<userdata>` is
+// HSL_USER_DATA_DIR -- the same directory the hsl_*.on markers live in. It is
+// read AFTER the defaults below (and after crash_guard.cpp's GC caps), so a test
+// can flip or drop any of them. Only DOTNET_*/COMPlus_ are accepted: the file
+// must not be able to rewrite PATH or the loader environment of the process.
+// A missing file costs one failed fopen.
+static void hsl_apply_dotnet_env(const char *p_dir) {
+	if (p_dir == nullptr || p_dir[0] == 0) {
+		return;
+	}
+	const std::string path = std::string(p_dir) + "/hsl_dotnet.env";
+	FILE *f = fopen(path.c_str(), "rb");
+	if (f == nullptr) {
+		return;
+	}
+	auto trim = [](const std::string &p_s) {
+		static const char *kWs = " \t\r\n";
+		const size_t first = p_s.find_first_not_of(kWs);
+		if (first == std::string::npos) {
+			return std::string();
+		}
+		return p_s.substr(first, p_s.find_last_not_of(kWs) - first + 1);
+	};
+	char buf[512];
+	while (fgets(buf, sizeof(buf), f) != nullptr) {
+		std::string line(buf);
+		if (line.find('\n') == std::string::npos && !feof(f)) {
+			// Overlong line: drop the remainder rather than half-apply it.
+			int c;
+			while ((c = fgetc(f)) != EOF && c != '\n') {
+			}
+			fprintf(stderr, "[hsl] DOTNET env: line > %u bytes, skipped\n",
+					(unsigned)sizeof(buf));
+			continue;
+		}
+		const size_t hash = line.find('#');
+		if (hash != std::string::npos) {
+			line.resize(hash);
+		}
+		const size_t eq = line.find('=');
+		if (eq == std::string::npos) {
+			continue;
+		}
+		const std::string key = trim(line.substr(0, eq));
+		const std::string value = trim(line.substr(eq + 1));
+		if (key.empty()) {
+			continue;
+		}
+		if (key.rfind("DOTNET_", 0) != 0 && key.rfind("COMPlus_", 0) != 0) {
+			fprintf(stderr, "[hsl] DOTNET env: ignoring %s (not DOTNET_/COMPlus_)\n",
+					key.c_str());
+			continue;
+		}
+		setenv(key.c_str(), value.c_str(), 1);
+		fprintf(stderr, "[hsl] DOTNET env override: %s=%s\n", key.c_str(), value.c_str());
+	}
+	fclose(f);
+	fflush(stderr);
+}
+
+// Reads <files>/launch.json written by GameAbility and prepares the engine
+// launch: where the runtime payload is (hsl_runtime.cpp turns that into mapped
+// libraries), the command line (HSL_CL_ARGS_FILE) and the HSL_* environment
+// hooks the engine patches read.
+//
+// HSL 3.0 contract - every field is optional, empty means "use the default":
+//   channel         runtime channel; only "coreclr" is supported in 3.0
+//   pckPath         the game pack
+//   modsDir         per-instance mods directory
+//   saveDir         user data directory (saves, markers)
+//   logDir          where hostfxr.log / engine logs land
+//   runtimeDir      where libs/ + managed/ live (or are unpacked to)
+//   runtimeZipPath  hsl-runtime-coreclr.zip to unpack into runtimeDir
+//   clArgs          string[]; when present it IS the command line
+//   extraArgs       single string, appended to the derived command line
+//   mpHost/mpPort/mpClientId  LAN multiplayer, folded into HSTS_MP_HOST
+HslLaunchConfig g_hsl_launch;
+
+static void hsl_prepare_launch() {
+	// context.filesDir is per-module (…/haps/entry/files) even for a single-module
+	// app, so probe both locations.
+	static const char *kCandidates[] = {
+		"/data/storage/el2/base/haps/entry/files/launch.json",
+		"/data/storage/el2/base/files/launch.json",
+	};
+	FILE *f = nullptr;
+	std::string launch_path;
+	for (const char *cand : kCandidates) {
+		f = fopen(cand, "rb");
+		if (f != nullptr) {
+			launch_path = cand;
+			break;
+		}
+	}
+	if (f != nullptr) {
+		std::string json;
+		char buf[1024];
+		size_t n;
+		while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+			json.append(buf, n);
+		}
+		fclose(f);
+		g_hsl_launch.instanceId = json_field(json, "instanceId");
+		g_hsl_launch.channel = json_field(json, "channel");
+		g_hsl_launch.pckPath = json_field(json, "pckPath");
+		g_hsl_launch.modsDir = json_field(json, "modsDir");
+		g_hsl_launch.saveDir = json_field(json, "saveDir");
+		g_hsl_launch.logDir = json_field(json, "logDir");
+		g_hsl_launch.extraArgs = json_field(json, "extraArgs");
+		g_hsl_launch.runtimeDir = json_field(json, "runtimeDir");
+		g_hsl_launch.runtimeZipPath = json_field(json, "runtimeZipPath");
+		g_hsl_launch.mpHost = json_field(json, "mpHost");
+		g_hsl_launch.mpPort = json_field(json, "mpPort");
+		g_hsl_launch.mpClientId = json_field(json, "mpClientId");
+		for (const std::string &arg : json_string_array(json, "clArgs")) {
+			if (arg.empty()) {
+				continue;
+			}
+			if (!g_hsl_launch.clArgs.empty()) {
+				g_hsl_launch.clArgs += "\n";
+			}
+			g_hsl_launch.clArgs += arg;
+		}
+	} else {
+		fprintf(stderr, "[hsl] launch.json not found, using defaults\n");
+		fflush(stderr);
+	}
+
+	// One channel in 3.0. An old launch.json that still says "beta" is treated as
+	// coreclr instead of silently starting nothing.
+	if (g_hsl_launch.channel.empty() || g_hsl_launch.channel == "beta") {
+		g_hsl_launch.channel = "coreclr";
+	}
+
+	std::string args_dir;
+	if (!launch_path.empty()) {
+		args_dir = launch_path.substr(0, launch_path.rfind('/'));
+	} else {
+		static const char *kFilesCandidates[] = {
+			"/data/storage/el2/base/haps/entry/files",
+			"/data/storage/el2/base/files",
+		};
+		for (const char *cand : kFilesCandidates) {
+			if (access(cand, W_OK) == 0) {
+				args_dir = cand;
+				break;
+			}
+		}
+	}
+
+	const std::string &mods = g_hsl_launch.modsDir;
+	const std::string &save = g_hsl_launch.saveDir;
+	const std::string &logs = g_hsl_launch.logDir;
+	const std::string &extra = g_hsl_launch.extraArgs;
+
+	if (!mods.empty()) {
+		setenv("HSL_MODS_DIR", mods.c_str(), 1);
+		// The game resolves its mods folder relative to the working directory /
+		// executable path, so run from the instance directory.
+		const std::string instance_root = mods.substr(0, mods.rfind('/'));
+		if (!instance_root.empty()) {
+			// The C# game derives its mods directory from the executable path.
+			const std::string fake_exe = instance_root + "/SlayTheSpire2.ohos";
+			setenv("HSL_EXEC_PATH", fake_exe.c_str(), 1);
+		}
+		if (!instance_root.empty() && chdir(instance_root.c_str()) == 0) {
+			fprintf(stderr, "[hsl] cwd=%s\n", instance_root.c_str());
+			fflush(stderr);
+		}
+	}
+	if (!save.empty()) {
+		setenv("HSL_USER_DATA_DIR", save.c_str(), 1);
+	}
+	if (!logs.empty()) {
+		setenv("HSL_LOG_DIR", logs.c_str(), 1);
+	}
+	if (!args_dir.empty()) {
+		// The Steam Relay shim logs to $HSTS_FILES_DIR/steam_shim.log.
+		setenv("HSTS_FILES_DIR", args_dir.c_str(), 1);
+	}
+
+	// LAN / HstsRelay multiplayer target. HslLanMultiplayer (built-in mod) and the
+	// pure-C# Steam Relay shim read `HSTS_MP_HOST` as one `host[:port]` string, so
+	// fold the separate port field into it here (IPv6 literals already carry a
+	// colon and are left alone).
+	std::string effective_mp_host = g_hsl_launch.mpHost;
+	if (!effective_mp_host.empty() && !g_hsl_launch.mpPort.empty() &&
+			effective_mp_host.find(':') == std::string::npos) {
+		effective_mp_host += ":" + g_hsl_launch.mpPort;
+	}
+	if (!effective_mp_host.empty()) {
+		setenv("HSL_MP_HOST", effective_mp_host.c_str(), 1);
+		setenv("HSTS_MP_HOST", effective_mp_host.c_str(), 1);
+	}
+	if (!g_hsl_launch.mpPort.empty()) {
+		setenv("HSL_MP_PORT", g_hsl_launch.mpPort.c_str(), 1);
+		setenv("HSTS_MP_PORT", g_hsl_launch.mpPort.c_str(), 1);
+	}
+	if (!g_hsl_launch.mpClientId.empty()) {
+		setenv("HSL_MP_CLIENT_ID", g_hsl_launch.mpClientId.c_str(), 1);
+	}
+	if (!effective_mp_host.empty() || !g_hsl_launch.mpPort.empty() ||
+			!g_hsl_launch.mpClientId.empty()) {
+		fprintf(stderr, "[hsl] mp host=%s port=%s clientId=%s\n", effective_mp_host.c_str(),
+				g_hsl_launch.mpPort.c_str(), g_hsl_launch.mpClientId.c_str());
+		fflush(stderr);
+	}
+
+	// CoreCLR scratch space. hostfxr and the runtime create temp files, and the
+	// sandbox has nothing pointing at a writable TMPDIR by default. <files>/tmp is
+	// what loader/probe proved writable and is per-instance, so concurrent
+	// instances do not collide.
+	if (!args_dir.empty()) {
+		const std::string tmp_dir = args_dir + "/tmp";
+		if (hsl_mkdir_p(tmp_dir)) {
+			setenv("TMPDIR", tmp_dir.c_str(), 1);
+			setenv("TMP", tmp_dir.c_str(), 1);
+			setenv("TEMP", tmp_dir.c_str(), 1);
+		} else {
+			fprintf(stderr, "[hsl] WARN: tmp dir %s not creatable (%s)\n", tmp_dir.c_str(),
+					strerror(errno));
+		}
+		if (!hsl_dir_writable(getenv("HOME"))) {
+			setenv("HOME", args_dir.c_str(), 1);
+		}
+	}
+
+	// The env block loader/probe proved on device (coreclr_initialize + managed
+	// delegate ran), minus the probe's 512 MiB heap caps. The real cap is set
+	// earlier, in crash_guard.cpp hsts_host_boot() (DOTNET_GCHeapHardLimit /
+	// GCRegionRange = 100000000 hex = 4 GiB), because the region GC's default
+	// 256 GB reservation is what the sandbox refuses. Nothing here overrides it.
+	setenv("HSL_FORCE_DOTNET", "1", 1);
+	setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1); // OHOS ships no ICU
+	// In invariant mode .NET still rejects culture *names* it cannot find
+	// ("en-US is an invalid culture identifier.") because PredefinedCulturesOnly
+	// defaults to on. A fresh instance starts on en-US, the game throws, its
+	// error dialog throws again (CultureNotFoundException) and the app exits.
+	// Allowing arbitrary names keeps them usable as invariant placeholders.
+	setenv("DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY", "0", 1);
+	setenv("DOTNET_EnableDiagnostics", "0", 1);       // no EventPipe/IPC socket
+	setenv("DOTNET_EnableWriteXorExecute", "0", 1);   // double-map/memfd path is refused
+	setenv("DOTNET_gcServer", "0", 1);                // workstation GC
+	setenv("DOTNET_gcConcurrent", "0", 1);            // no background GC threads
+	setenv("DOTNET_GCNoAffinitize", "1", 1);          // no affinity probing
+	setenv("DOTNET_GCHeapCount", "1", 1);
+	// LAST, and only when a test asked for it: <userdata>/hsl_dotnet.env can
+	// flip/undo everything above without rebuilding this HAP (see the helper).
+	hsl_apply_dotnet_env(getenv("HSL_USER_DATA_DIR"));
+
+	// hostfxr/hostpolicy's own trace: the only way to see why runtime resolution
+	// fails. Opt-in (HSL_DOTNET_TRACE=1) - a verbosity-4 trace costs a few MB of
+	// log and start-up time on every launch - and it lands in the instance log dir
+	// so it survives the run.
+	{
+		const char *trace_env = getenv("HSL_DOTNET_TRACE");
+		const bool trace = trace_env != nullptr && trace_env[0] != 0 && strcmp(trace_env, "0") != 0;
+		if (trace && !args_dir.empty()) {
+			const std::string log_dir = hsl_dir_writable(logs.c_str()) ? logs : args_dir;
+			const std::string trace_path = log_dir + "/hostfxr.log";
+			setenv("COREHOST_TRACE", "1", 1);
+			setenv("COREHOST_TRACE_VERBOSITY", "4", 1);
+			setenv("COREHOST_TRACEFILE", trace_path.c_str(), 1);
+			fprintf(stderr, "[hsl] COREHOST_TRACE=1 -> %s\n", trace_path.c_str());
+		} else {
+			unsetenv("COREHOST_TRACE");
+			unsetenv("COREHOST_TRACEFILE");
+		}
+	}
+	fprintf(stderr, "[hsl] runtime dir=%s zip=%s\n", g_hsl_launch.runtimeDir.c_str(),
+			g_hsl_launch.runtimeZipPath.c_str());
+	fprintf(stderr, "[hsl] dotnet tmp=%s\n",
+			getenv("TMPDIR") != nullptr ? getenv("TMPDIR") : "(unset)");
+	fflush(stderr);
+
+	if (args_dir.empty()) {
+		fprintf(stderr, "[hsl] no writable files dir, engine command line not written\n");
+		fflush(stderr);
+		return;
+	}
+
+	const std::string args_path = args_dir + "/cl_args.txt";
+	FILE *out = fopen(args_path.c_str(), "wb");
+	if (out != nullptr) {
+		if (!g_hsl_launch.clArgs.empty()) {
+			// launch.json named the command line: use it verbatim, one argv entry
+			// per line (the engine's HSL_CL_ARGS_FILE reader is line based).
+			fprintf(out, "%s\n", g_hsl_launch.clArgs.c_str());
+		} else {
+			if (!g_hsl_launch.pckPath.empty()) {
+				fprintf(out, "--main-pack\n%s\n", g_hsl_launch.pckPath.c_str());
+			}
+			fprintf(out, "--print-fps\n");
+			// Steam bring-up. CoreCLR loads the pure-C# Steam Relay shim
+			// (Steamworks.NET.dll), which drives `HstsRelay.exe` over TCP. With no
+			// relay configured the missing `steam_api64` native would abort startup,
+			// so the offline switch is the safe default; with a relay configured we
+			// let the game try for real.
+			bool force_steam_off = true;
+			if (extra.find("force-steam") != std::string::npos) {
+				force_steam_off = false; // the caller (launch.json extraArgs) decided
+			} else if (!effective_mp_host.empty()) {
+				// Probe first: a dead relay must not turn into a Steam error modal.
+				std::string relay_host;
+				int relay_port = 33772;
+				hsl_parse_host_port(effective_mp_host, relay_host, relay_port);
+				const bool relay_up = hsl_tcp_probe(relay_host, relay_port, 300);
+				fprintf(stderr, "[hsl] steam relay %s:%d %s; %s\n", relay_host.c_str(), relay_port,
+						relay_up ? "reachable" : "unreachable",
+						relay_up ? "Steam enabled" : "falling back to --force-steam=off");
+				fflush(stderr);
+				force_steam_off = !relay_up;
+			}
+			if (force_steam_off) {
+				fprintf(out, "--force-steam=off\n");
+			}
+			if (!extra.empty()) {
+				fprintf(out, "%s\n", extra.c_str());
+			}
+		}
+		fclose(out);
+		setenv("HSL_CL_ARGS_FILE", args_path.c_str(), 1);
+		fprintf(stderr, "[hsl] cl_args -> %s\n", args_path.c_str());
+	}
+	fprintf(stderr, "[hsl] launch pck=%s mods=%s save=%s\n", g_hsl_launch.pckPath.c_str(),
+			g_hsl_launch.modsDir.c_str(), g_hsl_launch.saveDir.c_str());
+	fflush(stderr);
+}
+
 static napi_value NAPI_Global_setup(napi_env env, napi_callback_info info) {
 	size_t argc = 1;
 	napi_value args[1] = { nullptr };
@@ -165,17 +647,19 @@ static napi_value NAPI_Global_setup(napi_env env, napi_callback_info info) {
 		return nullptr;
 	}
 	hsts_host_boot();
+	hsl_prepare_launch();
 
-#ifdef HSL_PACKED_ENGINE
+	// HSL 3.0: the engine is never linked in. hsl_runtime.cpp resolves the
+	// runtime directory (or unpacks the runtime zip into it), maps every library
+	// with hsl_elf_loader and fills g_hsl_engine_api.
 	{
-		char pack_err[256] = { 0 };
+		char pack_err[512] = { 0 };
 		if (!hsl_engine_load_pack(pack_err, sizeof(pack_err))) {
-			OH_LOG_ERROR(LOG_APP, "HSL runtime pack unusable: %{public}s", pack_err);
+			OH_LOG_ERROR(LOG_APP, "HSL runtime unusable: %{public}s", pack_err);
 			return nullptr;
 		}
-		OH_LOG_INFO(LOG_APP, "HSL engine from pack %{public}s", hsl_engine_pack_id());
+		OH_LOG_INFO(LOG_APP, "HSL engine from %{public}s", hsl_engine_pack_id());
 	}
-#endif
 
 	godot_init(resourceManager, nativeWindow, windowId, windowWidth, windowHeight, &allowed_permissions[0]);
 	initialized = true;
@@ -483,8 +967,10 @@ static napi_value NAPI_Global_inputMouse(napi_env env, napi_callback_info info) 
 	return nullptr;
 }
 
-extern "C" long long hsl_path_size(const char *path);
-
+// <path> size in bytes, -1 when it does not exist. Used by the launcher UI to
+// size the install/space checks without another ArkTS file-system round trip.
+// The implementation is an engine patch (libgodot.so), so it is resolved through
+// the engine table and answers -1 when the runtime has no such export.
 static napi_value NAPI_Global_hslPathSize(napi_env env, napi_callback_info info) {
 	size_t argc = 1;
 	napi_value args[1] = { nullptr };
@@ -493,16 +979,17 @@ static napi_value NAPI_Global_hslPathSize(napi_env env, napi_callback_info info)
 	if (napi_ok == napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) && argc >= 1) {
 		char path[4096] = { 0 };
 		size_t len = 0;
-		if (napi_ok == napi_get_value_string_utf8(env, args[0], path, sizeof(path), &len)) {
-			size = (double)hsl_path_size(path);
+		if (napi_ok == napi_get_value_string_utf8(env, args[0], path, sizeof(path), &len) &&
+				g_hsl_engine_api.hsl_path_size != nullptr) {
+			size = (double)g_hsl_engine_api.hsl_path_size(path);
 		}
 	}
 	napi_create_double(env, size, &out);
 	return out;
 }
 
-// Plan D: "astc" | "desktop" | "unknown" for a game PCK, in a few milliseconds
-// even on a 1.6 GB pack (header + directory + ~16 `.ctex` headers only).
+// "astc" | "desktop" | "unknown" for a game PCK, in a few milliseconds even on a
+// 1.6 GB pack (header + directory + ~16 `.ctex` headers only).
 static napi_value NAPI_Global_hslInspectPckTextureFormat(napi_env env, napi_callback_info info) {
 	size_t argc = 1;
 	napi_value args[1] = { nullptr };
@@ -530,8 +1017,8 @@ static napi_value Init(napi_env env, napi_value exports) {
 		{ "setup", nullptr, NAPI_Global_setup, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "inputTouch", nullptr, NAPI_Global_inputTouch, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "hslPathSize", nullptr, NAPI_Global_hslPathSize, nullptr, nullptr, nullptr, napi_default, nullptr },
-		{ "hslInspectPckTextureFormat", nullptr, NAPI_Global_hslInspectPckTextureFormat, nullptr, nullptr, nullptr,
-				napi_default, nullptr },
+		{ "hslInspectPckTextureFormat", nullptr, NAPI_Global_hslInspectPckTextureFormat, nullptr, nullptr,
+				nullptr, napi_default, nullptr },
 		{ "setWindowId", nullptr, NAPI_Global_setWindowId, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "sendWindowEvent", nullptr, NAPI_Global_sendWindowEvent, nullptr, nullptr, nullptr, napi_default, nullptr },
 		{ "inputKey", nullptr, NAPI_Global_inputKey, nullptr, nullptr, nullptr, napi_default, nullptr },
