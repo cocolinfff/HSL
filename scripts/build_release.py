@@ -90,12 +90,37 @@ def git(repo: Path, *args: str) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+# Files the build itself rewrites (versionCode/versionName). They are generated
+# state, not work in progress, so a dirty copy must not block a release build and
+# a finished build must leave the tree clean again.
+GENERATED = ("launcher/AppScope/app.json5", "runtime-host/AppScope/app.json5")
+
+
+def restore_generated() -> None:
+    for rel in GENERATED:
+        if (env.HSL / rel).is_file():
+            subprocess.run(["git", "-C", str(env.HSL), "checkout", "--", rel],
+                           capture_output=True)
+
+
+def dirty_paths(repo: Path) -> list[str]:
+    out = git(repo, "status", "--porcelain")
+    paths = []
+    for line in out.splitlines():
+        name = line[3:].strip().strip('"')
+        if name:
+            paths.append(name)
+    return paths
+
+
 def check_repos(allow_dirty: bool) -> dict:
     info = {}
     for name, repo in (("hsl", env.HSL), ("engine", ENGINE_REPO)):
         if not (repo / ".git").exists():
             die(f"{name} repo missing: {repo}")
-        dirty = git(repo, "status", "--porcelain")
+        restore_generated()
+        paths = dirty_paths(repo)
+        dirty = bool(paths)
         info[name] = {
             "path": str(repo),
             "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
@@ -103,7 +128,9 @@ def check_repos(allow_dirty: bool) -> dict:
             "dirty": bool(dirty),
         }
         if dirty and not allow_dirty:
-            die(f"{name} worktree is dirty ({repo}); commit or pass --allow-dirty")
+            die(f"{name} worktree is dirty ({repo}): {' '.join(paths[:5])}
+"
+                "   commit it or pass --allow-dirty")
 
     check = subprocess.run([sys.executable, "-I", str(env.HSL / "scripts" / "engine_sync.py"), "--quiet"],
                            capture_output=True, text=True)
@@ -267,6 +294,7 @@ def main() -> int:
         if signed != hap:
             results.append(verify(hap, engine.get("engine_md5", "")))
 
+    restore_generated()
     out_dir = env.HSL_BUILD.parent / "release" / label
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = {"label": label, "channel": args.channel,
