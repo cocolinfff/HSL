@@ -31,7 +31,28 @@ py -3 scripts/bootstrap_host.py --from <已有 hvigor 工程>   # 一次性 node
 `hsl.env` 里可覆盖的路径：`HSL_BUILD`（默认 `build`）、`HSL_ENGINE_SRC`、
 `HSL_PAYLOAD`、`OHOS_SDK`、`HOST_JDK`、`STS2_DIR`、`HSL_HOST_TEMPLATE`。
 
-## 3. 引擎（Godot 4.5.1 + OHOS 平台层）
+## 3. 一条命令产出可安装的 HAP（推荐）
+
+```bash
+HOKIT_P12_PWD=... py -3 -I scripts/build_release.py --label 20261206-a
+```
+
+它会依次：校验引擎构建树与引擎仓库**逐字节一致**、两边工作区干净 → 检查
+`HSL_ENGINE_SRC/bin/libgodot.openharmony.template_release.arm64.so` **比所有引擎源码都新**
+（否则直接报错，不允许打包过期引擎）→ 把它 stage 进 `HSL_PAYLOAD` → 构建并签名运行时
+HAP 与启动器 HAP → **打开 HAP 校验里面真的装着刚构建的引擎** → 写
+`build/release/<label>/manifest.json`（两个仓库 commit、引擎 md5、HAP 的 strip 后 md5、
+versionCode）。
+
+为什么需要第 5 步：`build_runtime_hap.py` 是从 `HSL_PAYLOAD` 取 `libgodot.so` 的，而
+**没有任何脚本把新构建的引擎放进 payload**。hvigor 打包时还会 `llvm-strip --strip-all`，
+所以 HAP 里的 md5 和磁盘上任何文件都不相等 —— 曾经因此把一个旧引擎的 HAP 当成"方案 A"
+签名、装机、测量，两轮数据完全相同。现在这种错配会在构建时直接失败。
+
+`--skip-sign` 只构建不签名；`--allow-dirty` 允许脏工作区（仅实验用）。
+
+## 4. 引擎（Godot 4.5.1 + OHOS 平台层）
+
 
 ```bash
 # 1) 打 HSL 的引擎补丁（幂等，可重复跑）
@@ -55,7 +76,7 @@ cp bin/libgodot.openharmony.template_release.arm64.so ../../build/hap-payload/li
 | `hsl_ohos_runtime.py` | `HSL_CL_ARGS_FILE`、`HSL_MODS_DIR`、`HSL_USER_DATA_DIR`、`HSL_EXEC_PATH`、8 MB `HSL_GameThread`、.NET 模块门控 |
 | `audio_dummy.py` | 无 FMOD 时的音频占位（可选） |
 
-## 4. 游戏 PCK 瘦身（可选）
+## 5. 游戏 PCK 瘦身（可选）
 
 ```bash
 py -3 -I scripts/pck_diet.py --pck "<Steam>/SlayTheSpire2.pck"
