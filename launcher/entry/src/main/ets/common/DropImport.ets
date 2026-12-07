@@ -260,12 +260,17 @@ async function dropOne(
   // 2. Dropped .pck file (game body or Mod)
   if (lower.endsWith('.pck')) {
     const size: number = probeFileSize(fsPath, rawUri);
-    const isGameBody: boolean = lower.indexOf('slaythespire2') >= 0 || size >= GAME_PCK_MIN_BYTES;
+    const isSts2Name: boolean = lower.indexOf('slaythespire2') >= 0;
+    const isGameBody: boolean = isSts2Name || size >= GAME_PCK_MIN_BYTES ||
+      targetInstanceId === undefined || targetInstanceId.length === 0;
     if (isGameBody) {
       const src: string = canReadPathDirectly(fsPath) ? fsPath : rawUri;
-      const displayName: string = lower.indexOf('diet') >= 0
-        ? 'Slay the Spire 2 (Diet)'
-        : 'Slay the Spire 2';
+      let displayName: string = fileName.replace(/\.pck$/i, '');
+      if (isSts2Name) {
+        displayName = lower.indexOf('diet') >= 0
+          ? 'Slay the Spire 2 (Diet)'
+          : 'Slay the Spire 2';
+      }
       const res = await importPckFile(src, displayName, onStep, onProgress);
       if (!res.ok || res.version === undefined) {
         return res.message;
