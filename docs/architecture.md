@@ -149,12 +149,16 @@ VMA，方便区分"匿名映射"与"DSO"。
 
 ## 4. 运行时目录、解包与 `.ready`
 
-- 目录：`<filesDir>/runtimes/<channel>`，3.0 只有 `coreclr`。
-- zip 来源顺序：`launch.json` 指定的路径 → `Download/HSL/coreclr/hsl-runtime-coreclr.zip`
-  → `Download/HSL/hsl-runtime-coreclr.zip` → `filesDir/hsl-runtime-coreclr.zip`。
+- 目录：`<filesDir>/runtimes/<channel>`。频道即运行时家族：`coreclr`（STS2/CoreCLR）与
+  `universal`（Godot 4.5 GDScript）出货，未来的 Godot 3 / Ren'Py / RPG Maker 只是新频道；
+  载荷的形态（入口库、加载顺序、是否带 `managed/`）由 `runtime_manifest.json` 描述，
+  见 **`runtimes.md`**。
+- zip 来源顺序：`launch.json` 指定的路径 → `Download/HSL/<channel>/hsl-runtime-<channel>.zip`
+  → `Download/HSL/hsl-runtime-<channel>.zip` → `filesDir/hsl-runtime-<channel>.zip`。
 - **原子解包**：先解到 `<dir>.unpack`，成功后 `rename` 覆盖 `<dir>`；中途被杀或 el2 配额
   用尽，旧运行时仍然可用。
-- **`.ready` 戳记**：记录 zip 的 `size`+`mtime`、条目数、`libs/libgodot.so` 大小。命中即
+- **`.ready` 戳记**：记录 zip 的 `size`+`mtime`、条目数、`entryLib`（默认
+  `libs/libgodot.so`）大小。命中即
   "两次 `stat()` + 一次小文件读"直接进入映射；不命中（zip 换了、被截断、条目数不对）才
   重新解包。
 - 启动日志固定写在 `<filesDir>/runtime_boot.log`：
@@ -174,11 +178,12 @@ VMA，方便区分"匿名映射"与"DSO"。
 | 来源 | 名称 | 作用 |
 |---|---|---|
 | `launch.json` | `pckPath` / `modsDir` / `saveDir` / `logDir` | 游戏包、mod、`user://`、日志目录 |
-| `launch.json` | `channel` | `coreclr`（3.0 唯一频道） |
+| `launch.json` | `channel` | 运行时频道（`coreclr` / `universal` / 未来的家族，见 `runtimes.md`） |
+| `launch.json` | `engineKind` / `extraArgs` | 引擎家族提示（缺省 `sts2`）。`extraArgs` 里的内部哨兵 `generic-godot`、`engine=<kind>` 被消费，其余 token 逐条进入 argv |
 | `launch.json` | `mpHost` / `mpPort` / `mpClientId` | 联机地址，折叠成 `HSL_MP_*` / `HSTS_MP_*` |
 | `launch.json` | `clArgs` | 逐字 argv（`--main-pack`、`--force-steam=off`…） |
 | 环境变量 | `HSL_MODS_DIR` / `HSL_USER_DATA_DIR` / `HSL_EXEC_PATH` / `HSL_LOG_DIR` | 引擎补丁读的路径 |
-| 环境变量 | `HSL_MANAGED_DIR` / `HSL_DOTNET_LIBS` / `HSL_PACK_LIBS` | 托管目录与原生库目录（同一个 `runtimes/coreclr/libs`） |
+| 环境变量 | `HSL_MANAGED_DIR` / `HSL_DOTNET_LIBS` / `HSL_PACK_LIBS` | 托管目录与原生库目录（同一个 `runtimes/<channel>/libs`）；前两个只在 `monoEnabled` 时设置 |
 | 环境变量 | `HSL_ELF_LOADER=1` | 引擎的 `dlopen` 走 `hsl_elf_*` |
 | 环境变量 | `MONOMOD_HelperDropPath` | 指向解包出来的 `libs/libmm_exhelper.so` |
 | 环境变量 | `DOTNET_*` / `COMPlus_*` | 见 `modding.md` §5.5；GC 上限由 `crash_guard.cpp` 先设 |
