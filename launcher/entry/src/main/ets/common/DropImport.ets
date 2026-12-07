@@ -197,9 +197,7 @@ function newInstanceFor(versionId: string, name: string, engineKind?: GameEngine
     inst = all.length > 0 ? all[0] : createInstance(name.length > 0 ? name : '默认配置', versionId, settings.defaultRenderScale);
   }
   inst.versionId = versionId;
-  if (engineKind !== undefined) {
-    inst.engineKind = engineKind;
-  }
+  inst.engineKind = engineKind;
   saveInstance(inst);
   settings.selectedInstanceId = inst.id;
   saveLauncherSettings(settings);
@@ -241,9 +239,10 @@ async function dropOne(
     const root: string = locateGameRoot(fsPath);
     if (root.length > 0) {
       const pckFile: string = findGamePckInDir(root);
-      const pckLower: string = pckFile.toLowerCase();
+      const pckLower: string = baseNameOf('', pckFile).toLowerCase();
       const isDiet: boolean = pckLower.indexOf('diet') >= 0;
       const isSts2Dir: boolean = pckLower.indexOf('slaythespire2') >= 0 ||
+        pckLower.indexOf('sts2') >= 0 || pckLower.indexOf('杀戮尖塔') >= 0 ||
         exists(root + '/release_info.json') || exists(root + '/data_sts2_windows_x86_64');
       const displayName: string = isSts2Dir
         ? (isDiet ? 'Slay the Spire 2 (Diet)' : 'Slay the Spire 2')
@@ -269,7 +268,8 @@ async function dropOne(
   // 2. Dropped .pck file (game body or Mod)
   if (lower.endsWith('.pck')) {
     const size: number = probeFileSize(fsPath, rawUri);
-    const isSts2Name: boolean = lower.indexOf('slaythespire2') >= 0;
+    const isSts2Name: boolean = lower.indexOf('slaythespire2') >= 0 ||
+      lower.indexOf('sts2') >= 0 || lower.indexOf('杀戮尖塔') >= 0;
     const hasTargetInst: boolean = targetInstanceId !== undefined && targetInstanceId.length > 0;
     const targetInst = hasTargetInst ? findInstance(targetInstanceId!) : undefined;
     const targetIsSts2: boolean = targetInst !== undefined ? isSts2Instance(targetInst) : false;
@@ -362,10 +362,11 @@ async function dropOne(
       const root: string = locateGameRoot(tmpDir);
       if (root.length > 0) {
         const pckFile: string = findGamePckInDir(root);
-        const pckLower: string = pckFile.toLowerCase();
+        const pckLower: string = baseNameOf('', pckFile).toLowerCase();
         const isDiet: boolean = lower.indexOf('diet') >= 0 || pckLower.indexOf('diet') >= 0;
         const isSts2Zip: boolean = lower.indexOf('sts2') >= 0 || lower.indexOf('slaythespire2') >= 0 ||
-          pckLower.indexOf('slaythespire2') >= 0 || exists(root + '/release_info.json') ||
+          lower.indexOf('杀戮尖塔') >= 0 || pckLower.indexOf('slaythespire2') >= 0 ||
+          pckLower.indexOf('sts2') >= 0 || exists(root + '/release_info.json') ||
           exists(root + '/data_sts2_windows_x86_64');
         const displayName: string = isSts2Zip
           ? (isDiet ? 'Slay the Spire 2 (Diet)' : 'Slay the Spire 2')

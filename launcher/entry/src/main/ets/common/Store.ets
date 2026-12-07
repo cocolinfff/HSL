@@ -1053,12 +1053,27 @@ export function listVersions(): VersionMeta[] {
     if (dirs[i].startsWith('.')) {
       continue;
     }
-    const raw: string = readText(versionDir(dirs[i]) + '/meta.json');
+    const metaPath: string = versionDir(dirs[i]) + '/meta.json';
+    const raw: string = readText(metaPath);
     if (raw.length === 0) {
       continue;
     }
     try {
-      out.push(JSON.parse(raw) as VersionMeta);
+      const meta: VersionMeta = JSON.parse(raw) as VersionMeta;
+      // Self-heal meta.json files tagged 'sts2' by older builds that matched
+      // the `/games/sts2/` directory name instead of the PCK filename.
+      if (meta.engineKind === 'sts2' && !hasSts2VersionEvidence(meta)) {
+        const pubPck: string = resolvePublicVersionPck(meta.id);
+        const pckPath: string = pubPck.length > 0 ? pubPck : resolveVersionPck(meta.id);
+        const repaired: GameEngineKind = pckPath.length > 0
+          ? detectPckEngineKind(pckPath, meta.hasData, meta.name)
+          : 'godot4';
+        if (repaired !== 'sts2') {
+          meta.engineKind = repaired;
+          writeText(metaPath, JSON.stringify(meta, null, 2));
+        }
+      }
+      out.push(meta);
     } catch (e) {
       console.error(TAG, 'bad meta for ' + dirs[i]);
     }
@@ -1208,11 +1223,25 @@ function insertIntoCfg(raw: string, section: string, line: string): string {
   return raw + sep + section + '\n' + line + '\n';
 }
 
+/** Strips leftover STS2-only autoload entries (`HslWarmup`, `HslParticles`). */
+function stripSts2AutoloadLines(raw: string): string {
+  const lines: string[] = raw.split('\n');
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed: string = lines[i].trim();
+    if (/^(HslWarmup|HslParticles)\s*=/.test(trimmed)) {
+      continue;
+    }
+    kept.push(lines[i]);
+  }
+  return kept.join('\n');
+}
+
 /**
  * Writes/patches `<pck_dir>/override.cfg` for generic (non-STS2) Godot games:
  * only sets PSO chunk size, mobile/Vulkan renderer fallback (for gl_compatibility
  * projects on OpenHarmony's Vulkan-only backend), and render_scale.
- * Never injects STS2's HslWarmup / HslParticles autoloads.
+ * Strips any leftover STS2 HslWarmup / HslParticles autoload lines.
  */
 export function ensureGenericOverrideCfg(pckPath: string, renderScale: number = 1.0): boolean {
   if (pckPath.length === 0) {
@@ -1226,6 +1255,11 @@ export function ensureGenericOverrideCfg(pckPath: string, renderScale: number = 
   try {
     let raw: string = exists(target) ? readText(target) : '';
     let changed: boolean = false;
+    const stripped: string = stripSts2AutoloadLines(raw);
+    if (stripped !== raw) {
+      raw = stripped;
+      changed = true;
+    }
     if (raw.indexOf(CFG_CHUNK_KEY) < 0) {
       raw = insertIntoCfg(raw, CFG_RENDERING, CFG_CHUNK_LINE);
       changed = true;
@@ -1275,6 +1309,11 @@ export function ensureGodot3OverrideCfg(pckPath: string): boolean {
   try {
     let raw: string = exists(target) ? readText(target) : '';
     let changed: boolean = false;
+    const stripped: string = stripSts2AutoloadLines(raw);
+    if (stripped !== raw) {
+      raw = stripped;
+      changed = true;
+    }
     const hidpiKey: string = 'window/dpi/allow_hidpi';
     if (raw.indexOf(hidpiKey) < 0) {
       raw = insertIntoCfg(raw, CFG_DISPLAY, hidpiKey + '=true');
@@ -1296,10 +1335,35 @@ export function ensureGodot3OverrideCfg(pckPath: string): boolean {
   }
 }
 
+function pathBaseName(p: string): string {
+  const slash: number = p.lastIndexOf('/');
+  const bslash: number = p.lastIndexOf('\\');
+  const sep: number = slash > bslash ? slash : bslash;
+  return sep >= 0 ? p.substring(sep + 1) : p;
+}
+
+function pckFileStem(pckPathOrUri: string): string {
+  let name: string = '';
+  if (pckPathOrUri.startsWith('file://')) {
+    try {
+      name = new fileUri.FileUri(pckPathOrUri).name;
+    } catch (e) {
+    }
+  }
+  if (name.length === 0) {
+    name = pathBaseName(pckPathOrUri);
+  }
+  return name.replace(/\.pck$/i, '');
+}
+
 function isSts2NameHint(label: string): boolean {
   const lower: string = label.toLowerCase();
   return lower.indexOf('slay') >= 0 || lower.indexOf('spire') >= 0 ||
     lower.indexOf('sts2') >= 0 || lower.indexOf('杀戮尖塔') >= 0;
+}
+
+function hasSts2VersionEvidence(v: VersionMeta): boolean {
+  return v.hasData || exists(versionDir(v.id) + '/release_info.json') || isSts2NameHint(v.name);
 }
 
 export function gameEngineLabel(kind: GameEngineKind): string {
@@ -1326,7 +1390,8 @@ export function detectPckEngineKind(
   hasData?: boolean,
   nameHint?: string
 ): GameEngineKind {
-  if (hasData === true || (nameHint !== undefined && isSts2NameHint(nameHint)) || isSts2NameHint(pckPath)) {
+  const pckBaseName: string = pathBaseName(pckPath);
+  if (hasData === true || (nameHint !== undefined && isSts2NameHint(nameHint)) || isSts2NameHint(pckBaseName)) {
     return 'sts2';
   }
   if (pckPath.length > 0) {
@@ -1395,30 +1460,35 @@ export function resolveInstanceEngineKind(
   inst: InstanceMeta | undefined,
   ver?: VersionMeta
 ): GameEngineKind {
-  if (inst !== undefined && inst.engineKind !== undefined && inst.engineKind !== 'unknown') {
-    return inst.engineKind;
-  }
   const v: VersionMeta | undefined = ver ??
     (inst !== undefined && inst.versionId.length > 0 ? findVersion(inst.versionId) : undefined);
-  if (v !== undefined && v.engineKind !== undefined && v.engineKind !== 'unknown') {
-    return v.engineKind;
-  }
-  if (v !== undefined && (v.hasData || exists(versionDir(v.id) + '/release_info.json'))) {
-    return 'sts2';
-  }
-  if (inst !== undefined && inst.versionId.length > 0 &&
-    exists(versionDir(inst.versionId) + '/release_info.json')) {
-    return 'sts2';
-  }
-  const label: string = ((v !== undefined ? v.name : '') + ' ' + (inst !== undefined ? inst.name : '')).trim();
-  if (isSts2NameHint(label)) {
-    return 'sts2';
-  }
   if (v !== undefined) {
+    if (hasSts2VersionEvidence(v)) {
+      return 'sts2';
+    }
+    if (v.engineKind !== undefined && v.engineKind !== 'unknown' && v.engineKind !== 'sts2') {
+      return v.engineKind;
+    }
     const pubPck: string = resolvePublicVersionPck(v.id);
     const pckPath: string = pubPck.length > 0 ? pubPck : resolveVersionPck(v.id);
     if (pckPath.length > 0) {
-      return detectPckEngineKind(pckPath, v.hasData, label);
+      return detectPckEngineKind(pckPath, v.hasData, v.name);
+    }
+    if (inst !== undefined && inst.engineKind !== undefined &&
+      inst.engineKind !== 'unknown' && inst.engineKind !== 'sts2') {
+      return inst.engineKind;
+    }
+    return 'godot4';
+  }
+  if (inst !== undefined) {
+    if (inst.versionId.length > 0 && exists(versionDir(inst.versionId) + '/release_info.json')) {
+      return 'sts2';
+    }
+    if (inst.engineKind !== undefined && inst.engineKind !== 'unknown') {
+      return inst.engineKind;
+    }
+    if (isSts2NameHint(inst.name)) {
+      return 'sts2';
     }
   }
   return 'godot4';
@@ -2176,15 +2246,21 @@ export function ensureDevActive(): boolean {
 
 // --- instances ----------------------------------------------------------
 
-function makeReadableVersionId(displayName: string): string {
+function makeReadableVersionId(displayName: string, fileStem: string = '', isSts2?: boolean): string {
   const lower: string = displayName.toLowerCase();
+  const stemLower: string = fileStem.toLowerCase();
   let base: string = 'game';
-  if (isSts2NameHint(displayName)) {
-    base = lower.indexOf('diet') >= 0 ? 'sts2-diet' : 'sts2';
+  const sts2: boolean = isSts2 !== undefined
+    ? isSts2
+    : (isSts2NameHint(displayName) || isSts2NameHint(fileStem));
+  if (sts2) {
+    base = (lower.indexOf('diet') >= 0 || stemLower.indexOf('diet') >= 0) ? 'sts2-diet' : 'sts2';
   } else {
-    const slug: string = lower.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
-    if (slug.length > 0) {
-      base = slug.substring(0, 32);
+    const nameSlug: string = lower.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    const stemSlug: string = stemLower.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    const chosen: string = nameSlug.length > 0 ? nameSlug : stemSlug;
+    if (chosen.length > 0 && !isSts2NameHint(chosen)) {
+      base = chosen.substring(0, 32);
     }
   }
   if (!exists(versionDir(base)) && !exists(sandboxVersionDir(base))) {
@@ -2874,9 +2950,10 @@ function finalizeImportedVersion(
   const textureFormat: string = (engineKind === 'sts2' || engineKind === 'godot4')
     ? inspectPckTextureFormat(pckDst)
     : 'unknown';
+  const fallbackName: string = engineKind === 'sts2' ? 'Slay the Spire 2' : 'Godot Game';
   const meta: VersionMeta = {
     id: id,
-    name: displayName.length > 0 ? displayName : 'Slay the Spire 2',
+    name: displayName.length > 0 ? displayName : fallbackName,
     importedAt: Date.now(),
     pckBytes: pckBytes,
     hasData: hasData,
@@ -2928,7 +3005,10 @@ export async function importGameFolder(srcRoot: string, displayName: string,
     return { ok: false, message: '目录里没有 SlayTheSpire2.pck' };
   }
 
-  const id: string = makeReadableVersionId(displayName);
+  const pckStem: string = pckFileStem(pckSrc);
+  const isSts2Folder: boolean = exists(root + '/data_sts2_windows_x86_64') ||
+    exists(root + '/release_info.json') || isSts2NameHint(displayName) || isSts2NameHint(pckStem);
+  const id: string = makeReadableVersionId(displayName, pckStem.toLowerCase() !== 'game' ? pckStem : '', isSts2Folder);
   const dir: string = versionDir(id);
   mkdirp(dir);
   // The pack must live in the SHARED Download/HSL tree: the runtime apps are
@@ -3077,7 +3157,12 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
       FILES, isPublic() ? 'yes' : 'no', isDownloadPermissionGranted() ? 'yes' : 'no');
     return { ok: false, message: publicStorageBlockReason() };
   }
-  const id: string = makeReadableVersionId(displayName);
+  const fileStem: string = pckFileStem(pckPathOrUri);
+  const effectiveName: string = displayName.trim().length > 0
+    ? displayName.trim()
+    : (fileStem.length > 0 ? fileStem : 'Godot Game');
+  const isSts2Pack: boolean = isSts2NameHint(effectiveName) || isSts2NameHint(fileStem);
+  const id: string = makeReadableVersionId(effectiveName, fileStem, isSts2Pack);
   const dir: string = versionDir(id);
   mkdirp(dir);
   const pckDst: string = publicVersionPck(id);
@@ -3114,7 +3199,7 @@ export async function importPckFile(pckPathOrUri: string, displayName: string,
     removeTree(dir);
     return { ok: false, message: '导入游戏本体失败：' + errDesc };
   }
-  return finalizeImportedVersion(id, dir, pckDst, displayName, size, false, onStep, onProgress);
+  return finalizeImportedVersion(id, dir, pckDst, effectiveName, size, false, onStep, onProgress);
 }
 
 interface ModsOrderJson {
