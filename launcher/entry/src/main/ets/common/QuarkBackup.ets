@@ -127,7 +127,7 @@ export struct QuarkBackupModal {
               .fontSize(17)
               .fontColor(this.theme.fg)
               .fontWeight(FontWeight.Medium)
-            Text('国内高速网盘分流 · 备用获取 Diet 游戏包')
+            Text('国内高速网盘分流，备用获取 Diet 游戏包')
               .fontSize(11)
               .fontColor(this.theme.fgSub)
           }

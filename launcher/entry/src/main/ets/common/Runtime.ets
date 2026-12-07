@@ -282,7 +282,7 @@ export async function downloadFileStream(
     if (totalBytes > 0) {
       const pct: number = Math.min(100, Math.round((done / totalBytes) * 100));
       const detail: string = formatBytes(done) + ' / ' + formatBytes(totalBytes) +
-        (spd.length > 0 ? (' · ' + spd) : '');
+        (spd.length > 0 ? ('  ' + spd) : '');
       if (onStep !== undefined) {
         onStep(phase + ' ' + pct.toString() + '%');
       }
@@ -290,7 +290,7 @@ export async function downloadFileStream(
         onProgress({ phase: phase, detail: detail, percent: pct });
       }
     } else {
-      const detail: string = formatBytes(done) + (spd.length > 0 ? (' · ' + spd) : '');
+      const detail: string = formatBytes(done) + (spd.length > 0 ? ('  ' + spd) : '');
       if (onStep !== undefined) {
         onStep(phase + ' ' + formatBytes(done));
       }
@@ -395,7 +395,7 @@ export async function installRuntimeZip(zipPath: string, source: string,
           const pct: number = Math.min(99, Math.round(((baseBytes + chunkDone) / totalBytes) * 100));
           onProgress({
             phase: '校验运行时',
-            detail: (i + 1).toString() + '/' + manifest.files.length.toString() + ' · ' + f.path,
+            detail: (i + 1).toString() + '/' + manifest.files.length.toString() + ' ' + f.path,
             percent: pct
           });
         }

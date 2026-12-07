@@ -1368,7 +1368,7 @@ function hasSts2VersionEvidence(v: VersionMeta): boolean {
 
 export function gameEngineLabel(kind: GameEngineKind): string {
   if (kind === 'sts2') {
-    return 'STS2 · .NET';
+    return 'STS2';
   }
   if (kind === 'godot4') {
     return 'Godot 4';
@@ -1382,7 +1382,7 @@ export function gameEngineLabel(kind: GameEngineKind): string {
   if (kind === 'rpgmaker') {
     return 'RPG Maker';
   }
-  return '未知引擎';
+  return '未知';
 }
 
 export function detectPckEngineKind(
@@ -2167,7 +2167,7 @@ export function ensureVersionTextureFormat(versionId: string): string {
 /** One-liner for banners/toasts: what a non-ASTC pack costs the player. */
 export function textureFormatHint(fmt: string): string {
   if (fmt === 'desktop') {
-    return '原版 PCK 使用桌面端 BC7/PNG 纹理，鸿蒙 GPU 会实时 CPU 软解导致首次动画明显卡顿且显存暴涨约 4 倍；建议通过「一键安装」获取 Diet ASTC 优化包（或运行 pck_diet.py 转换）。';
+    return '桌面端纹理首次动画易卡顿，建议用 Diet ASTC 优化包';
   }
   return '';
 }

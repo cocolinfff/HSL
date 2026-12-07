@@ -428,8 +428,8 @@ export async function copyFileWithProgress(
         const spd: string = formatSpeed(copied / elapsedSec);
         const pct: number = totalSize > 0 ? Math.min(100, Math.round((copied / totalSize) * 100)) : -1;
         const detail: string = totalSize > 0
-          ? (formatBytes(copied) + ' / ' + formatBytes(totalSize) + (spd.length > 0 ? (' · ' + spd) : ''))
-          : (formatBytes(copied) + (spd.length > 0 ? (' · ' + spd) : ''));
+          ? (formatBytes(copied) + ' / ' + formatBytes(totalSize) + (spd.length > 0 ? ('  ' + spd) : ''))
+          : (formatBytes(copied) + (spd.length > 0 ? ('  ' + spd) : ''));
         onProgress({ phase: phase, detail: detail, percent: pct });
       }
     }

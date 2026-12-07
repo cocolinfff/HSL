@@ -561,7 +561,7 @@ export async function runOneClickInstall(
         : zipRuntimeDir(opts.ctx, CORECLR_CHANNEL);
       runtimeVersionName = zipRes.versionName;
       state.runtimeStatus = 'done';
-      state.runtimeNote = '已安装 · ' + runtimeVersionName;
+      state.runtimeNote = '已安装 ' + runtimeVersionName;
       emit();
     } finally {
       removeTree(rtTmp);

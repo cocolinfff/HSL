@@ -112,25 +112,25 @@ export function channelLabel(channel?: string, rt?: RuntimeChannel): string {
     ? channel
     : (rt !== undefined ? rt.channel : '')).trim().toLowerCase();
   if (ch.length === 0 || ch === CORECLR_CHANNEL) {
-    return 'CoreCLR 运行时（ZIP）';
+    return 'CoreCLR';
   }
   if (ch === UNIVERSAL_CHANNEL) {
-    return '通用 Godot 4.5 运行时';
+    return 'Godot 4.5';
   }
   if (ch === 'godot3') {
-    return 'Godot 3 运行时';
+    return 'Godot 3.5';
   }
   if (ch === 'renpy') {
-    return 'Ren\'Py 运行时';
+    return 'Ren\'Py';
   }
   if (ch === 'rpgmaker') {
-    return 'RPG Maker 运行时';
+    return 'RPG Maker';
   }
   if (rt !== undefined && rt.label.trim().length > 0) {
     return rt.label.trim();
   }
   const rawName: string = channel !== undefined && channel.trim().length > 0 ? channel.trim() : ch;
-  return '自定义运行时 · ' + rawName;
+  return '自定义 ' + rawName;
 }
 
 export function channelShortLabel(channel?: string, rt?: RuntimeChannel): string {
@@ -150,7 +150,7 @@ export function channelShortLabel(channel?: string, rt?: RuntimeChannel): string
     return 'Godot 4.5';
   }
   if (ch === 'godot3') {
-    return 'Godot 3';
+    return 'Godot 3.5';
   }
   if (ch === 'renpy') {
     return 'Ren\'Py';
@@ -523,21 +523,21 @@ export function checkRuntimeCompatibility(
   gameKind: GameEngineKind
 ): RuntimeCompatibility {
   if (rt === undefined || !rt.installed) {
-    return { ok: false, level: 'error', reason: '运行时未安装，请先导入或安装运行时 ZIP' };
+    return { ok: false, level: 'error', reason: '需安装运行时' };
   }
   if (gameKind === 'sts2') {
     if (rt.excludedGames.indexOf('sts2') >= 0 || !rt.capabilities.dotnet) {
       return {
         ok: false,
         level: 'error',
-        reason: '此游戏需要 .NET (CoreCLR) 运行时，当前运行时不支持 STS2 / C#'
+        reason: '需 CoreCLR'
       };
     }
     if (rt.supportedGames.indexOf('*') < 0 && rt.supportedGames.indexOf('sts2') < 0) {
       return {
         ok: false,
         level: 'error',
-        reason: '运行时配置未声明支持 STS2'
+        reason: '不支持 STS2'
       };
     }
     return { ok: true, level: 'ok', reason: '' };
@@ -549,7 +549,7 @@ export function checkRuntimeCompatibility(
       return {
         ok: false,
         level: 'error',
-        reason: 'Godot 3 游戏需要 Godot 3 运行时，当前为 ' + channelShortLabel(rt.channel, rt)
+        reason: '需 Godot 3'
       };
     }
     return { ok: true, level: 'ok', reason: '' };
@@ -561,7 +561,7 @@ export function checkRuntimeCompatibility(
       return {
         ok: false,
         level: 'error',
-        reason: 'Ren\'Py 游戏需要 Ren\'Py 运行时'
+        reason: '需 Ren\'Py'
       };
     }
     return { ok: true, level: 'ok', reason: '' };
@@ -573,7 +573,7 @@ export function checkRuntimeCompatibility(
       return {
         ok: false,
         level: 'error',
-        reason: 'RPG Maker 游戏需要 RPG Maker 运行时'
+        reason: '需 RPG Maker'
       };
     }
     return { ok: true, level: 'ok', reason: '' };
@@ -585,11 +585,11 @@ export function checkRuntimeCompatibility(
       return {
         ok: false,
         level: 'error',
-        reason: 'Godot 4 游戏需要 Godot 4 运行时'
+        reason: '需 Godot 4'
       };
     }
     if (!rt.capabilities.gdscript) {
-      return { ok: false, level: 'error', reason: '当前运行时不支持 GDScript' };
+      return { ok: false, level: 'error', reason: '不支持 GDScript' };
     }
     return { ok: true, level: 'ok', reason: '' };
   }
@@ -683,9 +683,9 @@ export function detectCoreclrRuntime(ctx?: common.Context): RuntimeChannel {
     : '';
   return {
     channel: CORECLR_CHANNEL,
-    label: meta.displayName ?? 'CoreCLR 运行时（ZIP）',
+    label: meta.displayName ?? 'CoreCLR',
     detail: meta.description ??
-      '内置加载 .NET 9 CoreCLR，支持全部原版与 C# DLL Mod（Harmony / BaseLib / RitsuLib）',
+      '支持原版与 C# DLL Mod（.NET 9 CoreCLR）',
     installed: ready,
     isZipRuntime: true,
     runtimeDir: dir,

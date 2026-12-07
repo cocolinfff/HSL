@@ -672,17 +672,17 @@ function evaluateRuntimeStatus(
     status = compareSemver(remote.version, localVer) > 0 ? 'update_available' : 'up_to_date';
   }
 
-  let summary: string = '已安装 · 暂未获取到远端运行时信息';
+  let summary: string = '已安装，暂未获取远端运行时信息';
   if (status === 'not_installed') {
     summary = remote.version.length > 0
-      ? ('尚未安装 CoreCLR 运行时 · 远端 v' + remote.version)
-      : '尚未安装 CoreCLR 运行时';
+      ? ('未安装 CoreCLR 运行时，远端 v' + remote.version)
+      : '未安装 CoreCLR 运行时';
   } else if (status === 'update_available') {
-    const sizePart: string = remote.assetSize > 0 ? (' · ' + formatBytes(remote.assetSize)) : '';
+    const sizePart: string = remote.assetSize > 0 ? ('  ' + formatBytes(remote.assetSize)) : '';
     const verPart: string = remote.version.length > 0 ? (' v' + remote.version) : '';
     summary = '有新版运行时' + verPart + sizePart;
   } else if (status === 'up_to_date') {
-    summary = '已是最新 · ' + (localVer.length > 0 ? localVer : '已安装');
+    summary = '已是最新 ' + (localVer.length > 0 ? localVer : '已安装');
   }
 
   return {
