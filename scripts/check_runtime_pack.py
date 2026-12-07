@@ -8,10 +8,14 @@ Three modes:
     py -3 -I scripts/check_runtime_pack.py --zip build/release/runtime/runtime-sts2-lan-1.1.0-pack.zip
     py -3 -I scripts/check_runtime_pack.py --dir Download/HSL/runtimes/sts2-lan
 
-2. The shipped 3.x artifact, `hsl-runtime-coreclr.zip` (`libs/` + `managed/` at
-   the archive root, plus `runtime_manifest.json`):
+2. A runtime zip (`libs/` + optional `managed/` at the archive root, plus
+   `runtime_manifest.json`). Both flavours are accepted and the manifest decides:
+   `monoEnabled=false` (the Godot 4.5 GDScript "universal" payload) skips the
+   managed/CoreCLR checks and only verifies `entryLib` + AArch64 ELF + hashes;
+   anything else takes the full CoreCLR gate. See docs/runtimes.md.
 
     py -3 -I scripts/check_runtime_pack.py --runtime-zip build/release/v3.1.0/hsl-runtime-coreclr.zip
+    py -3 -I scripts/check_runtime_pack.py --runtime-zip D:/py/HSL-universal-runtime/dist/hsl-runtime-universal.zip
 
 3. A coreclr-channel runtime HAP (`--hap` takes a .hap zip *or* a staged/unpacked
    directory, i.e. anything with `libs/arm64-v8a/` or `libs/arm64/` below it).
@@ -58,6 +62,9 @@ OPTIONAL_LIBS = [
     "libGodotFmod.android.template_release.arm64.so",
     "libspine_godot.android.template_release.arm64.so",
 ]
+# The entry library a manifest is required to name, and the default when it does
+# not (pre-3.0 manifests, and every CoreCLR runtime zip).
+RUNTIME_ENTRY_DEFAULT = "libs/libgodot.so"
 PAYLOAD_NAMES = ["sts2.so", "libsts2.so"]
 
 
@@ -155,12 +162,14 @@ class Source:
         self.root = root
         self._zip = zipfile.ZipFile(root) if root.is_file() else None
         if self._zip is not None:
-            self.names = [i.filename for i in self._zip.infolist() if not i.is_dir()]
+            infos = [i for i in self._zip.infolist() if not i.is_dir()]
+            self.names = [i.filename for i in infos]
+            self.sizes = {i.filename: i.file_size for i in infos}
         else:
-            self.names = sorted(
-                str(p.relative_to(root)).replace("\\", "/")
-                for p in root.rglob("*") if p.is_file()
-            )
+            paths = [p for p in root.rglob("*") if p.is_file()]
+            self.names = sorted(str(p.relative_to(root)).replace("\\", "/") for p in paths)
+            self.sizes = {str(p.relative_to(root)).replace("\\", "/"): p.stat().st_size
+                          for p in paths}
 
     def read(self, name: str) -> bytes:
         if self._zip is not None:
@@ -330,28 +339,97 @@ def coreclr_check(src: Source, libs_prefix: str, managed_prefix: str,
     return problems
 
 
-def runtime_zip_check(src: Source) -> int:
-    """Cross-check hsl-runtime-coreclr.zip against the manifest inside it."""
+def runtime_zip_check(src: Source) -> tuple[int, dict]:
+    """Cross-check a runtime zip against the manifest inside it.
+
+    Works for every runtime flavour: the manifest - not a hardcoded filename -
+    says which library is the entry point (`entryLib`), whether a managed/ tree is
+    expected (`monoEnabled`) and what this payload is (`runtimeKind`,
+    `displayName`, `shortLabel`, `supportedEngines`). Both the CoreCLR spelling
+    (`engine_md5_stripped`, `created`) and the universal-runtime spelling
+    (`engineMd5Stripped`, `builtAt`) are accepted, and both `bytes` and `size`
+    per-file size keys.
+    """
     problems = 0
+
+    def bad(msg: str) -> None:
+        nonlocal problems
+        problems += 1
+        print(f"  !! {msg}")
+
     if "runtime_manifest.json" not in src.names:
         print("  !! runtime_manifest.json missing: the archive cannot say what built it")
-        return 1
-    manifest = json.loads(src.read("runtime_manifest.json").decode("utf-8"))
+        return 1, {}
+    try:
+        manifest = json.loads(src.read("runtime_manifest.json").decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        print(f"  !! runtime_manifest.json: not valid JSON ({exc})")
+        return 1, {}
+    if not isinstance(manifest, dict):
+        print("  !! runtime_manifest.json: top level is not an object")
+        return 1, {}
+
+    entry_lib = str(manifest.get("entryLib") or RUNTIME_ENTRY_DEFAULT).lstrip("/")
+    engines = manifest.get("supportedEngines")
     print(f"  manifest: format={manifest.get('format')} channel={manifest.get('channel')} "
-          f"version={manifest.get('version')}")
-    if "libs/libgodot.so" in src.names:
-        engine_md5 = hashlib.md5(src.read("libs/libgodot.so")).hexdigest()
-        if engine_md5 != manifest.get("engine_md5_stripped"):
-            print(f"  !! libs/libgodot.so md5 {engine_md5} != manifest "
-                  f"{manifest.get('engine_md5_stripped')}")
-            problems += 1
+          f"kind={manifest.get('runtimeKind')} version={manifest.get('version')} "
+          f"built={manifest.get('created') or manifest.get('builtAt') or '?'}")
+    print(f"  entryLib={entry_lib} monoEnabled={manifest.get('monoEnabled')} "
+          f"displayName={manifest.get('displayName')!r} "
+          f"supportedEngines={engines if engines is not None else '-'}")
+
+    # 1. entry library + engine digest --------------------------------------
+    want_md5 = manifest.get("engine_md5_stripped") or manifest.get("engineMd5Stripped") or ""
+    if entry_lib in src.names:
+        if want_md5:
+            got = hashlib.md5(src.read(entry_lib)).hexdigest()
+            if got != want_md5:
+                bad(f"{entry_lib} md5 {got} != manifest {want_md5}")
+            else:
+                print(f"  {entry_lib} md5 {got} (matches the manifest)")
         else:
-            print(f"  libs/libgodot.so md5 {engine_md5} (matches the manifest)")
+            print(f"  -- manifest records no stripped engine md5 for {entry_lib}")
+    elif want_md5:
+        bad(f"manifest entryLib {entry_lib} is not shipped")
+
+    # 2. per-file hashes ----------------------------------------------------
+    files = manifest.get("files")
+    items: list[tuple[str, int | None, str]] = []
+    if isinstance(files, dict):
+        for path, meta in files.items():
+            meta = meta if isinstance(meta, dict) else {}
+            items.append((str(path), meta.get("bytes", meta.get("size")), str(meta.get("md5") or "")))
+    elif isinstance(files, list):
+        for meta in files:
+            if not isinstance(meta, dict):
+                continue
+            path = meta.get("path")
+            if path:
+                items.append((str(path), meta.get("size", meta.get("bytes")),
+                              str(meta.get("md5") or "")))
+    verified = 0
+    for path, want_size, want_md5 in items:
+        if path not in src.names:
+            bad(f"manifest lists {path} but it is absent")
+            continue
+        if want_size is not None and src.sizes.get(path) != want_size:
+            bad(f"size mismatch for {path} (manifest {want_size}, archive {src.sizes.get(path)})")
+            continue
+        if want_md5:
+            got = hashlib.md5(src.read(path)).hexdigest()
+            if got != want_md5:
+                bad(f"md5 mismatch for {path} (manifest {want_md5}, archive {got})")
+                continue
+        verified += 1
+    print(f"  manifest files: {verified}/{len(items)} verified")
+
+    # 3. nothing outside libs/, managed/ ------------------------------------
     stray = [n for n in src.names
              if n != "runtime_manifest.json" and not n.startswith(("libs/", "managed/"))]
     for name in stray:
-        print(f"  !! {name}: only libs/, managed/ and runtime_manifest.json may ship")
-        problems += 1
+        bad(f"{name}: only libs/, managed/ and runtime_manifest.json may ship")
+
+    # 4. counts (only when the manifest publishes them) ---------------------
     counts = manifest.get("counts") or {}
     actual = {
         "so": len([n for n in src.names if n.startswith("libs/")]),
@@ -361,9 +439,63 @@ def runtime_zip_check(src: Source) -> int:
     for key, got in actual.items():
         want = counts.get(key)
         if want is not None and want != got:
-            print(f"  !! manifest counts.{key}={want} but the archive has {got}")
-            problems += 1
+            bad(f"manifest counts.{key}={want} but the archive has {got}")
     print("  counts: " + ", ".join(f"{k}={v}" for k, v in actual.items()))
+    return problems, manifest
+
+
+# ELF e_machine for AArch64 (EM_AARCH64) and the two container fields we read.
+EM_AARCH64 = 0xB7
+
+
+def elf_machine(data: bytes) -> int | None:
+    """ELF64 little-endian e_machine, or None when this is not ELF64."""
+    if len(data) < 20 or bytes(data[:4]) != b"\x7fELF" or data[4] != 2:
+        return None
+    return int.from_bytes(data[0x12:0x14], "little")
+
+
+def generic_runtime_check(src: Source, manifest: dict) -> int:
+    """Gate a runtime that has no managed side (monoEnabled=false).
+
+    Such a runtime (the Godot 4.5 GDScript "universal" payload today) carries no
+    managed/ tree, no hostfxr and no CoreCLR, and the games it runs do not need
+    them. What still has to hold: the manifest's entryLib is shipped, every
+    `libs/*.so` is an AArch64 ELF64 object the in-process loader can map, and no
+    library keeps an unusable dependency (elf_gate: musl libc / extern RPATH).
+    """
+    problems = 0
+
+    def bad(msg: str) -> None:
+        nonlocal problems
+        problems += 1
+        print(f"  !! {msg}")
+
+    entry_lib = str(manifest.get("entryLib") or RUNTIME_ENTRY_DEFAULT).lstrip("/")
+    if entry_lib not in src.names:
+        bad(f"manifest entryLib {entry_lib} is not shipped")
+    if any(n.startswith("managed/") for n in src.names):
+        print("  -- managed/ present although monoEnabled=false (shipped but never used)")
+
+    libs = sorted(n for n in src.names if n.startswith("libs/") and n.endswith(".so"))
+    if not libs:
+        bad("no libs/*.so in the archive")
+    for name in libs:
+        blob = src.read(name)
+        machine = elf_machine(blob)
+        if machine is None:
+            bad(f"{name}: not an ELF64 shared object")
+            continue
+        if machine != EM_AARCH64:
+            bad(f"{name}: e_machine 0x{machine:04x}, expected aarch64 (0xb7)")
+            continue
+        gate_msgs, notes = binlib.elf_gate(name.rsplit("/", 1)[-1], blob)
+        for msg in gate_msgs:
+            bad(msg)
+        for note in notes:
+            print(f"  -- {note}")
+        print(f"  {name}: ELF64 aarch64, {src.sizes[name] / 1048576.0:.2f} MiB")
+    print(f"  libs/*.so: {len(libs)} checked; managed/ not required (monoEnabled=false)")
     return problems
 
 
@@ -373,8 +505,9 @@ def main() -> int:
     ap.add_argument("--dir", type=Path, help="legacy engine runtime pack (directory)")
     ap.add_argument("--hap", type=Path, help="runtime HAP (.hap) or staged/unpacked directory")
     ap.add_argument("--runtime-zip", type=Path,
-                    help="hsl-runtime-coreclr.zip (libs/ + managed/ at the archive root)")
-    ap.add_argument("--channel", default="coreclr", choices=["coreclr"],
+                    help="runtime zip (libs/ + optional managed/ + runtime_manifest.json); "
+                         "managed and generic payloads are both accepted")
+    ap.add_argument("--channel", default="coreclr", choices=["coreclr", "universal"],
                     help="payload flavour to validate for --hap (default: coreclr)")
     ap.add_argument("--allow-unversioned-coreclr", action="store_true",
                     help="accept a libcoreclr.so built without a version stamp (Version N/A)")
@@ -385,10 +518,17 @@ def main() -> int:
         if not p.is_file():
             sys.exit(f"!! {p} does not exist")
         src = Source(p)
-        print(f"runtime zip {p} ({p.stat().st_size / 1048576.0:.1f} MiB, "
-              f"channel={args.channel})")
-        problems = runtime_zip_check(src)
-        problems += coreclr_check(src, "libs/", "managed/", args.allow_unversioned_coreclr)
+        print(f"runtime zip {p} ({p.stat().st_size / 1048576.0:.1f} MiB)")
+        problems, manifest = runtime_zip_check(src)
+        mono = manifest.get("monoEnabled")
+        if mono is False:
+            print("  mode: generic runtime (monoEnabled=false) - managed/ and CoreCLR host "
+                  "checks skipped")
+            problems += generic_runtime_check(src, manifest)
+        else:
+            print(f"  mode: managed runtime (channel={manifest.get('channel', args.channel)}, "
+                  f"monoEnabled={mono})")
+            problems += coreclr_check(src, "libs/", "managed/", args.allow_unversioned_coreclr)
         src.close()
         print("OK" if problems == 0 else f"{problems} problem(s)")
         return 0 if problems == 0 else 1

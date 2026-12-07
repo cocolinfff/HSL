@@ -491,6 +491,14 @@ def main() -> int:
     manifest = {
         "format": FORMAT,
         "channel": CHANNEL,
+        # Runtime contract (docs/runtimes.md): what this zip *is*, independent of
+        # which game it is paired with. `runtimeKind` says which NAPI bridge and
+        # argv dialect the payload speaks, the labels are what the launcher UI
+        # shows, `supportedEngines` is the compatibility matrix.
+        "runtimeKind": "godot4",
+        "displayName": "CoreCLR (.NET 9 + Godot 4.5)",
+        "shortLabel": "CoreCLR",
+        "supportedEngines": ["sts2", "godot4"],
         "version": RUNTIME_VERSION,
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "entryLib": "libs/libgodot.so",
@@ -505,6 +513,9 @@ def main() -> int:
             "libvulkan.so",
         ],
         "monoEnabled": True,
+        # No `loadOrder`: the CoreCLR payload uses the proven built-in order in
+        # hsl_runtime.cpp (`kLoadOrder`). A runtime that needs a different order
+        # (Godot 3, Ren'Py, ...) publishes its own list here.
         "supportedGames": ["*"],
         "excludedGames": [],
         "capabilities": {
