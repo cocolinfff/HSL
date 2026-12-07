@@ -4,8 +4,8 @@ import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import { DownloadCancelToken } from '../common/Runtime';
 import {
-  RuntimeChannel, RuntimeImportResult, detectAll, importRuntimePackage,
-  deleteRuntimeChannel, CORECLR_CHANNEL
+  RuntimeChannel, RuntimeImportResult, RuntimeKind, detectAll, importRuntimePackage,
+  deleteRuntimeChannel, listInstalledChannels, channelLabel, channelShortLabel, CORECLR_CHANNEL
 } from '../common/Runtimes';
 import {
   storeInit, loadLauncherSettings, saveLauncherSettings, LauncherSettings
@@ -27,6 +27,7 @@ struct RuntimePage {
   @State theme: ThemePalette = resolveThemePalette('crimson', ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
   @State radius: RadiusTokens = getRadiusTokens('sharp');
   @State channels: RuntimeChannel[] = [];
+  @State activeDefaultChannel: string = CORECLR_CHANNEL;
   @State status: string = '';
   @State busy: boolean = false;
   @State detail: string = '';
@@ -66,6 +67,7 @@ struct RuntimePage {
     const s: LauncherSettings = loadLauncherSettings();
     this.theme = resolveThemePalette(s.uiTheme, this.systemColorMode);
     this.radius = getRadiusTokens(s.uiRadius);
+    this.activeDefaultChannel = s.runtimeChannel.length > 0 ? s.runtimeChannel : CORECLR_CHANNEL;
     this.channels = detectAll(ctx);
   }
 
@@ -201,17 +203,100 @@ struct RuntimePage {
     this.refresh();
   }
 
+  private runtimeKindLabel(kind: RuntimeKind): string {
+    if (kind === 'godot3') {
+      return 'Godot 3';
+    }
+    if (kind === 'renpy') {
+      return 'Ren\'Py';
+    }
+    if (kind === 'rpgmaker') {
+      return 'RPG Maker';
+    }
+    if (kind === 'custom') {
+      return '自定义';
+    }
+    return 'Godot 4.5';
+  }
+
+  private setAsDefaultChannel(c: RuntimeChannel): void {
+    const s: LauncherSettings = loadLauncherSettings();
+    s.runtimeChannel = c.channel;
+    saveLauncherSettings(s);
+    this.activeDefaultChannel = c.channel;
+    AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+    this.status = '已设默认运行时：' + channelShortLabel(c.channel, c);
+    this.getUIContext().getPromptAction().showToast({ message: this.status });
+    this.refresh();
+  }
+
+  private confirmDeleteChannel(c: RuntimeChannel): void {
+    const label: string = channelLabel(c.channel, c);
+    this.getUIContext().showAlertDialog({
+      title: '删除运行时',
+      message: '确定要删除「' + label + '」（' + c.channel + '）吗？\n\n已解压安装到沙盒的运行时文件将被移除，已下载的压缩包文件将默认保留。',
+      autoCancel: true,
+      primaryButton: {
+        value: '取消',
+        action: () => {
+        }
+      },
+      secondaryButton: {
+        value: '确认删除',
+        fontColor: this.theme.err,
+        action: () => {
+          this.performDeleteChannel(c);
+        }
+      }
+    });
+  }
+
+  private performDeleteChannel(c: RuntimeChannel): void {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    deleteRuntimeChannel(ctx, c.channel, false);
+    const s: LauncherSettings = loadLauncherSettings();
+    if (s.runtimeChannel === c.channel) {
+      const remaining: string[] = listInstalledChannels(ctx);
+      s.runtimeChannel = remaining.length > 0 ? remaining[0] : CORECLR_CHANNEL;
+      saveLauncherSettings(s);
+    }
+    AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+    this.status = '已删除运行时：' + channelLabel(c.channel, c);
+    this.getUIContext().getPromptAction().showToast({ message: this.status });
+    this.refresh();
+  }
+
   private statusBadgeText(c: RuntimeChannel): string {
     if (!c.installed) {
       return '未安装';
     }
-    if (c.versionName.length > 0 && c.installedAt > 0) {
-      return '已安装 · ' + c.versionName + ' · ' + formatDateTime(c.installedAt);
+    const ver: string = c.version !== undefined && c.version.length > 0 ? c.version : c.versionName;
+    if (ver.length > 0 && c.installedAt > 0) {
+      return '已安装 · ' + ver + ' · ' + formatDateTime(c.installedAt);
     }
-    if (c.versionName.length > 0) {
-      return '已安装 · ' + c.versionName;
+    if (ver.length > 0) {
+      return '已安装 · ' + ver;
     }
     return '已安装';
+  }
+
+  private runtimeMetaLine(c: RuntimeChannel): string {
+    const lib: string = c.entryLib.length > 0 ? c.entryLib : 'libs/libgodot.so';
+    if (c.engineMd5 !== undefined && c.engineMd5.length > 0) {
+      return '入口库：' + lib + ' · MD5 ' + c.engineMd5.substring(0, 12);
+    }
+    return '入口库：' + lib;
+  }
+
+  @Builder
+  runtimeTag(text: string, fg: string, bg: string) {
+    Text(text)
+      .fontSize(10)
+      .fontColor(fg)
+      .backgroundColor(bg)
+      .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+      .borderRadius(this.radius.chip)
+      .margin({ right: 5, top: 3 })
   }
 
   @Builder
@@ -221,19 +306,43 @@ struct RuntimePage {
         Circle({ width: 9, height: 9 })
           .fill(c.installed ? this.theme.ok : this.theme.warn)
 
-        Column({ space: 4 }) {
-          Row({ space: 8 }) {
-            Text(c.label)
+        Column({ space: 5 }) {
+          Row({ space: 6 }) {
+            Text(channelLabel(c.channel, c))
               .fontSize(14)
               .fontColor(this.theme.fg)
               .fontWeight(FontWeight.Medium)
-            Text(this.statusBadgeText(c))
-              .fontSize(11)
-              .fontColor(c.installed ? this.theme.ok : this.theme.warn)
-              .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .borderRadius(this.radius.chip)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
+
+            Text(this.runtimeKindLabel(c.runtimeKind))
+              .fontSize(10)
+              .fontFamily('monospace')
+              .fontColor(this.theme.info)
+              .backgroundColor(this.theme.infoSoft)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .borderRadius(this.radius.chip)
+
+            if (c.installed && this.activeDefaultChannel === c.channel) {
+              Text('默认')
+                .fontSize(10)
+                .fontColor(this.theme.accentText)
+                .backgroundColor(this.theme.accent)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(this.radius.chip)
+            } else if (c.installed) {
+              Button('设为默认', { type: ButtonType.Normal })
+                .height(24)
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontColor(this.theme.onAccentSoft)
+                .backgroundColor(this.theme.accentSoft)
+                .padding({ left: 9, right: 9 })
+                .enabled(!this.busy && !this.checking && !this.updating)
+                .onClick(() => { this.setAsDefaultChannel(c); })
+            }
+
             if (c.installed) {
               Button('删除', { type: ButtonType.Normal })
                 .height(24)
@@ -243,57 +352,77 @@ struct RuntimePage {
                 .backgroundColor(this.theme.errSoft)
                 .padding({ left: 10, right: 10 })
                 .enabled(!this.busy && !this.checking && !this.updating)
-                .onClick(() => {
-                  const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-                  deleteRuntimeChannel(c.channel, ctx);
-                  AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
-                  this.status = '已删除运行时：' + c.channel;
-                  this.getUIContext().getPromptAction().showToast({ message: this.status });
-                  this.refresh();
-                })
+                .onClick(() => { this.confirmDeleteChannel(c); })
             }
           }
           .width('100%')
+          .alignItems(VerticalAlign.Center)
+
           Row({ space: 6 }) {
+            Text(this.statusBadgeText(c))
+              .fontSize(11)
+              .fontColor(c.installed ? this.theme.ok : this.theme.warn)
+              .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(this.radius.chip)
+            Text('通道：' + c.channel)
+              .fontSize(10)
+              .fontFamily('monospace')
+              .fontColor(this.theme.dim)
+          }
+          .width('100%')
+
+          Flex({ wrap: FlexWrap.Wrap }) {
             if (c.capabilities.dotnet) {
-              Text('CoreCLR / C# DLL')
-                .fontSize(10)
-                .fontColor(this.theme.ok)
-                .backgroundColor(this.theme.okSoft)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                .borderRadius(this.radius.chip)
+              this.runtimeTag('CoreCLR / .NET', this.theme.ok, this.theme.okSoft)
             }
             if (c.capabilities.gdscript) {
-              Text('GDScript')
-                .fontSize(10)
-                .fontColor(this.theme.info)
-                .backgroundColor(this.theme.infoSoft)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                .borderRadius(this.radius.chip)
+              this.runtimeTag('GDScript', this.theme.info, this.theme.infoSoft)
             }
             if (c.capabilities.fmod || c.capabilities.spine) {
-              Text('FMOD / Spine')
-                .fontSize(10)
-                .fontColor(this.theme.ok)
-                .backgroundColor(this.theme.okSoft)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                .borderRadius(this.radius.chip)
+              this.runtimeTag('FMOD / Spine', this.theme.ok, this.theme.okSoft)
+            }
+            if (c.capabilities.vulkan) {
+              this.runtimeTag('Vulkan', this.theme.fgSub, this.theme.bgCard)
+            }
+            if (c.capabilities.opengl3) {
+              this.runtimeTag('OpenGL', this.theme.fgSub, this.theme.bgCard)
+            }
+            if (c.capabilities.gles2 === true) {
+              this.runtimeTag('GLES2', this.theme.fgSub, this.theme.bgCard)
+            }
+            if (c.capabilities.python === true) {
+              this.runtimeTag('Python', this.theme.info, this.theme.infoSoft)
+            }
+            if (c.capabilities.webview === true) {
+              this.runtimeTag('WebView', this.theme.info, this.theme.infoSoft)
             }
             if (c.excludedGames.indexOf('sts2') >= 0 || !c.capabilities.dotnet) {
-              Text('不支持 STS2')
-                .fontSize(10)
-                .fontColor(this.theme.warn)
-                .backgroundColor(this.theme.warnSoft)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                .borderRadius(this.radius.chip)
+              this.runtimeTag('不支持 STS2', this.theme.warn, this.theme.warnSoft)
+            }
+            if (c.supportedGames.indexOf('*') >= 0) {
+              this.runtimeTag('支持通用游戏', this.theme.ok, this.theme.okSoft)
+            } else if (c.supportedGames.length > 0) {
+              this.runtimeTag('支持：' + c.supportedGames.join(', '), this.theme.info, this.theme.infoSoft)
             }
           }
+          .width('100%')
+
           Text(c.detail).fontSize(11).fontColor(this.theme.dim)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
       }
       .width('100%')
+
+      if (c.installed) {
+        Text(this.runtimeMetaLine(c))
+          .fontSize(10)
+          .fontFamily('monospace')
+          .fontColor(this.theme.fgSub)
+          .wordBreak(WordBreak.BREAK_ALL)
+          .width('100%')
+      }
 
       Text('沙盒目录：' + c.runtimeDir)
         .fontSize(10)
@@ -306,13 +435,16 @@ struct RuntimePage {
     .padding(14)
     .borderRadius(this.radius.item)
     .backgroundColor(c.installed ? this.theme.bgCardAlt : this.theme.bgInput)
-    .border({ width: 1, color: c.installed ? this.theme.borderSoft : this.theme.border })
+    .border({
+      width: 1,
+      color: (c.installed && this.activeDefaultChannel === c.channel) ? this.theme.accent : (c.installed ? this.theme.borderSoft : this.theme.border)
+    })
   }
 
   build() {
     Column() {
       Row() {
-        Text('CoreCLR 运行时').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+        Text('运行时管理').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
         Button('返回', { type: ButtonType.Normal })
           .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
           .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
@@ -328,7 +460,7 @@ struct RuntimePage {
         Column({ space: 14 }) {
           Column({ space: 10 }) {
             Row({ space: 8 }) {
-              Text('安装 CoreCLR 运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+              Text('安装与导入运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
               Button(this.checking ? '检查中…' : '检查更新', { type: ButtonType.Normal })
                 .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
                 .fontSize(12).height(34)
@@ -481,13 +613,33 @@ struct RuntimePage {
           .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
           Column({ space: 10 }) {
-            Text('运行时状态').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+            Text('已识别运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
             ForEach(this.channels, (c: RuntimeChannel) => {
               this.channelCard(c)
-            }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' + c.installedAt.toString())
+            }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' +
+              c.installedAt.toString() + '_' + c.versionName + '_' + c.runtimeKind + '_' +
+              c.entryLib + '_' + this.activeDefaultChannel)
           }
           .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
           .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
+
+          Column({ space: 6 }) {
+            Text('可扩展多运行时说明')
+              .fontSize(13)
+              .fontColor(this.theme.fgSub)
+              .fontWeight(FontWeight.Medium)
+            Text('HSL 通过标准运行时包（hsl-runtime-*.zip + runtime_manifest.json）动态识别引擎类型、入口库（entryLib）与能力声明。当前已支持 CoreCLR STS2（.NET 9 + C# Mod）与通用 Godot 4.5（纯 GDScript），并预留对 Godot 3、Ren\'Py、RPG Maker 等后续运行时包的即插即用支持。')
+              .fontSize(11)
+              .fontColor(this.theme.dim)
+              .lineHeight(16)
+              .width('100%')
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(this.radius.card)
+          .backgroundColor(this.theme.bgCardAlt)
+          .border({ width: 1, color: this.theme.border })
+          .alignItems(HorizontalAlign.Start)
         }
         .padding(18)
         .width('100%')

@@ -3,8 +3,9 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
-  RuntimeChannel, RuntimeImportResult, LaunchTarget, RuntimeCompatibility, detectAll,
-  importRuntimePackage, resolveLaunchTarget, checkRuntimeCompatibility, CORECLR_CHANNEL, UNIVERSAL_CHANNEL
+  RuntimeChannel, RuntimeImportResult, LaunchTarget, RuntimeCompatibility, GameEngineKind,
+  detectAll, importRuntimePackage, resolveLaunchTarget, checkRuntimeCompatibility,
+  channelLabel, channelShortLabel, findBestCompatibleRuntime, CORECLR_CHANNEL
 } from '../common/Runtimes';
 import { importModsInto, ModImportResult, DetectedMod } from '../common/ModImport';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -27,7 +28,8 @@ import {
   ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
   instanceDir, inboxDir, instanceModsDir, modsOffDirFor, publicPckSize,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings, BUILTIN_MOD_KEYS,
-  userFileMtime, writeUserFile, removeUserFile, clearWarmupCaches, isSts2Instance
+  userFileMtime, writeUserFile, removeUserFile, clearWarmupCaches,
+  resolveInstanceEngineKind, gameEngineLabel
 } from '../common/Store';
 import { settingsFiles } from '../common/Console';
 import { LanInbox } from '../common/LanInbox';
@@ -377,8 +379,9 @@ struct Launcher {
         tone: 'err'
       };
     }
+    const gameKind: GameEngineKind = this.activeGameEngineKind();
     const verMeta: VersionMeta | undefined = this.selectedVersionMeta();
-    const desktopTex: boolean = verMeta !== undefined && verMeta.textureFormat === 'desktop';
+    const desktopTex: boolean = gameKind === 'sts2' && verMeta !== undefined && verMeta.textureFormat === 'desktop';
     if (desktopTex) {
       return {
         img: $r('app.media.mascot_surprised'),
@@ -413,11 +416,13 @@ struct Launcher {
         tone: 'warn'
       };
     }
-    if (!this.isCoreclrInstalled()) {
+    if (!this.isActiveRuntimeInstalled()) {
       return {
         img: $r('app.media.mascot_think'),
         tag: 'SETUP',
-        line: '还差 CoreCLR 运行时，点「一键安装」获取',
+        line: gameKind === 'sts2'
+          ? '还差 CoreCLR 运行时，点「一键安装」获取'
+          : '还差兼容运行时，点「管理」或拖入运行时 ZIP',
         tone: 'warn'
       };
     }
@@ -433,22 +438,22 @@ struct Launcher {
       return {
         img: $r('app.media.mascot_sleepy'),
         tag: 'IDLE',
-        line: '好安静…随时准备爬塔吗？',
+        line: gameKind === 'sts2' ? '好安静…随时准备爬塔吗？' : '好安静…随时准备启动游戏吗？',
         tone: 'normal'
       };
     }
-    if (isVersionReady(this.editVersionId) && this.cacheSynced && this.isCoreclrInstalled()) {
+    if (isVersionReady(this.editVersionId) && this.cacheSynced && this.isActiveRuntimeInstalled()) {
       return {
         img: $r('app.media.mascot_thumbsup'),
         tag: 'READY',
-        line: '环境全部就绪，祝登塔顺利！',
+        line: gameKind === 'sts2' ? '环境全部就绪，祝登塔顺利！' : '环境全部就绪，祝游玩愉快！',
         tone: 'ok'
       };
     }
     return {
       img: $r('app.media.mascot_wave'),
       tag: 'HELLO',
-      line: '欢迎回来，今天玩哪套构筑？',
+      line: gameKind === 'sts2' ? '欢迎回来，今天玩哪套构筑？' : '欢迎回来，随时可以开始游戏',
       tone: 'normal'
     };
   }
@@ -580,7 +585,7 @@ struct Launcher {
       }
       key = key + v.id + '|' + v.name + '|' + v.pckBytes.toString() + '|' +
         (isVersionReady(v.id) ? '1' : '0') + '|' + (v.hasData ? '1' : '0') + '|' +
-        (v.textureFormat ?? '') + ';';
+        (v.textureFormat ?? '') + '|' + (v.engineKind ?? '') + ';';
     }
     if (key === this.versionsKey) {
       return;
@@ -589,14 +594,15 @@ struct Launcher {
     this.versions = metas;
   }
 
-  // Runtime state: 3.0 in-sandbox CoreCLR ZIP runtime.
+  // Runtime state: manifest-driven ZIP runtimes.
   private pollChannels(): void {
     const next: RuntimeChannel[] = detectAll(this.hostCtx);
     let key: string = '';
     for (let i = 0; i < next.length; i++) {
       const c: RuntimeChannel = next[i];
       key = key + c.channel + '|' + (c.installed ? '1' : '0') + '|' +
-        c.versionName + '|' + c.installedAt.toString() + '|' + c.runtimeDir + ';';
+        c.versionName + '|' + c.installedAt.toString() + '|' + c.runtimeDir + '|' +
+        c.runtimeKind + '|' + c.entryLib + '|' + (c.displayName ?? '') + ';';
     }
     if (key === this.channelsKey) {
       return;
@@ -952,18 +958,25 @@ struct Launcher {
     return undefined;
   }
 
+  private activeGameEngineKind(): GameEngineKind {
+    const inst: InstanceMeta | undefined = this.activeProfile();
+    const ver: VersionMeta | undefined = this.selectedVersionMeta();
+    return resolveInstanceEngineKind(inst, ver);
+  }
+
   private effectiveChannelId(inst?: InstanceMeta): string {
     const chosen: string = this.editRuntimeChannel.trim();
     if (chosen.length > 0) {
       return chosen;
     }
     const targetInst: InstanceMeta | undefined = inst ?? this.activeProfile();
-    if (targetInst !== undefined && !isSts2Instance(targetInst)) {
-      for (let i = 0; i < this.channels.length; i++) {
-        if (this.channels[i].channel !== CORECLR_CHANNEL && this.channels[i].installed) {
-          return this.channels[i].channel;
-        }
-      }
+    const ver: VersionMeta | undefined = targetInst !== undefined
+      ? findVersion(targetInst.versionId)
+      : this.selectedVersionMeta();
+    const gameKind: GameEngineKind = resolveInstanceEngineKind(targetInst, ver);
+    const best: RuntimeChannel | null = findBestCompatibleRuntime(this.channels, gameKind);
+    if (best !== null) {
+      return best.channel;
     }
     return CORECLR_CHANNEL;
   }
@@ -973,32 +986,42 @@ struct Launcher {
     return this.findChannelById(id) ?? this.coreclrChannel();
   }
 
-  private installedChannelsCount(): number {
-    let n: number = 0;
-    for (let i = 0; i < this.channels.length; i++) {
-      if (this.channels[i].installed) {
-        n++;
-      }
-    }
-    return n;
+  private activeRuntimeCompat(): RuntimeCompatibility {
+    return checkRuntimeCompatibility(this.activeRuntimeChannel(), this.activeGameEngineKind());
   }
 
-  private activeRuntimeCompat(): RuntimeCompatibility {
-    const inst: InstanceMeta | undefined = this.activeProfile();
-    const sts2: boolean = inst !== undefined ? isSts2Instance(inst) : true;
-    return checkRuntimeCompatibility(sts2, this.activeRuntimeChannel());
+  private bestCompatibleForActive(): RuntimeChannel | null {
+    return findBestCompatibleRuntime(this.channels, this.activeGameEngineKind());
+  }
+
+  private switchToRuntimeChannel(ch: RuntimeChannel): void {
+    this.editRuntimeChannel = ch.channel;
+    this.saveEdits('已切换运行时：' + channelShortLabel(ch.channel, ch));
+    this.settings.runtimeChannel = ch.channel;
+    saveLauncherSettings(this.settings);
+    this.refresh();
   }
 
   private modIncompatReason(m: ModEntry): string {
-    const inst: InstanceMeta | undefined = this.activeProfile();
-    const sts2: boolean = inst !== undefined ? isSts2Instance(inst) : true;
+    const gameKind: GameEngineKind = this.activeGameEngineKind();
     const ch: RuntimeChannel | undefined = this.activeRuntimeChannel();
-    if (m.hasDll || m.kind === 'dll' || m.kind === 'pck+dll' || m.kind === 'loader') {
-      if (!sts2) {
-        return '不适配（非 STS2 游戏）';
+    if (gameKind === 'renpy' || gameKind === 'rpgmaker' ||
+      (ch !== undefined && (ch.runtimeKind === 'renpy' || ch.runtimeKind === 'rpgmaker'))) {
+      if (m.hasPck || m.hasDll || m.kind === 'autoload' || m.kind === 'content' || m.kind === 'loader') {
+        return '不适配（非 Godot 运行时）';
       }
+    }
+    if (m.hasDll || m.kind === 'dll' || m.kind === 'pck+dll' || m.kind === 'loader') {
       if (ch !== undefined && !ch.capabilities.dotnet) {
-        return '不适配（需 CoreCLR）';
+        return '不适配（需 .NET 运行时）';
+      }
+      if (gameKind !== 'sts2') {
+        return '不适配（C# Mod 仅限 STS2）';
+      }
+    }
+    if ((m.hasPck || m.kind === 'autoload' || m.kind === 'content') && !m.hasDll) {
+      if (ch !== undefined && !ch.capabilities.gdscript) {
+        return '不适配（不支持 GDScript）';
       }
     }
     return '';
@@ -1019,18 +1042,13 @@ struct Launcher {
   }
 
   private isCoreclrInstalled(): boolean {
-    const ch: RuntimeChannel | undefined = this.activeRuntimeChannel();
+    const ch: RuntimeChannel | undefined = this.coreclrChannel();
     return ch !== undefined && ch.installed;
   }
 
-  private coreclrRuntimeSubtitle(): string {
+  private isActiveRuntimeInstalled(): boolean {
     const ch: RuntimeChannel | undefined = this.activeRuntimeChannel();
-    const count: number = this.installedChannelsCount();
-    if (ch === undefined || !ch.installed) {
-      return '点「运行时」导入 .zip 或「一键安装」';
-    }
-    const ver: string = ch.versionName.length > 0 ? ch.versionName : ch.channel;
-    return '当前：' + ver + ' · 已就绪 ' + count.toString() + ' 个运行时（点击管理）';
+    return ch !== undefined && ch.installed;
   }
 
   private chooseVersion(versionId: string): void {
@@ -1477,7 +1495,7 @@ struct Launcher {
       return;
     }
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const sts2Game: boolean = isSts2Instance(inst);
+    const gameKind: GameEngineKind = resolveInstanceEngineKind(inst, this.selectedVersionMeta());
     const preferredCh: string = this.effectiveChannelId(inst);
     const target: LaunchTarget = resolveLaunchTarget(ctx, preferredCh);
     if (!target.ok) {
@@ -1486,7 +1504,7 @@ struct Launcher {
       this.getUIContext().getPromptAction().showToast({ message: target.message });
       return;
     }
-    const compat: RuntimeCompatibility = checkRuntimeCompatibility(sts2Game, this.findChannelById(target.channel));
+    const compat: RuntimeCompatibility = checkRuntimeCompatibility(this.findChannelById(target.channel), gameKind);
     if (compat.level === 'error') {
       this.endBusy();
       this.statusTip = compat.reason;
@@ -1573,7 +1591,7 @@ struct Launcher {
       return;
     }
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const sts2Game: boolean = isSts2Instance(inst);
+    const gameKind: GameEngineKind = resolveInstanceEngineKind(inst, this.selectedVersionMeta());
     const preferredCh: string = this.effectiveChannelId(inst);
     const target: LaunchTarget = resolveLaunchTarget(ctx, preferredCh);
     if (!target.ok) {
@@ -1582,13 +1600,19 @@ struct Launcher {
       this.getUIContext().getPromptAction().showToast({ message: target.message });
       return;
     }
-    const compat: RuntimeCompatibility = checkRuntimeCompatibility(sts2Game, this.findChannelById(target.channel));
+    const compat: RuntimeCompatibility = checkRuntimeCompatibility(this.findChannelById(target.channel), gameKind);
     if (compat.level === 'error') {
       this.endBusy();
       this.statusTip = compat.reason;
       this.getUIContext().getPromptAction().showToast({ message: compat.reason });
       return;
     }
+    const sts2Game: boolean = gameKind === 'sts2';
+    const userExtra: string = (inst.extraArgs ?? '').trim();
+    const engineTokens: string = 'generic-godot engine=' + gameKind;
+    const effectiveExtraArgs: string = sts2Game
+      ? userExtra
+      : (userExtra.length > 0 ? (engineTokens + ' ' + userExtra) : engineTokens);
     touchInstance(inst.id);
     this.cacheSynced = true;
     try {
@@ -1607,7 +1631,7 @@ struct Launcher {
           runtimeDir: target.runtimeDir,
           runtimeZipPath: '',
           clArgs: [],
-          extraArgs: sts2Game ? '' : 'generic-godot',
+          extraArgs: effectiveExtraArgs,
           mpHost: inst.mpHost.trim(),
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
@@ -1784,6 +1808,47 @@ struct Launcher {
     .alignItems(VerticalAlign.Center)
   }
 
+  private runtimeCapLabels(c: RuntimeChannel): string[] {
+    const tags: string[] = [];
+    if (c.capabilities.dotnet) {
+      tags.push('.NET');
+    }
+    if (c.runtimeKind === 'godot3') {
+      tags.push('Godot 3');
+    }
+    if (c.capabilities.gdscript) {
+      tags.push('GDScript');
+    }
+    if (c.capabilities.fmod) {
+      tags.push('FMOD');
+    }
+    if (c.capabilities.spine) {
+      tags.push('Spine');
+    }
+    if (c.capabilities.vulkan) {
+      tags.push('Vulkan');
+    } else if (c.capabilities.opengl3) {
+      tags.push('OpenGL');
+    }
+    if (c.capabilities.gles2 === true) {
+      tags.push('GLES2');
+    }
+    if (c.capabilities.python === true) {
+      tags.push('Python');
+    }
+    if (c.capabilities.webview === true) {
+      tags.push('WebView');
+    }
+    return tags;
+  }
+
+  private runtimeRowCompatError(c: RuntimeChannel): boolean {
+    if (!c.installed) {
+      return false;
+    }
+    return checkRuntimeCompatibility(c, this.activeGameEngineKind()).level === 'error';
+  }
+
   // Top App Bar
   @Builder
   topAppBar() {
@@ -1804,9 +1869,19 @@ struct Launcher {
             .fontSize(16)
             .fontColor(this.theme.fg)
             .fontWeight(FontWeight.Bold)
-          Text('杀戮尖塔 2')
+          Text(this.activeGameEngineKind() === 'sts2'
+            ? '杀戮尖塔 2'
+            : (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '多引擎启动器'))
             .fontSize(12)
             .fontColor(this.theme.fgSub)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 180 })
+          this.m3Chip(
+            gameEngineLabel(this.activeGameEngineKind()),
+            this.activeGameEngineKind() === 'sts2' ? this.theme.onAccentSoft : this.theme.info,
+            this.activeGameEngineKind() === 'sts2' ? this.theme.accentSoft : this.theme.infoSoft
+          )
           Text(getDeviceBadgeLabel())
             .fontSize(9)
             .fontFamily('monospace')
@@ -1990,11 +2065,13 @@ struct Launcher {
         ForEach(this.channels, (c: RuntimeChannel) => {
           Row({ space: 8 }) {
             Circle({ width: 7, height: 7 })
-              .fill(c.installed ? this.theme.ok : this.theme.warn)
+              .fill(!c.installed
+                ? this.theme.warn
+                : (this.runtimeRowCompatError(c) ? this.theme.err : this.theme.ok))
 
-            Column({ space: 2 }) {
+            Column({ space: 3 }) {
               Row({ space: 6 }) {
-                Text(c.label)
+                Text(channelShortLabel(c.channel, c))
                   .fontSize(12)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
@@ -2002,29 +2079,63 @@ struct Launcher {
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .layoutWeight(1)
                 if (this.effectiveChannelId() === c.channel) {
-                  Text('当前')
+                  Text(this.runtimeRowCompatError(c) ? '当前·不兼容' : '当前')
                     .fontSize(10)
                     .fontColor(this.theme.accentText)
-                    .backgroundColor(this.theme.accent)
+                    .backgroundColor(this.runtimeRowCompatError(c) ? this.theme.err : this.theme.accent)
+                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .borderRadius(this.radius.chip)
+                } else if (!c.installed) {
+                  Text('未装')
+                    .fontSize(10)
+                    .fontColor(this.theme.warn)
+                    .backgroundColor(this.theme.warnSoft)
+                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .borderRadius(this.radius.chip)
+                } else if (this.runtimeRowCompatError(c)) {
+                  Text('不兼容')
+                    .fontSize(10)
+                    .fontColor(this.theme.err)
+                    .backgroundColor(this.theme.errSoft)
                     .padding({ left: 6, right: 6, top: 1, bottom: 1 })
                     .borderRadius(this.radius.chip)
                 } else {
-                  Text(c.installed ? '切换' : '未装')
+                  Text('兼容')
                     .fontSize(10)
-                    .fontColor(c.installed ? this.theme.ok : this.theme.warn)
-                    .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
+                    .fontColor(this.theme.ok)
+                    .backgroundColor(this.theme.okSoft)
                     .padding({ left: 6, right: 6, top: 1, bottom: 1 })
                     .borderRadius(this.radius.chip)
                 }
               }
               .width('100%')
 
-              Text((c.versionName.length > 0 ? c.versionName : c.channel) +
-                (c.capabilities.dotnet ? ' · CoreCLR' : ' · 纯 GDScript'))
+              Text(channelLabel(c.channel, c) + (c.versionName.length > 0 ? (' · ' + c.versionName) : ''))
                 .fontSize(10)
                 .fontColor(this.theme.dim)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+              Flex({ wrap: FlexWrap.Wrap }) {
+                ForEach(this.runtimeCapLabels(c), (tag: string) => {
+                  Text(tag)
+                    .fontSize(9)
+                    .fontColor(tag === '.NET' || tag === 'FMOD' || tag === 'Spine'
+                      ? this.theme.ok
+                      : (tag === 'GDScript' || tag === 'Godot 3' || tag === 'Python' || tag === 'WebView'
+                        ? this.theme.info
+                        : this.theme.fgSub))
+                    .backgroundColor(tag === '.NET' || tag === 'FMOD' || tag === 'Spine'
+                      ? this.theme.okSoft
+                      : (tag === 'GDScript' || tag === 'Godot 3' || tag === 'Python' || tag === 'WebView'
+                        ? this.theme.infoSoft
+                        : this.theme.bgCardAlt))
+                    .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                    .borderRadius(this.radius.chip)
+                    .margin({ right: 4, top: 2 })
+                }, (tag: string) => tag)
+              }
+              .width('100%')
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
@@ -2035,13 +2146,63 @@ struct Launcher {
           .backgroundColor(this.effectiveChannelId() === c.channel ? this.theme.accentSoft : this.theme.bgInput)
           .border({
             width: 1,
-            color: this.effectiveChannelId() === c.channel ? this.theme.accent : this.theme.border
+            color: this.effectiveChannelId() === c.channel
+              ? (this.runtimeRowCompatError(c) ? this.theme.err : this.theme.accent)
+              : this.theme.border
           })
           .onClick(() => {
             this.editRuntimeChannel = c.channel;
-            this.saveEdits('已切换运行时：' + c.channel);
+            this.saveEdits('已切换运行时：' + channelShortLabel(c.channel, c));
           })
-        }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' + this.effectiveChannelId())
+        }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' +
+          c.versionName + '_' + c.runtimeKind + '_' + this.effectiveChannelId() + '_' + this.activeGameEngineKind())
+
+        if (this.activeRuntimeCompat().level === 'error') {
+          Column({ space: 6 }) {
+            Text(this.activeRuntimeCompat().reason)
+              .fontSize(10)
+              .fontColor(this.theme.err)
+              .lineHeight(14)
+              .width('100%')
+
+            if (this.bestCompatibleForActive() !== null) {
+              Button('切换到 ' + channelShortLabel(
+                this.bestCompatibleForActive()!.channel,
+                this.bestCompatibleForActive()!
+              ), { type: ButtonType.Normal })
+                .height(26)
+                .width('100%')
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme.accentText)
+                .backgroundColor(this.theme.accent)
+                .onClick(() => {
+                  const best: RuntimeChannel | null = this.bestCompatibleForActive();
+                  if (best !== null) {
+                    this.switchToRuntimeChannel(best);
+                  }
+                })
+            } else {
+              Button('前往导入运行时', { type: ButtonType.Normal })
+                .height(26)
+                .width('100%')
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.theme.err)
+                .backgroundColor(this.theme.bgCard)
+                .border({ width: 1, color: this.theme.err })
+                .onClick(() => { router.pushUrl({ url: 'pages/Runtime' }); })
+            }
+          }
+          .width('100%')
+          .padding(8)
+          .borderRadius(this.radius.item)
+          .backgroundColor(this.theme.errSoft)
+          .border({ width: 1, color: this.theme.err })
+          .alignItems(HorizontalAlign.Start)
+        }
       }
       .width('100%')
     }
@@ -2084,9 +2245,10 @@ struct Launcher {
     }
     .width('100%')
 
-    // Plan D guidance: the selected pack ships desktop BC7/PNG textures, so
+    // Plan D guidance: the selected STS2 pack ships desktop BC7/PNG textures, so
     // the GPU would transcode them on the CPU at first draw.
-    if (this.selectedVersionMeta() !== undefined &&
+    if (this.activeGameEngineKind() === 'sts2' &&
+      this.selectedVersionMeta() !== undefined &&
       this.selectedVersionMeta()!.textureFormat === 'desktop') {
       Row({ space: 6 }) {
         Text(textureFormatHint('desktop'))
@@ -2145,10 +2307,16 @@ struct Launcher {
               if (!isVersionReady(v.id)) {
                 Text('缺失').fontSize(10).fontColor(this.theme.err)
               }
-              // Plan D badge: GPU-native ASTC vs raw desktop textures.
+              this.m3Chip(
+                gameEngineLabel(resolveInstanceEngineKind(undefined, v)),
+                this.theme.info,
+                this.theme.infoSoft
+              )
+              // Plan D badge: GPU-native ASTC vs raw desktop textures (STS2).
               if (v.textureFormat === 'astc') {
                 this.m3Chip('ASTC 优化', this.theme.ok, this.theme.okSoft)
-              } else if (v.textureFormat === 'desktop') {
+              } else if (v.textureFormat === 'desktop' &&
+                resolveInstanceEngineKind(undefined, v) === 'sts2') {
                 this.m3Chip('原版纹理', this.theme.warn, this.theme.warnSoft)
               }
             }
@@ -2172,7 +2340,8 @@ struct Launcher {
       }, (v: VersionMeta) => v.id + '_' + v.name + '_' + v.pckBytes.toString() + '_' +
         (isVersionReady(v.id) ? '1' : '0') + '_' +
         (v.id === this.editVersionId ? '1' : '0') + '_' +
-        (v.textureFormat !== undefined ? v.textureFormat : ''))
+        (v.textureFormat !== undefined ? v.textureFormat : '') + '_' +
+        (v.engineKind !== undefined ? v.engineKind : ''))
     }
     .width('100%')
     .justifyContent(FlexAlign.Start)
@@ -2287,11 +2456,22 @@ struct Launcher {
   @Builder
   configColumn() {
     Column({ space: 6 }) {
-      this.sectionHeader('启动配置', 'LAUNCH CONFIG')
+      Row() {
+        Row() {
+          this.sectionHeader('启动配置', 'LAUNCH CONFIG')
+        }.layoutWeight(1)
+        this.m3Chip(
+          gameEngineLabel(this.activeGameEngineKind()),
+          this.activeGameEngineKind() === 'sts2' ? this.theme.onAccentSoft : this.theme.info,
+          this.activeGameEngineKind() === 'sts2' ? this.theme.accentSoft : this.theme.infoSoft
+        )
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
 
       Scroll() {
         Column({ space: 6 }) {
-          // 1. Window Mode, Animation Speed, Particle Density & Resolution Select
+          // 1. Window Mode, Animation Speed (STS2), Particle Density (STS2) & Resolution Select
           Column({ space: 5 }) {
             Row({ space: 8 }) {
               Text('显示模式')
@@ -2327,73 +2507,75 @@ struct Launcher {
             .width('100%')
             .alignItems(VerticalAlign.Center)
 
-            Row({ space: 8 }) {
-              Text('动画速度')
-                .fontSize(11)
-                .fontColor(this.theme.fg)
-                .fontWeight(FontWeight.Medium)
-                .width(52)
+            if (this.activeGameEngineKind() === 'sts2') {
+              Row({ space: 8 }) {
+                Text('动画速度')
+                  .fontSize(11)
+                  .fontColor(this.theme.fg)
+                  .fontWeight(FontWeight.Medium)
+                  .width(52)
 
-              Row({ space: 3 }) {
-                ForEach(FAST_MODES, (opt: SegmentedOption) => {
-                  Button(opt.label, { type: ButtonType.Normal })
-                    .height(24)
-                    .padding({ left: 4, right: 4 })
-                    .borderRadius(this.radius.btn)
-                    .fontSize(11)
-                    .fontWeight(this.editFastMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
-                    .layoutWeight(1)
-                    .backgroundColor(this.editFastMode === opt.id ? this.theme.accent : Color.Transparent)
-                    .fontColor(this.editFastMode === opt.id ? this.theme.accentText : this.theme.fgSub)
-                    .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-                    .onClick(() => {
-                      this.editFastMode = opt.id;
-                      this.saveEdits('动画速度 ' + opt.label);
-                    })
-                }, (opt: SegmentedOption) => opt.id)
+                Row({ space: 3 }) {
+                  ForEach(FAST_MODES, (opt: SegmentedOption) => {
+                    Button(opt.label, { type: ButtonType.Normal })
+                      .height(24)
+                      .padding({ left: 4, right: 4 })
+                      .borderRadius(this.radius.btn)
+                      .fontSize(11)
+                      .fontWeight(this.editFastMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                      .layoutWeight(1)
+                      .backgroundColor(this.editFastMode === opt.id ? this.theme.accent : Color.Transparent)
+                      .fontColor(this.editFastMode === opt.id ? this.theme.accentText : this.theme.fgSub)
+                      .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                      .onClick(() => {
+                        this.editFastMode = opt.id;
+                        this.saveEdits('动画速度 ' + opt.label);
+                      })
+                  }, (opt: SegmentedOption) => opt.id)
+                }
+                .layoutWeight(1)
+                .padding(2)
+                .borderRadius(this.radius.item)
+                .backgroundColor(this.theme.bgInput)
+                .border({ width: 1, color: this.theme.border })
               }
-              .layoutWeight(1)
-              .padding(2)
-              .borderRadius(this.radius.item)
-              .backgroundColor(this.theme.bgInput)
-              .border({ width: 1, color: this.theme.border })
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
 
-            Row({ space: 8 }) {
-              Text('粒子效果')
-                .fontSize(11)
-                .fontColor(this.theme.fg)
-                .fontWeight(FontWeight.Medium)
-                .width(52)
+              Row({ space: 8 }) {
+                Text('粒子效果')
+                  .fontSize(11)
+                  .fontColor(this.theme.fg)
+                  .fontWeight(FontWeight.Medium)
+                  .width(52)
 
-              Row({ space: 3 }) {
-                ForEach(PARTICLE_MODES, (opt: SegmentedOption) => {
-                  Button(opt.label, { type: ButtonType.Normal })
-                    .height(24)
-                    .padding({ left: 4, right: 4 })
-                    .borderRadius(this.radius.btn)
-                    .fontSize(11)
-                    .fontWeight(this.editParticleDensity === opt.id ? FontWeight.Medium : FontWeight.Normal)
-                    .layoutWeight(1)
-                    .backgroundColor(this.editParticleDensity === opt.id ? this.theme.accent : Color.Transparent)
-                    .fontColor(this.editParticleDensity === opt.id ? this.theme.accentText : this.theme.fgSub)
-                    .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-                    .onClick(() => {
-                      this.editParticleDensity = opt.id;
-                      this.saveEdits('粒子效果 ' + opt.label);
-                    })
-                }, (opt: SegmentedOption) => opt.id)
+                Row({ space: 3 }) {
+                  ForEach(PARTICLE_MODES, (opt: SegmentedOption) => {
+                    Button(opt.label, { type: ButtonType.Normal })
+                      .height(24)
+                      .padding({ left: 4, right: 4 })
+                      .borderRadius(this.radius.btn)
+                      .fontSize(11)
+                      .fontWeight(this.editParticleDensity === opt.id ? FontWeight.Medium : FontWeight.Normal)
+                      .layoutWeight(1)
+                      .backgroundColor(this.editParticleDensity === opt.id ? this.theme.accent : Color.Transparent)
+                      .fontColor(this.editParticleDensity === opt.id ? this.theme.accentText : this.theme.fgSub)
+                      .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                      .onClick(() => {
+                        this.editParticleDensity = opt.id;
+                        this.saveEdits('粒子效果 ' + opt.label);
+                      })
+                  }, (opt: SegmentedOption) => opt.id)
+                }
+                .layoutWeight(1)
+                .padding(2)
+                .borderRadius(this.radius.item)
+                .backgroundColor(this.theme.bgInput)
+                .border({ width: 1, color: this.theme.border })
               }
-              .layoutWeight(1)
-              .padding(2)
-              .borderRadius(this.radius.item)
-              .backgroundColor(this.theme.bgInput)
-              .border({ width: 1, color: this.theme.border })
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
             }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
 
             // In-game style Resolution Select dropdown
             Row({ space: 8 }) {
@@ -2464,109 +2646,115 @@ struct Launcher {
           .backgroundColor(this.theme.bgCardAlt)
           .border({ width: 1, color: this.theme.border })
 
-          // 2. Render Scale
-          Column({ space: 4 }) {
-            Row() {
-              Text('渲染倍率')
-                .fontSize(11)
-                .fontColor(this.theme.fg)
-                .fontWeight(FontWeight.Medium)
-                .layoutWeight(1)
-              Row({ space: 6 }) {
-                Text(this.editScale.toFixed(2) + 'x')
-                  .fontSize(12)
-                  .fontFamily('monospace')
-                  .fontColor(this.theme.accent)
-                  .fontWeight(FontWeight.Bold)
-                this.m3Chip(this.scaleHint(this.editScale), this.theme.onAccentSoft, this.theme.accentSoft)
-              }
-              .alignItems(VerticalAlign.Center)
-            }
-            .width('100%')
-
-            Slider({ value: this.editScale, min: 0.25, max: 1.5, step: 0.05 })
-              .width('100%')
-              .height(26)
-              .selectedColor(this.theme.accent)
-              .trackColor(this.theme.bgTrack)
-              .onChange((v: number) => {
-                this.editScale = v;
-                this.saveEdits();
-              })
-
-            Row({ space: 4 }) {
-              ForEach(SCALE_PRESETS, (preset: number) => {
-                Button(preset.toFixed(2) + 'x', { type: ButtonType.Normal })
-                  .height(22)
-                  .padding({ left: 2, right: 2 })
-                  .fontSize(10)
-                  .fontFamily('monospace')
-                  .fontWeight(Math.abs(this.editScale - preset) < 0.01 ? FontWeight.Medium : FontWeight.Normal)
+          // 2. Render Scale (Godot 4 / STS2)
+          if (this.activeGameEngineKind() === 'sts2' ||
+            this.activeGameEngineKind() === 'godot4' ||
+            this.activeGameEngineKind() === 'unknown') {
+            Column({ space: 4 }) {
+              Row() {
+                Text('渲染倍率')
+                  .fontSize(11)
+                  .fontColor(this.theme.fg)
+                  .fontWeight(FontWeight.Medium)
                   .layoutWeight(1)
-                  .borderRadius(this.radius.btn)
-                  .backgroundColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.accent : this.theme.bgInput)
-                  .fontColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.accentText : this.theme.fgSub)
-                  .border({
-                    width: 1,
-                    color: Math.abs(this.editScale - preset) < 0.01 ? this.theme.borderHi : this.theme.border
-                  })
-                  .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
-                  .onClick(() => {
-                    this.editScale = preset;
-                    this.saveEdits('渲染倍率 ' + preset.toFixed(2) + 'x');
-                  })
-              }, (preset: number) => preset.toString())
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .padding(8)
-          .borderRadius(this.radius.item)
-          .backgroundColor(this.theme.bgCardAlt)
-          .border({ width: 1, color: this.theme.border })
-
-          // 3. Multiplayer Relay
-          Column({ space: 4 }) {
-            Row() {
-              Text('联机中继')
-                .fontSize(11)
-                .fontColor(this.theme.fg)
-                .fontWeight(FontWeight.Medium)
-                .layoutWeight(1)
-              if (this.editMpHost.length > 0) {
-                Text('清空')
-                  .fontSize(10)
-                  .fontColor(this.theme.accent)
-                  .onClick(() => {
-                    this.editMpHost = '';
-                    this.saveEdits('已清空联机地址');
-                  })
+                Row({ space: 6 }) {
+                  Text(this.editScale.toFixed(2) + 'x')
+                    .fontSize(12)
+                    .fontFamily('monospace')
+                    .fontColor(this.theme.accent)
+                    .fontWeight(FontWeight.Bold)
+                  this.m3Chip(this.scaleHint(this.editScale), this.theme.onAccentSoft, this.theme.accentSoft)
+                }
+                .alignItems(VerticalAlign.Center)
               }
+              .width('100%')
+
+              Slider({ value: this.editScale, min: 0.25, max: 1.5, step: 0.05 })
+                .width('100%')
+                .height(26)
+                .selectedColor(this.theme.accent)
+                .trackColor(this.theme.bgTrack)
+                .onChange((v: number) => {
+                  this.editScale = v;
+                  this.saveEdits();
+                })
+
+              Row({ space: 4 }) {
+                ForEach(SCALE_PRESETS, (preset: number) => {
+                  Button(preset.toFixed(2) + 'x', { type: ButtonType.Normal })
+                    .height(22)
+                    .padding({ left: 2, right: 2 })
+                    .fontSize(10)
+                    .fontFamily('monospace')
+                    .fontWeight(Math.abs(this.editScale - preset) < 0.01 ? FontWeight.Medium : FontWeight.Normal)
+                    .layoutWeight(1)
+                    .borderRadius(this.radius.btn)
+                    .backgroundColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.accent : this.theme.bgInput)
+                    .fontColor(Math.abs(this.editScale - preset) < 0.01 ? this.theme.accentText : this.theme.fgSub)
+                    .border({
+                      width: 1,
+                      color: Math.abs(this.editScale - preset) < 0.01 ? this.theme.borderHi : this.theme.border
+                    })
+                    .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
+                    .onClick(() => {
+                      this.editScale = preset;
+                      this.saveEdits('渲染倍率 ' + preset.toFixed(2) + 'x');
+                    })
+                }, (preset: number) => preset.toString())
+              }
+              .width('100%')
             }
             .width('100%')
-
-            TextInput({ text: this.editMpHost, placeholder: '可选，如 192.168.1.10:33772' })
-              .height(30)
-              .padding({ left: 8, right: 8, top: 0, bottom: 0 })
-              .backgroundColor(this.theme.bgInput)
-              .fontColor(this.theme.fg)
-              .placeholderColor(this.theme.dim)
-              .fontSize(11)
-              .fontFamily('monospace')
-              .borderRadius(this.radius.input)
-              .onChange((v: string) => {
-                this.editMpHost = v;
-                this.saveEdits();
-              })
+            .padding(8)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgCardAlt)
+            .border({ width: 1, color: this.theme.border })
           }
-          .width('100%')
-          .padding(8)
-          .borderRadius(this.radius.item)
-          .backgroundColor(this.theme.bgCardAlt)
-          .border({ width: 1, color: this.theme.border })
-          .alignItems(HorizontalAlign.Start)
 
-          // 4. Toggles (2x2 compact grid) & Cache
+          // 3. Multiplayer Relay (STS2 only)
+          if (this.activeGameEngineKind() === 'sts2') {
+            Column({ space: 4 }) {
+              Row() {
+                Text('联机中继')
+                  .fontSize(11)
+                  .fontColor(this.theme.fg)
+                  .fontWeight(FontWeight.Medium)
+                  .layoutWeight(1)
+                if (this.editMpHost.length > 0) {
+                  Text('清空')
+                    .fontSize(10)
+                    .fontColor(this.theme.accent)
+                    .onClick(() => {
+                      this.editMpHost = '';
+                      this.saveEdits('已清空联机地址');
+                    })
+                }
+              }
+              .width('100%')
+
+              TextInput({ text: this.editMpHost, placeholder: '可选，如 192.168.1.10:33772' })
+                .height(30)
+                .padding({ left: 8, right: 8, top: 0, bottom: 0 })
+                .backgroundColor(this.theme.bgInput)
+                .fontColor(this.theme.fg)
+                .placeholderColor(this.theme.dim)
+                .fontSize(11)
+                .fontFamily('monospace')
+                .borderRadius(this.radius.input)
+                .onChange((v: string) => {
+                  this.editMpHost = v;
+                  this.saveEdits();
+                })
+            }
+            .width('100%')
+            .padding(8)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgCardAlt)
+            .border({ width: 1, color: this.theme.border })
+            .alignItems(HorizontalAlign.Start)
+          }
+
+          // 4. Toggles & Cache
           Column({ space: 6 }) {
             Row({ space: 6 }) {
               Row({ space: 2 }) {
@@ -2600,107 +2788,111 @@ struct Launcher {
               .border({ width: 1, color: this.editKeepScreenOn ? this.theme.borderSoft : this.theme.border })
               .alignItems(VerticalAlign.Center)
 
-              Row({ space: 2 }) {
-                Column({ space: 1 }) {
-                  Text('性能优化')
-                    .fontSize(11)
-                    .fontColor(this.theme.fg)
-                    .fontWeight(FontWeight.Medium)
-                    .maxLines(1)
-                  Text('跳过强GC · 预热VFX')
-                    .fontSize(9)
-                    .fontColor(this.theme.dim)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                .alignItems(HorizontalAlign.Start)
-                .layoutWeight(1)
+              if (this.activeGameEngineKind() === 'sts2') {
+                Row({ space: 2 }) {
+                  Column({ space: 1 }) {
+                    Text('性能优化')
+                      .fontSize(11)
+                      .fontColor(this.theme.fg)
+                      .fontWeight(FontWeight.Medium)
+                      .maxLines(1)
+                    Text('跳过强GC · 预热VFX')
+                      .fontSize(9)
+                      .fontColor(this.theme.dim)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
 
-                Toggle({ type: ToggleType.Switch, isOn: this.editPerfTuning })
-                  .selectedColor(this.theme.accent)
-                  .scale({ x: 0.78, y: 0.78 })
-                  .onChange((on: boolean) => {
-                    this.editPerfTuning = on;
-                    this.saveSettingsFlag('perfTuningEnabled', on,
-                      on ? '已开启性能优化' : '已关闭性能优化');
-                    this.touchMascotIdle();
-                  })
+                  Toggle({ type: ToggleType.Switch, isOn: this.editPerfTuning })
+                    .selectedColor(this.theme.accent)
+                    .scale({ x: 0.78, y: 0.78 })
+                    .onChange((on: boolean) => {
+                      this.editPerfTuning = on;
+                      this.saveSettingsFlag('perfTuningEnabled', on,
+                        on ? '已开启性能优化' : '已关闭性能优化');
+                      this.touchMascotIdle();
+                    })
+                }
+                .layoutWeight(1)
+                .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+                .borderRadius(this.radius.btn)
+                .backgroundColor(this.theme.bgInput)
+                .border({ width: 1, color: this.editPerfTuning ? this.theme.borderSoft : this.theme.border })
+                .alignItems(VerticalAlign.Center)
               }
-              .layoutWeight(1)
-              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
-              .borderRadius(this.radius.btn)
-              .backgroundColor(this.theme.bgInput)
-              .border({ width: 1, color: this.editPerfTuning ? this.theme.borderSoft : this.theme.border })
-              .alignItems(VerticalAlign.Center)
             }
             .width('100%')
 
-            Row({ space: 6 }) {
-              Row({ space: 2 }) {
-                Column({ space: 1 }) {
-                  Text('诊断探针')
-                    .fontSize(11)
-                    .fontColor(this.theme.fg)
-                    .fontWeight(FontWeight.Medium)
-                    .maxLines(1)
-                  Text('逐帧帧时/GC日志')
-                    .fontSize(9)
-                    .fontColor(this.theme.dim)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.activeGameEngineKind() === 'sts2') {
+              Row({ space: 6 }) {
+                Row({ space: 2 }) {
+                  Column({ space: 1 }) {
+                    Text('诊断探针')
+                      .fontSize(11)
+                      .fontColor(this.theme.fg)
+                      .fontWeight(FontWeight.Medium)
+                      .maxLines(1)
+                    Text('逐帧帧时/GC日志')
+                      .fontSize(9)
+                      .fontColor(this.theme.dim)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+
+                  Toggle({ type: ToggleType.Switch, isOn: this.editProbe })
+                    .selectedColor(this.theme.accent)
+                    .scale({ x: 0.78, y: 0.78 })
+                    .onChange((on: boolean) => {
+                      this.editProbe = on;
+                      this.saveSettingsFlag('probeEnabled', on,
+                        on ? '已开启诊断探针' : '已关闭诊断探针');
+                      this.touchMascotIdle();
+                    })
                 }
-                .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
+                .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+                .borderRadius(this.radius.btn)
+                .backgroundColor(this.theme.bgInput)
+                .border({ width: 1, color: this.editProbe ? this.theme.borderSoft : this.theme.border })
+                .alignItems(VerticalAlign.Center)
 
-                Toggle({ type: ToggleType.Switch, isOn: this.editProbe })
-                  .selectedColor(this.theme.accent)
-                  .scale({ x: 0.78, y: 0.78 })
-                  .onChange((on: boolean) => {
-                    this.editProbe = on;
-                    this.saveSettingsFlag('probeEnabled', on,
-                      on ? '已开启诊断探针' : '已关闭诊断探针');
-                    this.touchMascotIdle();
-                  })
-              }
-              .layoutWeight(1)
-              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
-              .borderRadius(this.radius.btn)
-              .backgroundColor(this.theme.bgInput)
-              .border({ width: 1, color: this.editProbe ? this.theme.borderSoft : this.theme.border })
-              .alignItems(VerticalAlign.Center)
+                Row({ space: 2 }) {
+                  Column({ space: 1 }) {
+                    Text('开发者控制台')
+                      .fontSize(11)
+                      .fontColor(this.theme.fg)
+                      .fontWeight(FontWeight.Medium)
+                      .maxLines(1)
+                    Text(this.consoleFileCount > 0 ? '按 ~ 呼出' : '进游戏后生效')
+                      .fontSize(9)
+                      .fontColor(this.theme.dim)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
 
-              Row({ space: 2 }) {
-                Column({ space: 1 }) {
-                  Text('开发者控制台')
-                    .fontSize(11)
-                    .fontColor(this.theme.fg)
-                    .fontWeight(FontWeight.Medium)
-                    .maxLines(1)
-                  Text(this.consoleFileCount > 0 ? '按 ~ 呼出' : '进游戏后生效')
-                    .fontSize(9)
-                    .fontColor(this.theme.dim)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Toggle({ type: ToggleType.Switch, isOn: this.editConsole })
+                    .selectedColor(this.theme.accent)
+                    .scale({ x: 0.78, y: 0.78 })
+                    .onChange((on: boolean) => {
+                      this.editConsole = on;
+                      this.saveEdits(on ? '已开启控制台' : '已关闭控制台');
+                    })
                 }
-                .alignItems(HorizontalAlign.Start)
                 .layoutWeight(1)
-
-                Toggle({ type: ToggleType.Switch, isOn: this.editConsole })
-                  .selectedColor(this.theme.accent)
-                  .scale({ x: 0.78, y: 0.78 })
-                  .onChange((on: boolean) => {
-                    this.editConsole = on;
-                    this.saveEdits(on ? '已开启控制台' : '已关闭控制台');
-                  })
+                .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+                .borderRadius(this.radius.btn)
+                .backgroundColor(this.theme.bgInput)
+                .border({ width: 1, color: this.editConsole ? this.theme.borderSoft : this.theme.border })
+                .alignItems(VerticalAlign.Center)
               }
-              .layoutWeight(1)
-              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
-              .borderRadius(this.radius.btn)
-              .backgroundColor(this.theme.bgInput)
-              .border({ width: 1, color: this.editConsole ? this.theme.borderSoft : this.theme.border })
-              .alignItems(VerticalAlign.Center)
+              .width('100%')
             }
-            .width('100%')
 
             Divider().color(this.theme.border).strokeWidth(1)
 
@@ -2736,17 +2928,19 @@ struct Launcher {
                   this.cacheSynced ? this.theme.okSoft : this.theme.bgInput
                 )
               }
-              Button('重置着色器', { type: ButtonType.Normal })
-                .height(23)
-                .borderRadius(this.radius.btn)
-                .fontSize(10)
-                .fontColor(this.theme.onAccentSoft)
-                .backgroundColor(this.theme.accentSoft)
-                .border({ width: 1, color: this.theme.borderSoft })
-                .padding({ left: 8, right: 8 })
-                .margin({ left: 5 })
-                .enabled(!this.busy)
-                .onClick(() => { this.rewarmShaders(); })
+              if (this.activeGameEngineKind() === 'sts2') {
+                Button('重置着色器', { type: ButtonType.Normal })
+                  .height(23)
+                  .borderRadius(this.radius.btn)
+                  .fontSize(10)
+                  .fontColor(this.theme.onAccentSoft)
+                  .backgroundColor(this.theme.accentSoft)
+                  .border({ width: 1, color: this.theme.borderSoft })
+                  .padding({ left: 8, right: 8 })
+                  .margin({ left: 5 })
+                  .enabled(!this.busy)
+                  .onClick(() => { this.rewarmShaders(); })
+              }
             }
             .width('100%')
           }
@@ -3107,15 +3301,19 @@ struct Launcher {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             Text((this.activeRuntimeChannel()?.installed
-              ? (this.activeRuntimeChannel()!.label)
+              ? channelShortLabel(this.activeRuntimeChannel()!.channel, this.activeRuntimeChannel()!)
               : (this.effectiveChannelId() + '（未安装）')) +
+              ' · ' +
+              gameEngineLabel(this.activeGameEngineKind()) +
               ' · ' +
               (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '未选择游戏包') +
               ' · ' + this.windowModeLabel(this.editWindowMode) +
               (this.editResWidth > 0 ? (' ' + this.currentResolutionSummary()) : '') +
               ' · ' + this.editScale.toFixed(2) + 'x' +
               (' · Mod ' + this.modEnabledCount.toString() + '/' + this.modTotalCount.toString()) +
-              (' · 槽位 ' + this.settings.activeSaveSlot.toString()))
+              (this.activeGameEngineKind() === 'sts2'
+                ? (' · 槽位 ' + this.settings.activeSaveSlot.toString())
+                : ''))
               .fontSize(10)
               .fontFamily('monospace')
               .fontColor(this.theme.dim)
