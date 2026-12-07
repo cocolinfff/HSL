@@ -228,6 +228,89 @@ static std::string json_field(const std::string &json, const char *key) {
 	return out;
 }
 
+// `launch.json`'s `extraArgs` is one whitespace-separated string that carries two
+// different things:
+//
+//   * internal sentinels that only select a runtime flavour - `generic-godot`
+//     (the launcher's "not STS2" marker) and an optional `engine=<kind>`;
+//   * real engine arguments typed by the user, which must reach the engine.
+//
+// They are split here: the sentinels are consumed, every other token is forwarded
+// verbatim into cl_args.txt. The previous code only tested the string for the
+// sentinel and then dropped the WHOLE string, so on a generic launch every user
+// argument silently disappeared.
+struct HslExtraArgs {
+	std::vector<std::string> user;
+	bool generic_godot = false;
+	std::string engine_kind;
+};
+
+static HslExtraArgs hsl_parse_extra_args(const std::string &p_extra) {
+	HslExtraArgs out;
+	size_t at = 0;
+	while (at < p_extra.size()) {
+		while (at < p_extra.size() && (p_extra[at] == ' ' || p_extra[at] == '\t' ||
+										 p_extra[at] == '\n' || p_extra[at] == '\r')) {
+			at++;
+		}
+		if (at >= p_extra.size()) {
+			break;
+		}
+		const size_t start = at;
+		while (at < p_extra.size() && p_extra[at] != ' ' && p_extra[at] != '\t' &&
+				p_extra[at] != '\n' && p_extra[at] != '\r') {
+			at++;
+		}
+		std::string token = p_extra.substr(start, at - start);
+		// Tolerate a quoted sentinel; user arguments keep their exact spelling.
+		std::string bare = token;
+		if (bare.size() >= 2 && bare.front() == '"' && bare.back() == '"') {
+			bare = bare.substr(1, bare.size() - 2);
+		}
+		if (bare == "generic-godot" || bare == "--generic-godot") {
+			out.generic_godot = true;
+			continue;
+		}
+		if (bare.rfind("engine=", 0) == 0 && bare.size() > 7) {
+			out.engine_kind = bare.substr(7);
+			continue;
+		}
+		out.user.push_back(token);
+	}
+	return out;
+}
+
+// Which runtime family this launch is for. An explicit `engineKind` field in
+// launch.json wins, then an `engine=<kind>` token, then the legacy sentinel; no
+// hint at all is the STS2/CoreCLR default this HAP was built around.
+static std::string hsl_resolve_engine_kind(const std::string &p_explicit,
+		const HslExtraArgs &p_extra) {
+	if (!p_explicit.empty()) {
+		return p_explicit;
+	}
+	if (!p_extra.engine_kind.empty()) {
+		return p_extra.engine_kind;
+	}
+	return p_extra.generic_godot ? std::string("generic-godot") : std::string("sts2");
+}
+
+// godot4 / godot3 / generic-godot / sts2 all speak the Godot argv dialect. A
+// future Ren'Py/RPG Maker kind must not inherit `--print-fps`.
+static bool hsl_engine_is_godot(const std::string &p_kind) {
+	return p_kind.find("godot") != std::string::npos || p_kind == "sts2";
+}
+
+static bool hsl_tokens_have_prefix(const std::vector<std::string> &p_tokens,
+		const char *p_prefix) {
+	const std::string prefix(p_prefix);
+	for (const std::string &token : p_tokens) {
+		if (token.rfind(prefix, 0) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 
 // Recursive mkdir; only <files>/ exists when the app starts, everything the
 // runtime needs below it is ours to create.
@@ -371,15 +454,20 @@ static void hsl_apply_dotnet_env(const char *p_dir) {
 // hooks the engine patches read.
 //
 // HSL 3.0 contract - every field is optional, empty means "use the default":
-//   channel         runtime channel; only "coreclr" is supported in 3.0
+//   channel         runtime channel ("coreclr" | "universal" | ...); selects
+//                   <filesDir>/runtimes/<channel> and hsl-runtime-<channel>.zip
+//   engineKind      optional runtime family hint ("sts2" | "godot4" | "godot3" |
+//                   "renpy" | "rpgmaker" | "generic-godot"); absent = "sts2"
 //   pckPath         the game pack
 //   modsDir         per-instance mods directory
 //   saveDir         user data directory (saves, markers)
 //   logDir          where hostfxr.log / engine logs land
 //   runtimeDir      where libs/ + managed/ live (or are unpacked to)
-//   runtimeZipPath  hsl-runtime-coreclr.zip to unpack into runtimeDir
+//   runtimeZipPath  hsl-runtime-<channel>.zip to unpack into runtimeDir
 //   clArgs          string[]; when present it IS the command line
-//   extraArgs       single string, appended to the derived command line
+//   extraArgs       single string: whitespace-separated tokens. The sentinels
+//                   `generic-godot` and `engine=<kind>` are consumed here; every
+//                   other token is appended to the derived command line.
 //   mpHost/mpPort/mpClientId  LAN multiplayer, folded into HSTS_MP_HOST
 HslLaunchConfig g_hsl_launch;
 
@@ -392,6 +480,7 @@ static void hsl_prepare_launch() {
 	};
 	FILE *f = nullptr;
 	std::string launch_path;
+	std::string engine_kind_field;
 	for (const char *cand : kCandidates) {
 		f = fopen(cand, "rb");
 		if (f != nullptr) {
@@ -414,6 +503,7 @@ static void hsl_prepare_launch() {
 		g_hsl_launch.saveDir = json_field(json, "saveDir");
 		g_hsl_launch.logDir = json_field(json, "logDir");
 		g_hsl_launch.extraArgs = json_field(json, "extraArgs");
+		engine_kind_field = json_field(json, "engineKind");
 		g_hsl_launch.runtimeDir = json_field(json, "runtimeDir");
 		g_hsl_launch.runtimeZipPath = json_field(json, "runtimeZipPath");
 		g_hsl_launch.mpHost = json_field(json, "mpHost");
@@ -458,7 +548,14 @@ static void hsl_prepare_launch() {
 	const std::string &mods = g_hsl_launch.modsDir;
 	const std::string &save = g_hsl_launch.saveDir;
 	const std::string &logs = g_hsl_launch.logDir;
-	const std::string &extra = g_hsl_launch.extraArgs;
+
+	// Runtime family plus the actionable part of `extraArgs`. The engine kind only
+	// gates argv/environment decisions that do not apply to every runtime; it never
+	// makes us drop a user argument.
+	const HslExtraArgs extra = hsl_parse_extra_args(g_hsl_launch.extraArgs);
+	const std::string engine_kind = hsl_resolve_engine_kind(engine_kind_field, extra);
+	const bool sts2 = engine_kind == "sts2";
+	const bool godot_argv = hsl_engine_is_godot(engine_kind);
 
 	if (!mods.empty()) {
 		setenv("HSL_MODS_DIR", mods.c_str(), 1);
@@ -537,12 +634,18 @@ static void hsl_prepare_launch() {
 	// earlier, in crash_guard.cpp hsts_host_boot() (DOTNET_GCHeapHardLimit /
 	// GCRegionRange = 100000000 hex = 4 GiB), because the region GC's default
 	// 256 GB reservation is what the sandbox refuses. Nothing here overrides it.
-	const bool generic_godot = (extra.find("generic-godot") != std::string::npos);
-	if (generic_godot) {
-		unsetenv("HSL_FORCE_DOTNET");
-	} else {
+	// Only the STS2/CoreCLR runtime has managed assemblies for this to force. A
+	// pure GDScript Godot runtime (or a future Ren'Py/RPG Maker runtime) must not
+	// inherit it, or gd_mono would try to bring up hostfxr that is not there.
+	if (sts2) {
 		setenv("HSL_FORCE_DOTNET", "1", 1);
+	} else {
+		unsetenv("HSL_FORCE_DOTNET");
 	}
+	fprintf(stderr, "[hsl] engine kind=%s sts2=%d godot_argv=%d user-extra=%u\n",
+			engine_kind.c_str(), sts2 ? 1 : 0, godot_argv ? 1 : 0,
+			(unsigned)extra.user.size());
+	fflush(stderr);
 	setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1); // OHOS ships no ICU
 	// In invariant mode .NET still rejects culture *names* it cannot find
 	// ("en-US is an invalid culture identifier.") because PredefinedCulturesOnly
@@ -602,15 +705,19 @@ static void hsl_prepare_launch() {
 			if (!g_hsl_launch.pckPath.empty()) {
 				fprintf(out, "--main-pack\n%s\n", g_hsl_launch.pckPath.c_str());
 			}
-			fprintf(out, "--print-fps\n");
-			if (!generic_godot) {
-				// Steam bring-up. CoreCLR loads the pure-C# Steam Relay shim
+			// `--print-fps` is a Godot engine flag; Ren'Py/RPG Maker runtimes would
+			// only choke on it.
+			if (godot_argv) {
+				fprintf(out, "--print-fps\n");
+			}
+			if (sts2) {
+				// Steam bring-up. CoreCLR loads the pure C# Steam Relay shim
 				// (Steamworks.NET.dll), which drives `HstsRelay.exe` over TCP. With no
 				// relay configured the missing `steam_api64` native would abort startup,
 				// so the offline switch is the safe default; with a relay configured we
 				// let the game try for real.
 				bool force_steam_off = true;
-				if (extra.find("force-steam") != std::string::npos) {
+				if (hsl_tokens_have_prefix(extra.user, "--force-steam")) {
 					force_steam_off = false; // the caller (launch.json extraArgs) decided
 				} else if (!effective_mp_host.empty()) {
 					// Probe first: a dead relay must not turn into a Steam error modal.
@@ -627,9 +734,10 @@ static void hsl_prepare_launch() {
 				if (force_steam_off) {
 					fprintf(out, "--force-steam=off\n");
 				}
-				if (!extra.empty()) {
-					fprintf(out, "%s\n", extra.c_str());
-				}
+			}
+			// Every real user argument, whatever the runtime family.
+			for (const std::string &arg : extra.user) {
+				fprintf(out, "%s\n", arg.c_str());
 			}
 		}
 		fclose(out);
@@ -682,8 +790,8 @@ static napi_value NAPI_Global_setup(napi_env env, napi_callback_info info) {
 	}
 
 	if (godot_init == nullptr) {
-		OH_LOG_ERROR(LOG_APP, "libgodot.so did not export godot_init");
-		return fail("libgodot.so did not export godot_init");
+		OH_LOG_ERROR(LOG_APP, "the runtime entry library did not export godot_init");
+		return fail("the runtime entry library did not export godot_init");
 	}
 	godot_init(resourceManager, nativeWindow, windowId, windowWidth, windowHeight, &allowed_permissions[0]);
 	initialized = true;

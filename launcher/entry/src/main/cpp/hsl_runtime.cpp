@@ -427,16 +427,20 @@ void write_ready(const std::string &dir, const struct stat &zst, int entries,
 }
 
 // Is `<dir>` already the unpacked form of `<zip>`? Three cheap checks: the stamp
-// matches the archive, the engine is there, and its size is what was unpacked
-// (catches a truncated file that kept the stamp).
-bool cached_current(const std::string &dir, const std::string &zip) {
+// matches the archive, the engine entry library is there, and its size is what
+// was unpacked (catches a truncated file that kept the stamp).
+//
+// `entry_rel` is the runtime's own `entryLib` (default `libs/libgodot.so`), so a
+// future runtime that ships `libs/libgodot3.so` or `libs/librenpy.so` is never
+// declared stale just because `libgodot.so` is absent.
+bool cached_current(const std::string &dir, const std::string &zip, const std::string &entry_rel) {
 	const ReadyStamp st = read_ready(dir);
 	if (!st.ok) return false;
 	struct stat zst {};
 	if (stat(zip.c_str(), &zst) != 0) return false;
 	if (st.zip_size != (long long)zst.st_size) return false;
 	if (st.zip_mtime != (long long)zst.st_mtime) return false;
-	const std::string engine = dir + "/libs/libgodot.so";
+	const std::string engine = dir + "/" + entry_rel;
 	if (!file_exists(engine)) return false;
 	if (st.engine_size > 0 && file_size(engine) != st.engine_size) return false;
 	return true;
@@ -454,7 +458,9 @@ struct ExtractResult {
 // Unpacks `zip` into `dest`. Everything lands in `<dest>.unpack` first and is
 // renamed over `dest` only when complete, so killing the app mid-unpack (or a
 // full el2 quota) leaves the previous runtime usable instead of half-deleted.
-ExtractResult extract_zip(const std::string &zip, const std::string &dest) {
+// `entry_rel` only names the library whose size the `.ready` stamp records.
+ExtractResult extract_zip(const std::string &zip, const std::string &dest,
+		const std::string &entry_rel) {
 	ExtractResult res;
 	const double t0 = now_ms();
 	struct stat zst {};
@@ -462,7 +468,7 @@ ExtractResult extract_zip(const std::string &zip, const std::string &dest) {
 		res.error = "cannot stat " + zip;
 		return res;
 	}
-	if (cached_current(dest, zip)) {
+	if (cached_current(dest, zip, entry_rel)) {
 		res.ok = true;
 		res.skipped = true;
 		res.ms = now_ms() - t0;
@@ -514,17 +520,25 @@ ExtractResult extract_zip(const std::string &zip, const std::string &dest) {
 		res.error = "rename " + staging + " -> " + dest + ": " + strerror(errno);
 		return res;
 	}
-	write_ready(dest, zst, res.files, file_size(dest + "/libs/libgodot.so"));
+	write_ready(dest, zst, res.files, file_size(dest + "/" + entry_rel));
 	res.ms = now_ms() - t0;
 	res.ok = true;
 	return res;
 }
 
 // -------------------------------------------------------- manifest config -----
+// `runtime_manifest.json` is the single contract between the launcher and every
+// runtime flavour (CoreCLR/STS2 today, plain Godot 4, later Godot 3 / Ren'Py /
+// RPG Maker). See docs/runtimes.md. Every field is optional; an absent file
+// yields the CoreCLR-era defaults exactly as before.
 struct RuntimeManifestConfig {
 	std::string entry_rel = "libs/libgodot.so";
 	std::string entry_base = "libgodot.so";
+	std::string runtime_kind = "godot4";
+	bool mono_enabled = false;
+	bool mono_explicit = false;
 	std::vector<std::string> preload_libs;
+	std::vector<std::string> load_order;
 	std::vector<std::string> default_cl_args;
 	std::vector<std::pair<std::string, std::string>> env;
 };
@@ -605,19 +619,73 @@ static std::vector<std::pair<std::string, std::string>> mf_json_string_map(
 	return out;
 }
 
-static RuntimeManifestConfig load_manifest_config(const std::string &root) {
+// A JSON boolean for `key`. `*found` tells an absent key (infer it) from an
+// explicit false (respect it). Only `true`/`false` literals are recognised: the
+// parser here is deliberately tiny and never allocates a document tree.
+static bool mf_json_bool(const std::string &json, const char *key, bool *found) {
+	if (found != nullptr) *found = false;
+	const std::string needle = std::string("\"") + key + "\"";
+	size_t at = json.find(needle);
+	if (at == std::string::npos) return false;
+	at = json.find(':', at + needle.size());
+	if (at == std::string::npos) return false;
+	at++;
+	while (at < json.size() && (json[at] == ' ' || json[at] == '\t' || json[at] == '\n' ||
+									  json[at] == '\r')) {
+		at++;
+	}
+	if (found != nullptr) *found = true;
+	if (json.compare(at, 4, "true") == 0) return true;
+	return false;
+}
+
+static RuntimeManifestConfig load_manifest_config(const std::string &root,
+		const std::string &channel) {
 	RuntimeManifestConfig cfg;
-	const std::string json = read_small(root + "/runtime_manifest.json", 256 * 1024);
-	if (json.empty()) return cfg;
+	const std::string manifest_path = root + "/runtime_manifest.json";
+	const std::string json = read_small(manifest_path, 256 * 1024);
+	if (json.empty()) {
+		// A zero-byte manifest is a normal "not written yet" state (first boot,
+		// pre-3.0 runtime). A non-empty unreadable one is a real defect.
+		if (file_exists(manifest_path) && file_size(manifest_path) > 0) {
+			OH_LOG_Print(LOG_APP, LOG_WARN, 0x3301, "HSLRuntime",
+					"%{public}s is %{public}lld bytes but could not be read; using built-in defaults",
+					manifest_path.c_str(), file_size(manifest_path));
+		}
+		cfg.mono_enabled = (channel == "coreclr") || dir_exists(root + "/managed");
+		return cfg;
+	}
+	const size_t open_brace = json.find('{');
+	const size_t close_brace = json.rfind('}');
+	if (open_brace == std::string::npos || close_brace == std::string::npos ||
+			close_brace < open_brace) {
+		OH_LOG_Print(LOG_APP, LOG_WARN, 0x3301, "HSLRuntime",
+				"%{public}s exists (%{public}u bytes) but is not a JSON object "
+				"(no matching '{'/'}'); using built-in defaults",
+				manifest_path.c_str(), (unsigned)json.size());
+		cfg.mono_enabled = (channel == "coreclr") || dir_exists(root + "/managed");
+		return cfg;
+	}
 	const std::string entry = mf_json_string(json, "entryLib");
 	if (!entry.empty()) {
 		cfg.entry_rel = entry;
 		const size_t slash = entry.rfind('/');
 		cfg.entry_base = slash == std::string::npos ? entry : entry.substr(slash + 1);
 	}
+	const std::string kind = mf_json_string(json, "runtimeKind");
+	if (!kind.empty()) cfg.runtime_kind = kind;
 	cfg.preload_libs = mf_json_string_array(json, "preloadSystemLibs");
+	cfg.load_order = mf_json_string_array(json, "loadOrder");
 	cfg.default_cl_args = mf_json_string_array(json, "defaultClArgs");
 	cfg.env = mf_json_string_map(json, "env");
+	bool mono_found = false;
+	cfg.mono_enabled = mf_json_bool(json, "monoEnabled", &mono_found);
+	cfg.mono_explicit = mono_found;
+	if (!mono_found) {
+		// Infer: the STS2/CoreCLR channel always has managed assemblies, and so does
+		// any runtime that unpacked a managed/ directory.
+		cfg.mono_enabled = (channel == "coreclr") || dir_exists(root + "/managed");
+	}
 	return cfg;
 }
 
@@ -779,7 +847,7 @@ bool copy_file_atomic(const std::string &src, const std::string &dst) {
 // natives are ~25 MiB together, which is one ~30 ms pass on the first phone boot
 // and 0 ms on every later one, because the size check below short-circuits it.
 // PC/2in1 keeps the zero-cost 0-byte hardlink.
-void link_natives_into_managed() {
+void link_natives_into_managed(const std::string &entry_base) {
 	if (!dir_exists(g_runtime_managed)) return;
 	DIR *d = opendir(g_runtime_libs.c_str());
 	if (d == nullptr) return;
@@ -793,7 +861,7 @@ void link_natives_into_managed() {
 		if (name.find(".so") == std::string::npos) continue;
 		// The engine itself is ~80 MiB and is loaded by hsl_elf_loader, never by
 		// hostfxr/hostpolicy/CoreCLR/P-Invoke, so it has no business in managed/.
-		if (name == "libgodot.so") {
+		if (name == entry_base) {
 			skipped++;
 			continue;
 		}
@@ -925,8 +993,11 @@ bool load_runtime_libs(const RuntimeManifestConfig &cfg, char *err, size_t err_l
 	double libgodot_ms = -1;
 	double coreclr_ms = -1;
 	std::string first_error;
-	auto is_known_lib = [](const std::string &name) -> bool {
+	auto is_known_lib = [&cfg](const std::string &name) -> bool {
 		for (const char *k : kLoadOrder) {
+			if (name == k) return true;
+		}
+		for (const std::string &k : cfg.load_order) {
 			if (name == k) return true;
 		}
 		return false;
@@ -952,27 +1023,47 @@ bool load_runtime_libs(const RuntimeManifestConfig &cfg, char *err, size_t err_l
 		loaded++;
 		rt_log("lib %-46s mapped in %7.1f ms span=%.1f MiB unresolved=%d unsupported=%d", name, dt,
 				o->span / 1048576.0, o->unresolved, o->unsupported);
-		if (strcmp(name, "libgodot.so") == 0) libgodot_ms = dt;
+		if (strcmp(name, cfg.entry_base.c_str()) == 0) libgodot_ms = dt;
 		if (strcmp(name, "libcoreclr.so") == 0) coreclr_ms = dt;
 	};
-	for (const char *name : kLoadOrder) {
-		if (strcmp(name, "libgodot.so") == 0 || name == cfg.entry_base) continue;
-		map_one(name);
+	if (!cfg.load_order.empty()) {
+		// A manifest that names its own order owns it completely: exactly those
+		// basenames (inside libs/), in that order, entry library last. FMOD/Spine
+		// and the .NET host are not implied for a non-Godot runtime.
+		rt_log("load order from runtime_manifest.json (%zu libs, entry %s last)",
+				cfg.load_order.size(), cfg.entry_base.c_str());
+		for (const std::string &name : cfg.load_order) {
+			if (name == cfg.entry_base) continue;
+			map_one(name.c_str());
+		}
+	} else {
+		for (const char *name : kLoadOrder) {
+			if (name == cfg.entry_base) continue;
+			map_one(name);
+		}
 	}
 	// Map any additional .so libraries shipped by a custom/universal runtime
 	// before mapping the runtime's entry library last.
-	if (DIR *d = opendir(g_runtime_libs.c_str())) {
-		std::vector<std::string> extras;
-		while (struct dirent *ent = readdir(d)) {
-			const std::string name(ent->d_name);
-			if (name == "." || name == "..") continue;
-			if (name.find(".so") == std::string::npos) continue;
-			if (is_known_lib(name) || name == cfg.entry_base) continue;
-			extras.push_back(name);
-		}
-		closedir(d);
-		for (const std::string &extra : extras) {
-			map_one(extra.c_str());
+	//
+	// Only for runtimes without a managed side: on STS2 `libmm_exhelper.so` is the
+	// 0Harmony/MonoMod helper that must be dlopen()ed ON DEMAND from
+	// MONOMOD_HelperDropPath (it is a MonoMod payload, not a runtime dependency),
+	// so mapping it here eagerly makes Harmony patches fail.
+	if (!cfg.mono_enabled) {
+		if (DIR *d = opendir(g_runtime_libs.c_str())) {
+			std::vector<std::string> extras;
+			while (struct dirent *ent = readdir(d)) {
+				const std::string name(ent->d_name);
+				if (name == "." || name == "..") continue;
+				if (name.find(".so") == std::string::npos) continue;
+				if (is_known_lib(name) || name == cfg.entry_base) continue;
+				if (name == "libmm_exhelper.so") continue;
+				extras.push_back(name);
+			}
+			closedir(d);
+			for (const std::string &extra : extras) {
+				map_one(extra.c_str());
+			}
 		}
 	}
 	map_one(cfg.entry_base.c_str());
@@ -1006,9 +1097,16 @@ bool load_runtime_libs(const RuntimeManifestConfig &cfg, char *err, size_t err_l
 // GodotSharpDirs::get_api_assemblies_dir() returns (i.e. where sts2.dll and its
 // .deps.json/.runtimeconfig.json must be), so hostfxr runs in self-contained app
 // mode exactly like the 2.x HAP did - just from el2 instead of the bundle.
-void apply_runtime_env() {
-	setenv("HSL_MANAGED_DIR", g_runtime_managed.c_str(), 1);
-	setenv("HSL_DOTNET_LIBS", g_runtime_libs.c_str(), 1);
+//
+// The managed plumbing (and the MonoMod helper path) only makes sense when the
+// manifest says the runtime carries .NET: a plain GDScript Godot 4/3 or a
+// Ren'Py runtime must not be pointed at a managed/ directory that does not
+// exist.
+void apply_runtime_env(const RuntimeManifestConfig &cfg) {
+	if (cfg.mono_enabled) {
+		setenv("HSL_MANAGED_DIR", g_runtime_managed.c_str(), 1);
+		setenv("HSL_DOTNET_LIBS", g_runtime_libs.c_str(), 1);
+	}
 	setenv("HSL_PACK_LIBS", g_runtime_libs.c_str(), 1);
 	setenv("HSL_ELF_LOADER", "1", 1);
 
@@ -1028,8 +1126,10 @@ void apply_runtime_env() {
 	// MonoMod/0Harmony would otherwise mkstemp() into a /tmp that does not exist
 	// and then dlopen() from the app data dir (refused by OHOS). 0Harmony is
 	// patched to return this path as-is; the file ships in libs/.
-	const std::string helper = g_runtime_libs + "/libmm_exhelper.so";
-	setenv("MONOMOD_HelperDropPath", helper.c_str(), 1);
+	if (cfg.mono_enabled) {
+		const std::string helper = g_runtime_libs + "/libmm_exhelper.so";
+		setenv("MONOMOD_HelperDropPath", helper.c_str(), 1);
+	}
 
 	// CoreCLR writes temp files; the sandbox has nothing pointing at a writable
 	// TMPDIR until we make one.
@@ -1039,8 +1139,36 @@ void apply_runtime_env() {
 	setenv("TMP", tmp.c_str(), 1);
 	setenv("TEMP", tmp.c_str(), 1);
 
-	rt_log("HSL_MANAGED_DIR=%s", g_runtime_managed.c_str());
-	rt_log("HSL_DOTNET_LIBS=%s", g_runtime_libs.c_str());
+	rt_log("HSL_PACK_LIBS=%s mono=%d kind=%s", g_runtime_libs.c_str(),
+			cfg.mono_enabled ? 1 : 0, cfg.runtime_kind.c_str());
+	if (cfg.mono_enabled) {
+		rt_log("HSL_MANAGED_DIR=%s", g_runtime_managed.c_str());
+		rt_log("HSL_DOTNET_LIBS=%s", g_runtime_libs.c_str());
+	}
+}
+
+// ----------------------------------------------------------------- overrides --
+std::vector<std::string> read_lines(const std::string &path) {
+	std::vector<std::string> lines;
+	const std::string text = read_small(path, 256 * 1024);
+	size_t at = 0;
+	while (at < text.size()) {
+		const size_t nl = text.find('\n', at);
+		const size_t end = nl == std::string::npos ? text.size() : nl;
+		std::string line = text.substr(at, end - at);
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		lines.push_back(line);
+		at = nl == std::string::npos ? text.size() : nl + 1;
+	}
+	if (!lines.empty() && lines.back().empty()) lines.pop_back();
+	return lines;
+}
+
+bool line_contains(const std::vector<std::string> &lines, const std::string &needle) {
+	for (const std::string &line : lines) {
+		if (line == needle) return true;
+	}
+	return false;
 }
 
 // The zip's location: what launch.json named, else the documented drop points.
@@ -1073,19 +1201,45 @@ void apply_manifest_overrides(const RuntimeManifestConfig &cfg) {
 		setenv(kv.first.c_str(), kv.second.c_str(), 1);
 		rt_log("manifest env %s=%s", kv.first.c_str(), kv.second.c_str());
 	}
-	if (!cfg.default_cl_args.empty() && g_hsl_launch.clArgs.empty()) {
-		const char *cl_path = getenv("HSL_CL_ARGS_FILE");
-		if (cl_path != nullptr && cl_path[0] != 0) {
-			FILE *f = fopen(cl_path, "ab");
-			if (f != nullptr) {
-				for (const std::string &arg : cfg.default_cl_args) {
-					fprintf(f, "%s\n", arg.c_str());
-				}
-				fclose(f);
-				rt_log("manifest appended %zu defaultClArgs to %s", cfg.default_cl_args.size(), cl_path);
-			}
+	if (cfg.default_cl_args.empty()) return;
+	const char *cl_path = getenv("HSL_CL_ARGS_FILE");
+	if (cl_path == nullptr || cl_path[0] == 0) return;
+	// Merge, do not overwrite: launch.json's own argv (or the derived line) wins,
+	// and a manifest flag is only added when that flag is not there yet. The
+	// previous "skip entirely when clArgs is non-empty" rule meant a runtime's
+	// required flags (e.g. `--rendering-method mobile`) silently disappeared as
+	// soon as the launcher passed any argument at all.
+	std::vector<std::string> lines = read_lines(cl_path);
+	const size_t before = lines.size();
+	const std::vector<std::string> &wanted = cfg.default_cl_args;
+	for (size_t i = 0; i < wanted.size(); i++) {
+		const std::string &flag = wanted[i];
+		if (flag.empty() || line_contains(lines, flag)) continue;
+		lines.push_back(flag);
+		// `--key value`: take the value too when the next token is not itself a
+		// flag. (`--force-steam=off` style already carries its value.)
+		if (flag[0] == '-' && i + 1 < wanted.size() && !wanted[i + 1].empty() &&
+				wanted[i + 1][0] != '-') {
+			const std::string &value = wanted[i + 1];
+			if (!line_contains(lines, value)) lines.push_back(value);
+			i++;
 		}
 	}
+	if (lines.size() == before) {
+		rt_log("manifest defaultClArgs already present in %s", cl_path);
+		return;
+	}
+	FILE *f = fopen(cl_path, "wb");
+	if (f == nullptr) {
+		rt_log("warning: cannot rewrite %s: %s", cl_path, strerror(errno));
+		return;
+	}
+	for (const std::string &line : lines) {
+		fprintf(f, "%s\n", line.c_str());
+	}
+	fclose(f);
+	rt_log("manifest merged %zu defaultClArgs into %s (%zu -> %zu lines)",
+			cfg.default_cl_args.size(), cl_path, before, lines.size());
 }
 
 } // namespace
@@ -1122,19 +1276,28 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 	g_runtime_managed = g_runtime_root + "/managed";
 	rt_log("channel=%s runtimeDir=%s", channel.c_str(), g_runtime_root.c_str());
 
-	const bool present = file_exists(g_runtime_libs + "/libgodot.so");
+	// 1b. runtime_manifest.json FIRST: its `entryLib` decides what "the runtime is
+	//     present" even means, so it has to be read before any existence check or
+	//     .ready stamp comparison. A custom runtime (libs/libgodot3.so,
+	//     libs/librenpy.so, ...) would otherwise be declared missing.
+	RuntimeManifestConfig manifest_cfg = load_manifest_config(g_runtime_root, channel);
+	rt_log("manifest entry=%s kind=%s mono=%d loaded=%d", manifest_cfg.entry_rel.c_str(),
+			manifest_cfg.runtime_kind.c_str(), manifest_cfg.mono_enabled ? 1 : 0,
+			file_exists(g_runtime_root + "/runtime_manifest.json") ? 1 : 0);
+
+	const bool present = file_exists(g_runtime_root + "/" + manifest_cfg.entry_rel);
 	const std::string zip = find_runtime_zip(channel);
 
 	// 2. Unpack only when the directory is missing or its stamp does not match the
 	//    archive. A warm boot does two stat() calls and one 100-byte read.
 	if (!zip.empty()) {
-		if (present && cached_current(g_runtime_root, zip)) {
+		if (present && cached_current(g_runtime_root, zip, manifest_cfg.entry_rel)) {
 			rt_log("zip=%s cached=1 (size+mtime match, 0 ms extraction) runtimeDir=%s",
 					zip.c_str(), g_runtime_root.c_str());
 		} else {
 			rt_log("zip=%s size=%.1f MiB -> %s", zip.c_str(), file_size(zip) / 1048576.0,
 					g_runtime_root.c_str());
-			const ExtractResult ex = extract_zip(zip, g_runtime_root);
+			const ExtractResult ex = extract_zip(zip, g_runtime_root, manifest_cfg.entry_rel);
 			if (!ex.ok) {
 				snprintf(err, err_len, "unpack %s failed: %s", zip.c_str(), ex.error.c_str());
 				rt_log_error("%s", err);
@@ -1142,20 +1305,21 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 			}
 			rt_log("extract_ms=%.1f files=%d uncompressed=%.1f MiB", ex.ms, ex.files,
 					ex.bytes / 1048576.0);
+			// The archive carries its own manifest; it is the authority now.
+			manifest_cfg = load_manifest_config(g_runtime_root, channel);
 		}
 	} else if (present) {
 		// Pre-provisioned runtime (the launcher copied it, or an older install).
 		rt_log("no zip, using the runtime already in %s", g_runtime_root.c_str());
 	} else {
 		snprintf(err, err_len,
-				"no runtime: %s has no libs/libgodot.so and no hsl-runtime-%s.zip was found "
+				"no runtime: %s has no %s and no hsl-runtime-%s.zip was found "
 				"(looked next to %s and in the HSL Download directories)",
-				g_runtime_root.c_str(), channel.c_str(), g_files_dir.c_str());
+				g_runtime_root.c_str(), manifest_cfg.entry_rel.c_str(), channel.c_str(),
+				g_files_dir.c_str());
 		rt_log_error("%s", err);
 		return false;
 	}
-
-	const RuntimeManifestConfig manifest_cfg = load_manifest_config(g_runtime_root);
 
 	// 3. Layout sanity: require entryLib (default libs/libgodot.so); managed/ is
 	//    optional for pure GDScript or custom runtimes.
@@ -1169,7 +1333,9 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 
 	// 4. Platform scope first: preload system libs declared by the runtime manifest (or default).
 	preload_platform(manifest_cfg);
-	link_natives_into_managed();
+	if (manifest_cfg.mono_enabled) {
+		link_natives_into_managed(manifest_cfg.entry_base);
+	}
 
 	// 5. Map every runtime library from el2.
 	const double t_elf = now_ms();
@@ -1178,15 +1344,17 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 		return false;
 	}
 	const double elf_ms = now_ms() - t_elf;
-	apply_runtime_env();
+	apply_runtime_env(manifest_cfg);
 	apply_manifest_overrides(manifest_cfg);
 
 	// 6. Optional .NET bring-up self-check (fork, so the engine's own hostfxr
 	//    initialization in this process is unaffected).
-	run_spine_check(g_files_dir);
+	if (manifest_cfg.mono_enabled) {
+		run_spine_check(g_files_dir);
+	}
 
 	// 7. Hand the engine entry points to napi_init.cpp. lookup_global is enough:
-	//    libgodot.so is the only provider of godot_init in the whole process.
+	//    the entry library is the only provider of godot_init in the whole process.
 	void *init_fn = hslelf::lookup_global("godot_init");
 	void *touch_fn = hslelf::lookup_global("godot_touch");
 	void *mouse_fn = hslelf::lookup_global("godot_mouse");
@@ -1195,8 +1363,11 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 	void *window_fn = hslelf::lookup_global("godot_window_event");
 	if (init_fn == nullptr || resize_fn == nullptr) {
 		snprintf(err, err_len,
-				"libgodot.so did not export the godot_* entry points (init=%p resize=%p)",
-				init_fn, resize_fn);
+				"runtime kind '%s' from %s does not export the godot_init/godot_resize "
+				"NAPI bridge (init=%p resize=%p): this build only drives Godot-family "
+				"runtimes; a Ren'Py/RPG Maker runtime needs its own NAPI bridge in "
+				"napi_init.cpp",
+				manifest_cfg.runtime_kind.c_str(), entry_path.c_str(), init_fn, resize_fn);
 		rt_log_error("%s", err);
 		return false;
 	}

@@ -23,7 +23,7 @@
 // into an environment variable or a command-line file by napi_init.cpp.
 struct HslLaunchConfig {
 	std::string instanceId;
-	std::string channel;          // "coreclr" (the only 3.0 channel)
+	std::string channel;          // runtime channel: "coreclr" | "universal" | ...
 	std::string pckPath;
 	std::string modsDir;
 	std::string saveDir;
