@@ -111,7 +111,7 @@ struct Import {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     this.zipRuntimeInstalled = isZipRuntimeReady(ctx, 'coreclr');
     if (this.zipRuntimeInstalled && !this.ocRunning) {
-      this.ocRuntimeNote = '已安装 · 内置加载';
+      this.ocRuntimeNote = '已安装 (内置)';
     }
   }
 
@@ -247,7 +247,7 @@ struct Import {
     this.progressPhase = info.phase;
     this.progressDetail = info.detail;
     this.progressPercent = info.percent;
-    this.status = info.phase + ' · ' + info.detail;
+    this.status = info.phase + ' ' + info.detail;
   }
 
   private async pickFolder(): Promise<void> {
@@ -514,7 +514,7 @@ struct Import {
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .borderRadius(this.radius.chip)
           }
-          Text('自动下载并解压 CoreCLR 运行时与 Diet 游戏包，支持 GitHub / CDN 与自定义镜像源')
+          Text('下载并部署 CoreCLR 运行时与 Diet 包')
             .fontSize(11).fontColor(this.theme.dim)
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }.width('100%')
@@ -757,9 +757,13 @@ struct Import {
                 .fontWeight(FontWeight.Medium)
                 .layoutWeight(1)
               if (this.found && this.pckSize > 0) {
-                Text('已就绪 · ' + formatBytes(this.pckSize))
-                  .fontSize(11).fontColor(this.theme.ok).backgroundColor(this.theme.okSoft)
-                  .padding({ left: 8, right: 8, top: 3, bottom: 3 }).borderRadius(this.radius.chip)
+                Row({ space: 6 }) {
+                  Text('已就绪')
+                    .fontSize(11).fontColor(this.theme.ok).backgroundColor(this.theme.okSoft)
+                    .padding({ left: 8, right: 8, top: 3, bottom: 3 }).borderRadius(this.radius.chip)
+                  Text(formatBytes(this.pckSize))
+                    .fontSize(11).fontFamily('monospace').fontColor(this.theme.fgSub)
+                }
               }
             }.width('100%')
 

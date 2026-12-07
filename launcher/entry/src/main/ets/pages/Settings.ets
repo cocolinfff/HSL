@@ -391,20 +391,20 @@ struct SettingsPage {
   }
 
   /**
-   * "PSO 7.2 MB · 着色器 10.7 MB（358 项）· 已预热" - both halves of the cache, so a
+   * "PSO 7.2 MB / 着色器 10.7 MB（358 项）/ 已预热" - both halves of the cache, so a
    * reset can never look like it emptied everything.
    */
   private vkText(): string {
     const c: VulkanCacheInfo = this.vkCache;
     if (c.bytes <= 0) {
-      return c.coldOnly ? '已清空 · 下次启动从零编译' : '未生成';
+      return c.coldOnly ? '已清空，下次从零编译' : '未生成';
     }
     const pso: string = c.psoBytes > 0 ? ('PSO ' + formatBytes(c.psoBytes)) : 'PSO 未生成';
     const shader: string = c.shaderBytes > 0
-      ? ('着色器 ' + formatBytes(c.shaderBytes) + '（' + c.shaderFiles.toString() + ' 项）')
+      ? ('着色器 ' + formatBytes(c.shaderBytes) + ' (' + c.shaderFiles.toString() + ')')
       : '着色器未生成';
-    const tail: string = c.hasStamp ? ' · 已预热' : ' · 待预热';
-    return pso + ' · ' + shader + tail;
+    const tail: string = c.hasStamp ? '已预热' : '待预热';
+    return pso + ' / ' + shader + ' / ' + tail;
   }
 
   private recompileShaders(): void {
@@ -503,14 +503,27 @@ struct SettingsPage {
       .onClick(() => { this.useSlot(info.slot); })
 
       Row({ space: 6 }) {
-        Text(info.fileCount > 0
-          ? (formatBytes(info.totalBytes) + ' · ' + formatDateTime(info.updatedAt))
-          : '暂无存档')
-          .fontSize(10)
-          .fontColor(this.theme.dim)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (info.fileCount > 0) {
+          Row({ space: 8 }) {
+            Text(formatBytes(info.totalBytes))
+              .fontSize(10)
+              .fontFamily('monospace')
+              .fontColor(this.theme.dim)
+            Text(formatDateTime(info.updatedAt))
+              .fontSize(10)
+              .fontColor(this.theme.dim)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
           .layoutWeight(1)
+          .alignItems(VerticalAlign.Center)
+        } else {
+          Text('暂无存档')
+            .fontSize(10)
+            .fontColor(this.theme.dim)
+            .layoutWeight(1)
+        }
 
         Button('导出', { type: ButtonType.Normal })
           .height(24).borderRadius(this.radius.btn).fontSize(10)
@@ -555,12 +568,12 @@ struct SettingsPage {
       Row() {
         Column({ space: 2 }) {
           Text('外观模式').fontSize(13).fontColor(this.theme.fg)
-          Text('自动跟随系统浅色 / 深色模式切换').fontSize(11).fontColor(this.theme.dim)
+          Text('跟随系统明暗').fontSize(11).fontColor(this.theme.dim)
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         this.pill(
           this.systemColorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
-            ? '跟随系统 · 深色'
-            : '跟随系统 · 浅色',
+            ? '跟随系统 深色'
+            : '跟随系统 浅色',
           this.theme.onAccentSoft,
           this.theme.accentSoft
         )
@@ -636,8 +649,8 @@ struct SettingsPage {
       // UI Animations Toggle
       Row() {
         Column({ space: 2 }) {
-          Text('界面过渡动画').fontSize(13).fontColor(this.theme.fg)
-          Text('关闭后切换更干脆，适合低功耗模式').fontSize(11).fontColor(this.theme.dim)
+          Text('过渡动画').fontSize(13).fontColor(this.theme.fg)
+          Text('界面切换与微交互动效').fontSize(11).fontColor(this.theme.dim)
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         Toggle({ type: ToggleType.Switch, isOn: this.settings.uiAnimations })
           .selectedColor(this.theme.accent)
@@ -742,7 +755,7 @@ struct SettingsPage {
           .onClick(() => { this.importLegacy(); })
       }.width('100%')
 
-      Text('跨游戏版本、有无 Mod 及联机/离线自动共用')
+      Text('跨版本与联机共用')
         .fontSize(10).fontColor(this.theme.dim).width('100%')
 
       Column({ space: 6 }) {
@@ -814,11 +827,11 @@ struct SettingsPage {
       // Experimental: also warm MOD shaders (CoreCLR + enabled mods only).
       Row({ space: 10 }) {
         Column({ space: 2 }) {
-          Text('实验性：预编译与预载 Mod 特效')
+          Text('预编译与预载 Mod 特效')
             .fontSize(12).fontColor(this.theme.fg).width('100%')
-          Text('CoreCLR 开启 Mod 时同步编译 Mod 着色器并后台预载特效（含内存上限保护）')
+          Text('CoreCLR 启用 Mod 时同步预编译着色器')
             .fontSize(10).fontColor(this.theme.dim).width('100%')
-            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1020,7 +1033,7 @@ struct SettingsPage {
           Column({ space: 2 }) {
             Text('CoreCLR 运行时').fontSize(13).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
             Text(this.localRuntime.installed
-              ? ('已安装 · ' + this.localRuntime.versionName)
+              ? ('已安装 ' + this.localRuntime.versionName)
               : '未安装')
               .fontSize(11).fontColor(this.theme.dim)
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
@@ -1118,7 +1131,7 @@ struct SettingsPage {
           this.updateResult.runtime.status === 'update_available')) {
         Column({ space: 4 }) {
           Text(this.updateResult.releaseName.length > 0
-            ? ('更新说明 · ' + this.updateResult.releaseName)
+            ? ('更新说明 ' + this.updateResult.releaseName)
             : '更新说明')
             .fontSize(11).fontColor(this.theme.fgSub).fontWeight(FontWeight.Medium)
           Scroll() {
@@ -1136,14 +1149,22 @@ struct SettingsPage {
         .alignItems(HorizontalAlign.Start)
       }
 
-      Text(
-        'arm64-v8a · ' + getDeviceBadgeLabel() + ' · 单包 3.0 架构' +
-          (this.updateResult !== undefined && this.updateResult.checkedAt > 0
-            ? (' · 检查于 ' + formatDateTime(this.updateResult.checkedAt) +
-                (this.updateResult.source.length > 0 ? (' (' + this.updateResult.source + ')') : ''))
-            : '')
-      )
-        .fontSize(10).fontColor(this.theme.dim).width('100%')
+      Row({ space: 8 }) {
+        Text('arm64-v8a')
+          .fontSize(10).fontFamily('monospace').fontColor(this.theme.dim)
+        Text(getDeviceBadgeLabel())
+          .fontSize(10).fontColor(this.theme.dim)
+        Text('单包 3.0 架构')
+          .fontSize(10).fontColor(this.theme.dim)
+        if (this.updateResult !== undefined && this.updateResult.checkedAt > 0) {
+          Text('检查于 ' + formatDateTime(this.updateResult.checkedAt) +
+            (this.updateResult.source.length > 0 ? (' (' + this.updateResult.source + ')') : ''))
+            .fontSize(10).fontColor(this.theme.dim)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .padding(this.isShortViewport() ? 11 : 16)
