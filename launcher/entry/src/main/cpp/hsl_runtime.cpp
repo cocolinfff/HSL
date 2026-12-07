@@ -439,7 +439,6 @@ bool cached_current(const std::string &dir, const std::string &zip) {
 	const std::string engine = dir + "/libs/libgodot.so";
 	if (!file_exists(engine)) return false;
 	if (st.engine_size > 0 && file_size(engine) != st.engine_size) return false;
-	if (!file_exists(dir + "/managed/sts2.dll")) return false;
 	return true;
 }
 
@@ -521,6 +520,107 @@ ExtractResult extract_zip(const std::string &zip, const std::string &dest) {
 	return res;
 }
 
+// -------------------------------------------------------- manifest config -----
+struct RuntimeManifestConfig {
+	std::string entry_rel = "libs/libgodot.so";
+	std::string entry_base = "libgodot.so";
+	std::vector<std::string> preload_libs;
+	std::vector<std::string> default_cl_args;
+	std::vector<std::pair<std::string, std::string>> env;
+};
+
+static std::string mf_json_string(const std::string &json, const char *key) {
+	const std::string needle = std::string("\"") + key + "\"";
+	size_t at = json.find(needle);
+	if (at == std::string::npos) return "";
+	at = json.find(':', at + needle.size());
+	if (at == std::string::npos) return "";
+	at = json.find('"', at + 1);
+	if (at == std::string::npos) return "";
+	at++;
+	std::string out;
+	while (at < json.size() && json[at] != '"') {
+		if (json[at] == '\\' && at + 1 < json.size()) at++;
+		out.push_back(json[at++]);
+	}
+	return out;
+}
+
+static std::vector<std::string> mf_json_string_array(const std::string &json, const char *key) {
+	std::vector<std::string> out;
+	const std::string needle = std::string("\"") + key + "\"";
+	size_t at = json.find(needle);
+	if (at == std::string::npos) return out;
+	at = json.find('[', at + needle.size());
+	if (at == std::string::npos) return out;
+	at++;
+	while (at < json.size() && json[at] != ']') {
+		if (json[at] == '"') {
+			at++;
+			std::string item;
+			while (at < json.size() && json[at] != '"') {
+				if (json[at] == '\\' && at + 1 < json.size()) at++;
+				item.push_back(json[at++]);
+			}
+			if (!item.empty()) out.push_back(item);
+		}
+		at++;
+	}
+	return out;
+}
+
+static std::vector<std::pair<std::string, std::string>> mf_json_string_map(
+		const std::string &json, const char *key) {
+	std::vector<std::pair<std::string, std::string>> out;
+	const std::string needle = std::string("\"") + key + "\"";
+	size_t at = json.find(needle);
+	if (at == std::string::npos) return out;
+	at = json.find('{', at + needle.size());
+	if (at == std::string::npos) return out;
+	at++;
+	while (at < json.size() && json[at] != '}') {
+		if (json[at] == '"') {
+			at++;
+			std::string k;
+			while (at < json.size() && json[at] != '"') {
+				if (json[at] == '\\' && at + 1 < json.size()) at++;
+				k.push_back(json[at++]);
+			}
+			at++;
+			const size_t colon = json.find(':', at);
+			if (colon == std::string::npos) break;
+			size_t q1 = json.find('"', colon + 1);
+			if (q1 == std::string::npos) break;
+			q1++;
+			std::string v;
+			while (q1 < json.size() && json[q1] != '"') {
+				if (json[q1] == '\\' && q1 + 1 < json.size()) q1++;
+				v.push_back(json[q1++]);
+			}
+			if (!k.empty()) out.push_back({k, v});
+			at = q1;
+		}
+		at++;
+	}
+	return out;
+}
+
+static RuntimeManifestConfig load_manifest_config(const std::string &root) {
+	RuntimeManifestConfig cfg;
+	const std::string json = read_small(root + "/runtime_manifest.json", 256 * 1024);
+	if (json.empty()) return cfg;
+	const std::string entry = mf_json_string(json, "entryLib");
+	if (!entry.empty()) {
+		cfg.entry_rel = entry;
+		const size_t slash = entry.rfind('/');
+		cfg.entry_base = slash == std::string::npos ? entry : entry.substr(slash + 1);
+	}
+	cfg.preload_libs = mf_json_string_array(json, "preloadSystemLibs");
+	cfg.default_cl_args = mf_json_string_array(json, "defaultClArgs");
+	cfg.env = mf_json_string_map(json, "env");
+	return cfg;
+}
+
 // ------------------------------------------------------- platform preloading --
 // The official FMOD OpenHarmony build NEEDs libohaudio.so, and several libgodot
 // symbols (audio, vsync, drawing, input method) only exist in the /system/lib64
@@ -533,7 +633,47 @@ ExtractResult extract_zip(const std::string &zip, const std::string &dest) {
 // app namespace. A bare soname is resolved *through* the app namespace and does
 // succeed on 6.x, while older OpenHarmony PC images only answer the absolute
 // path. So: short soname first, absolute path as the fallback.
-void preload_platform() {
+void preload_one_system_lib(const char *soname, const char *fallback_ndk, const char *fallback_sys) {
+	void *h = dlopen(soname, RTLD_NOW | RTLD_GLOBAL);
+	if (h != nullptr) {
+		rt_log("platform preload %s (soname)", soname);
+		return;
+	}
+	const char *first_error = dlerror();
+	std::string soname_err = first_error != nullptr ? first_error : "unknown dlopen error";
+	if (fallback_ndk != nullptr) {
+		h = dlopen(fallback_ndk, RTLD_NOW | RTLD_GLOBAL);
+		if (h != nullptr) {
+			rt_log("platform preload %s (path; soname failed: %s)", fallback_ndk, soname_err.c_str());
+			return;
+		}
+	}
+	if (fallback_sys != nullptr) {
+		h = dlopen(fallback_sys, RTLD_NOW | RTLD_GLOBAL);
+		if (h != nullptr) {
+			rt_log("platform preload %s (sys; soname failed: %s)", fallback_sys, soname_err.c_str());
+			return;
+		}
+	}
+	const char *second_error = dlerror();
+	rt_log("platform preload %s FAILED: soname: %s | %s", soname, soname_err.c_str(),
+			second_error != nullptr ? second_error : "unknown dlopen error");
+}
+
+void preload_platform(const RuntimeManifestConfig &cfg) {
+	if (!cfg.preload_libs.empty()) {
+		rt_log("platform preload from runtime_manifest.json (%zu libs)", cfg.preload_libs.size());
+		for (const std::string &name : cfg.preload_libs) {
+			if (name.find('/') != std::string::npos) {
+				preload_one_system_lib(name.c_str(), nullptr, nullptr);
+			} else {
+				const std::string ndk = "/system/lib64/ndk/" + name;
+				const std::string sys = "/system/lib64/" + name;
+				preload_one_system_lib(name.c_str(), ndk.c_str(), sys.c_str());
+			}
+		}
+		return;
+	}
 	static const char *kPreload[][2] = {
 		{ "libohaudio.so", "/system/lib64/ndk/libohaudio.so" },
 		{ "libnative_vsync.so", "/system/lib64/ndk/libnative_vsync.so" },
@@ -549,22 +689,7 @@ void preload_platform() {
 		{ "libvulkan.so", "/system/lib64/libvulkan.so" },
 	};
 	for (const auto &entry : kPreload) {
-		void *h = dlopen(entry[0], RTLD_NOW | RTLD_GLOBAL);
-		if (h != nullptr) {
-			rt_log("platform preload %s (soname)", entry[0]);
-			continue;
-		}
-		// dlerror() is consumed by the next call, so take a copy immediately.
-		const char *first_error = dlerror();
-		std::string soname_err = first_error != nullptr ? first_error : "unknown dlopen error";
-		h = dlopen(entry[1], RTLD_NOW | RTLD_GLOBAL);
-		if (h != nullptr) {
-			rt_log("platform preload %s (path; soname failed: %s)", entry[1], soname_err.c_str());
-			continue;
-		}
-		const char *second_error = dlerror();
-		rt_log("platform preload %s FAILED: soname: %s | %s: %s", entry[0], soname_err.c_str(),
-				entry[1], second_error != nullptr ? second_error : "unknown dlopen error");
+		preload_one_system_lib(entry[0], entry[1], nullptr);
 	}
 }
 
@@ -655,6 +780,7 @@ bool copy_file_atomic(const std::string &src, const std::string &dst) {
 // and 0 ms on every later one, because the size check below short-circuits it.
 // PC/2in1 keeps the zero-cost 0-byte hardlink.
 void link_natives_into_managed() {
+	if (!dir_exists(g_runtime_managed)) return;
 	DIR *d = opendir(g_runtime_libs.c_str());
 	if (d == nullptr) return;
 	int linked = 0;
@@ -790,7 +916,7 @@ void run_spine_check(const std::string &files) {
 	rt_log("spinecheck: timed out after %.0f ms", now_ms() - t0);
 }
 
-bool load_runtime_libs(char *err, size_t err_len) {
+bool load_runtime_libs(const RuntimeManifestConfig &cfg, char *err, size_t err_len) {
 	hslelf::add_search_dir(g_runtime_libs.c_str());
 	hslelf::begin_batch();
 	int loaded = 0;
@@ -799,12 +925,18 @@ bool load_runtime_libs(char *err, size_t err_len) {
 	double libgodot_ms = -1;
 	double coreclr_ms = -1;
 	std::string first_error;
-	for (const char *name : kLoadOrder) {
+	auto is_known_lib = [](const std::string &name) -> bool {
+		for (const char *k : kLoadOrder) {
+			if (name == k) return true;
+		}
+		return false;
+	};
+	auto map_one = [&](const char *name) {
 		const std::string path = g_runtime_libs + "/" + name;
 		if (!file_exists(path)) {
 			rt_log("lib %s missing from %s", name, g_runtime_libs.c_str());
 			failed++;
-			continue;
+			return;
 		}
 		const double t0 = now_ms();
 		std::string lerr;
@@ -815,14 +947,35 @@ bool load_runtime_libs(char *err, size_t err_len) {
 			failed++;
 			rt_log_error("lib %s FAILED to map: %s", name, lerr.c_str());
 			if (first_error.empty()) first_error = std::string(name) + ": " + lerr;
-			continue;
+			return;
 		}
 		loaded++;
 		rt_log("lib %-46s mapped in %7.1f ms span=%.1f MiB unresolved=%d unsupported=%d", name, dt,
 				o->span / 1048576.0, o->unresolved, o->unsupported);
 		if (strcmp(name, "libgodot.so") == 0) libgodot_ms = dt;
 		if (strcmp(name, "libcoreclr.so") == 0) coreclr_ms = dt;
+	};
+	for (const char *name : kLoadOrder) {
+		if (strcmp(name, "libgodot.so") == 0 || name == cfg.entry_base) continue;
+		map_one(name);
 	}
+	// Map any additional .so libraries shipped by a custom/universal runtime
+	// before mapping the runtime's entry library last.
+	if (DIR *d = opendir(g_runtime_libs.c_str())) {
+		std::vector<std::string> extras;
+		while (struct dirent *ent = readdir(d)) {
+			const std::string name(ent->d_name);
+			if (name == "." || name == "..") continue;
+			if (name.find(".so") == std::string::npos) continue;
+			if (is_known_lib(name) || name == cfg.entry_base) continue;
+			extras.push_back(name);
+		}
+		closedir(d);
+		for (const std::string &extra : extras) {
+			map_one(extra.c_str());
+		}
+	}
+	map_one(cfg.entry_base.c_str());
 	const double t_reloc = now_ms();
 	std::string berr;
 	if (!hslelf::end_batch(&berr)) {
@@ -915,6 +1068,26 @@ std::string find_runtime_zip(const std::string &channel) {
 	return std::string();
 }
 
+void apply_manifest_overrides(const RuntimeManifestConfig &cfg) {
+	for (const auto &kv : cfg.env) {
+		setenv(kv.first.c_str(), kv.second.c_str(), 1);
+		rt_log("manifest env %s=%s", kv.first.c_str(), kv.second.c_str());
+	}
+	if (!cfg.default_cl_args.empty() && g_hsl_launch.clArgs.empty()) {
+		const char *cl_path = getenv("HSL_CL_ARGS_FILE");
+		if (cl_path != nullptr && cl_path[0] != 0) {
+			FILE *f = fopen(cl_path, "ab");
+			if (f != nullptr) {
+				for (const std::string &arg : cfg.default_cl_args) {
+					fprintf(f, "%s\n", arg.c_str());
+				}
+				fclose(f);
+				rt_log("manifest appended %zu defaultClArgs to %s", cfg.default_cl_args.size(), cl_path);
+			}
+		}
+	}
+}
+
 } // namespace
 
 // ============================== public API ==================================
@@ -982,28 +1155,31 @@ bool hsl_engine_load_pack(char *err, size_t err_len) {
 		return false;
 	}
 
-	// 3. Layout sanity: without the managed payload there is no game, and a
-	//    half-unpacked runtime must fail here instead of deep inside hostfxr.
-	if (!dir_exists(g_runtime_libs) || !dir_exists(g_runtime_managed) ||
-			!file_exists(g_runtime_managed + "/sts2.dll")) {
-		snprintf(err, err_len, "runtime layout invalid under %s (need libs/ and managed/sts2.dll)",
-				g_runtime_root.c_str());
+	const RuntimeManifestConfig manifest_cfg = load_manifest_config(g_runtime_root);
+
+	// 3. Layout sanity: require entryLib (default libs/libgodot.so); managed/ is
+	//    optional for pure GDScript or custom runtimes.
+	const std::string entry_path = g_runtime_root + "/" + manifest_cfg.entry_rel;
+	if (!dir_exists(g_runtime_libs) || !file_exists(entry_path)) {
+		snprintf(err, err_len, "runtime layout invalid under %s (need %s)",
+				g_runtime_root.c_str(), manifest_cfg.entry_rel.c_str());
 		rt_log_error("%s", err);
 		return false;
 	}
 
-	// 4. Platform scope first: libgodot's and libfmod's non-staged symbols.
-	preload_platform();
+	// 4. Platform scope first: preload system libs declared by the runtime manifest (or default).
+	preload_platform(manifest_cfg);
 	link_natives_into_managed();
 
 	// 5. Map every runtime library from el2.
 	const double t_elf = now_ms();
-	if (!load_runtime_libs(err, err_len)) {
+	if (!load_runtime_libs(manifest_cfg, err, err_len)) {
 		rt_log_error("%s", err);
 		return false;
 	}
 	const double elf_ms = now_ms() - t_elf;
 	apply_runtime_env();
+	apply_manifest_overrides(manifest_cfg);
 
 	// 6. Optional .NET bring-up self-check (fork, so the engine's own hostfxr
 	//    initialization in this process is unaffected).
