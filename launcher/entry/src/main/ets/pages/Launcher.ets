@@ -3,8 +3,8 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import {
-  RuntimeChannel, RuntimeImportResult, LaunchTarget, detectAll,
-  importRuntimePackage, resolveLaunchTarget
+  RuntimeChannel, RuntimeImportResult, LaunchTarget, RuntimeCompatibility, detectAll,
+  importRuntimePackage, resolveLaunchTarget, checkRuntimeCompatibility, CORECLR_CHANNEL, UNIVERSAL_CHANNEL
 } from '../common/Runtimes';
 import { importModsInto, ModImportResult, DetectedMod } from '../common/ModImport';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -27,7 +27,7 @@ import {
   ensureVersionTextureFormat, textureFormatHint, globalUserDataDir,
   instanceDir, inboxDir, instanceModsDir, modsOffDirFor, publicPckSize,
   resolveLogFile, loadLauncherSettings, saveLauncherSettings, BUILTIN_MOD_KEYS,
-  userFileMtime, writeUserFile, removeUserFile, clearWarmupCaches
+  userFileMtime, writeUserFile, removeUserFile, clearWarmupCaches, isSts2Instance
 } from '../common/Store';
 import { settingsFiles } from '../common/Console';
 import { LanInbox } from '../common/LanInbox';
@@ -157,6 +157,7 @@ struct Launcher {
   @State editKeepScreenOn: boolean = true;
   @State editMpHost: string = '';
   @State editConsole: boolean = false;
+  @State editRuntimeChannel: string = '';
   @State modEntries: ModEntry[] = [];
   @State modEnabledCount: number = 0;
   @State modTotalCount: number = 0;
@@ -383,6 +384,32 @@ struct Launcher {
         img: $r('app.media.mascot_surprised'),
         tag: 'WARN',
         line: '原版纹理较重，建议 Diet ASTC',
+        tone: 'warn'
+      };
+    }
+    const compat: RuntimeCompatibility = this.activeRuntimeCompat();
+    if (compat.level === 'error') {
+      return {
+        img: $r('app.media.mascot_panic'),
+        tag: 'INCOMPAT',
+        line: compat.reason,
+        tone: 'err'
+      };
+    }
+    if (compat.level === 'warn') {
+      return {
+        img: $r('app.media.mascot_surprised'),
+        tag: 'WARN',
+        line: compat.reason,
+        tone: 'warn'
+      };
+    }
+    const incompatMods: number = this.enabledIncompatibleModsCount();
+    if (incompatMods > 0) {
+      return {
+        img: $r('app.media.mascot_surprised'),
+        tag: 'MOD WARN',
+        line: '有 ' + incompatMods.toString() + ' 个已启用 Mod 不适配当前游戏/运行时',
         tone: 'warn'
       };
     }
@@ -825,6 +852,7 @@ struct Launcher {
     inst.keepScreenOn = this.editKeepScreenOn;
     inst.mpHost = this.editMpHost.trim();
     inst.consoleUnlocked = this.editConsole;
+    inst.runtimeChannel = this.editRuntimeChannel;
     saveInstance(inst);
     this.cacheSynced = isInstanceCacheSynced(inst);
     if (tip !== undefined) {
@@ -915,23 +943,94 @@ struct Launcher {
     return '全屏';
   }
 
+  private findChannelById(chId: string): RuntimeChannel | undefined {
+    for (let i = 0; i < this.channels.length; i++) {
+      if (this.channels[i].channel === chId) {
+        return this.channels[i];
+      }
+    }
+    return undefined;
+  }
+
+  private effectiveChannelId(inst?: InstanceMeta): string {
+    const chosen: string = this.editRuntimeChannel.trim();
+    if (chosen.length > 0) {
+      return chosen;
+    }
+    const targetInst: InstanceMeta | undefined = inst ?? this.activeProfile();
+    if (targetInst !== undefined && !isSts2Instance(targetInst)) {
+      for (let i = 0; i < this.channels.length; i++) {
+        if (this.channels[i].channel !== CORECLR_CHANNEL && this.channels[i].installed) {
+          return this.channels[i].channel;
+        }
+      }
+    }
+    return CORECLR_CHANNEL;
+  }
+
+  private activeRuntimeChannel(): RuntimeChannel | undefined {
+    const id: string = this.effectiveChannelId();
+    return this.findChannelById(id) ?? this.coreclrChannel();
+  }
+
+  private installedChannelsCount(): number {
+    let n: number = 0;
+    for (let i = 0; i < this.channels.length; i++) {
+      if (this.channels[i].installed) {
+        n++;
+      }
+    }
+    return n;
+  }
+
+  private activeRuntimeCompat(): RuntimeCompatibility {
+    const inst: InstanceMeta | undefined = this.activeProfile();
+    const sts2: boolean = inst !== undefined ? isSts2Instance(inst) : true;
+    return checkRuntimeCompatibility(sts2, this.activeRuntimeChannel());
+  }
+
+  private modIncompatReason(m: ModEntry): string {
+    const inst: InstanceMeta | undefined = this.activeProfile();
+    const sts2: boolean = inst !== undefined ? isSts2Instance(inst) : true;
+    const ch: RuntimeChannel | undefined = this.activeRuntimeChannel();
+    if (m.hasDll || m.kind === 'dll' || m.kind === 'pck+dll' || m.kind === 'loader') {
+      if (!sts2) {
+        return '不适配（非 STS2 游戏）';
+      }
+      if (ch !== undefined && !ch.capabilities.dotnet) {
+        return '不适配（需 CoreCLR）';
+      }
+    }
+    return '';
+  }
+
+  private enabledIncompatibleModsCount(): number {
+    let n: number = 0;
+    for (let i = 0; i < this.modEntries.length; i++) {
+      if (this.modEntries[i].enabled && this.modIncompatReason(this.modEntries[i]).length > 0) {
+        n++;
+      }
+    }
+    return n;
+  }
+
   private coreclrChannel(): RuntimeChannel | undefined {
     return this.channels.length > 0 ? this.channels[0] : undefined;
   }
 
   private isCoreclrInstalled(): boolean {
-    const ch: RuntimeChannel | undefined = this.coreclrChannel();
+    const ch: RuntimeChannel | undefined = this.activeRuntimeChannel();
     return ch !== undefined && ch.installed;
   }
 
   private coreclrRuntimeSubtitle(): string {
-    const ch: RuntimeChannel | undefined = this.coreclrChannel();
+    const ch: RuntimeChannel | undefined = this.activeRuntimeChannel();
+    const count: number = this.installedChannelsCount();
     if (ch === undefined || !ch.installed) {
-      return '点「导入」或「一键安装」获取';
+      return '点「运行时」导入 .zip 或「一键安装」';
     }
-    const ver: string = ch.versionName.length > 0 ? ch.versionName : '3.0-zip';
-    const dt: string = ch.installedAt > 0 ? (' · ' + formatDateTime(ch.installedAt)) : '';
-    return '内置加载 · ' + ver + dt;
+    const ver: string = ch.versionName.length > 0 ? ch.versionName : ch.channel;
+    return '当前：' + ver + ' · 已就绪 ' + count.toString() + ' 个运行时（点击管理）';
   }
 
   private chooseVersion(versionId: string): void {
@@ -1378,11 +1477,20 @@ struct Launcher {
       return;
     }
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const target: LaunchTarget = resolveLaunchTarget(ctx);
+    const sts2Game: boolean = isSts2Instance(inst);
+    const preferredCh: string = this.effectiveChannelId(inst);
+    const target: LaunchTarget = resolveLaunchTarget(ctx, preferredCh);
     if (!target.ok) {
       this.endBusy();
       this.statusTip = target.message;
       this.getUIContext().getPromptAction().showToast({ message: target.message });
+      return;
+    }
+    const compat: RuntimeCompatibility = checkRuntimeCompatibility(sts2Game, this.findChannelById(target.channel));
+    if (compat.level === 'error') {
+      this.endBusy();
+      this.statusTip = compat.reason;
+      this.getUIContext().getPromptAction().showToast({ message: compat.reason });
       return;
     }
     const instanceRoot: string = instanceDir(inst.id);
@@ -1465,11 +1573,20 @@ struct Launcher {
       return;
     }
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    const target: LaunchTarget = resolveLaunchTarget(ctx);
+    const sts2Game: boolean = isSts2Instance(inst);
+    const preferredCh: string = this.effectiveChannelId(inst);
+    const target: LaunchTarget = resolveLaunchTarget(ctx, preferredCh);
     if (!target.ok) {
       this.endBusy();
       this.statusTip = target.message;
       this.getUIContext().getPromptAction().showToast({ message: target.message });
+      return;
+    }
+    const compat: RuntimeCompatibility = checkRuntimeCompatibility(sts2Game, this.findChannelById(target.channel));
+    if (compat.level === 'error') {
+      this.endBusy();
+      this.statusTip = compat.reason;
+      this.getUIContext().getPromptAction().showToast({ message: compat.reason });
       return;
     }
     touchInstance(inst.id);
@@ -1490,6 +1607,7 @@ struct Launcher {
           runtimeDir: target.runtimeDir,
           runtimeZipPath: '',
           clArgs: [],
+          extraArgs: sts2Game ? '' : 'generic-godot',
           mpHost: inst.mpHost.trim(),
           windowMode: inst.windowMode,
           resWidth: inst.resWidth,
@@ -1499,7 +1617,7 @@ struct Launcher {
         }
       });
       this.endBusy();
-      this.statusTip = '已启动杀戮尖塔 2';
+      this.statusTip = sts2Game ? '已启动杀戮尖塔 2' : ('已启动 ' + inst.name);
       this.refresh();
     } catch (e) {
       this.endBusy();
@@ -1545,6 +1663,7 @@ struct Launcher {
       this.baseMpHost = inst.mpHost;
     }
     this.editConsole = inst.consoleUnlocked === true;
+    this.editRuntimeChannel = inst.runtimeChannel ?? '';
   }
 
   // Assigning the array and the two counters in one place keeps the "Mod n / m"
@@ -1866,50 +1985,65 @@ struct Launcher {
       }
       .width('100%')
 
-      // 3.0 Single-HAP + ZIP CoreCLR Runtime (single crisp card row)
-      Row({ space: 8 }) {
-        Circle({ width: 7, height: 7 })
-          .fill(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
+      // All available ELF runtimes (click any card to switch active runtime for this instance)
+      Column({ space: 6 }) {
+        ForEach(this.channels, (c: RuntimeChannel) => {
+          Row({ space: 8 }) {
+            Circle({ width: 7, height: 7 })
+              .fill(c.installed ? this.theme.ok : this.theme.warn)
 
-        Column({ space: 2 }) {
-          Row({ space: 6 }) {
-            Text('CoreCLR 运行时（ZIP）')
-              .fontSize(12)
-              .fontColor(this.theme.fg)
-              .fontWeight(FontWeight.Medium)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-            Text(this.isCoreclrInstalled() ? '已安装' : '未安装')
-              .fontSize(10)
-              .fontColor(this.isCoreclrInstalled() ? this.theme.ok : this.theme.warn)
-              .backgroundColor(this.isCoreclrInstalled() ? this.theme.okSoft : this.theme.warnSoft)
-              .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-              .borderRadius(this.radius.chip)
+            Column({ space: 2 }) {
+              Row({ space: 6 }) {
+                Text(c.label)
+                  .fontSize(12)
+                  .fontColor(this.theme.fg)
+                  .fontWeight(FontWeight.Medium)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                if (this.effectiveChannelId() === c.channel) {
+                  Text('当前')
+                    .fontSize(10)
+                    .fontColor(this.theme.accentText)
+                    .backgroundColor(this.theme.accent)
+                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .borderRadius(this.radius.chip)
+                } else {
+                  Text(c.installed ? '切换' : '未装')
+                    .fontSize(10)
+                    .fontColor(c.installed ? this.theme.ok : this.theme.warn)
+                    .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
+                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .borderRadius(this.radius.chip)
+                }
+              }
+              .width('100%')
+
+              Text((c.versionName.length > 0 ? c.versionName : c.channel) +
+                (c.capabilities.dotnet ? ' · CoreCLR' : ' · 纯 GDScript'))
+                .fontSize(10)
+                .fontColor(this.theme.dim)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
           }
           .width('100%')
-
-          Text(this.coreclrRuntimeSubtitle())
-            .fontSize(10)
-            .fontColor(this.theme.dim)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+          .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+          .borderRadius(this.radius.item)
+          .backgroundColor(this.effectiveChannelId() === c.channel ? this.theme.accentSoft : this.theme.bgInput)
+          .border({
+            width: 1,
+            color: this.effectiveChannelId() === c.channel ? this.theme.accent : this.theme.border
+          })
+          .onClick(() => {
+            this.editRuntimeChannel = c.channel;
+            this.saveEdits('已切换运行时：' + c.channel);
+          })
+        }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' + this.effectiveChannelId())
       }
       .width('100%')
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      .borderRadius(this.radius.item)
-      .backgroundColor(this.isCoreclrInstalled() ? this.theme.bgCardAlt : this.theme.bgInput)
-      .border({
-        width: 1,
-        color: this.isCoreclrInstalled() ? this.theme.borderSoft : this.theme.border
-      })
-      .onClick(() => {
-        this.touchMascotIdle();
-        router.pushUrl({ url: 'pages/Runtime' });
-      })
     }
     .width('100%')
     .padding(10)
@@ -2761,6 +2895,9 @@ struct Launcher {
                     if (m.hasDll) {
                       this.m3Chip('DLL', this.theme.ok, this.theme.okSoft)
                     }
+                    if (this.modIncompatReason(m).length > 0) {
+                      this.m3Chip(this.modIncompatReason(m), this.theme.err, this.theme.errSoft)
+                    }
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
@@ -2866,7 +3003,8 @@ struct Launcher {
               .animation({ duration: this.animMs(150), curve: Curve.FastOutSlowIn })
             }, (m: ModEntry, idx: number) => idx.toString() + '_' + m.fileName + '_' +
               (m.enabled ? '1' : '0') + '_' + (m.hasManifest ? 'j' : 'n') + '_' +
-              m.version + '_' + m.bytes.toString() + '_' + this.modEntries.length.toString())
+              m.version + '_' + m.bytes.toString() + '_' + this.modEntries.length.toString() + '_' +
+              this.effectiveChannelId() + '_' + this.editVersionId)
           }
           .width('100%')
           .justifyContent(FlexAlign.Start)
@@ -2942,21 +3080,35 @@ struct Launcher {
       } else {
         Row({ space: 10 }) {
           Circle({ width: 8, height: 8 })
-            .fill(isVersionReady(this.editVersionId) ? this.theme.ok : this.theme.warn)
+            .fill(this.activeRuntimeCompat().level === 'error'
+              ? this.theme.err
+              : ((this.activeRuntimeCompat().level === 'warn' || this.enabledIncompatibleModsCount() > 0 || !isVersionReady(this.editVersionId))
+                ? this.theme.warn
+                : this.theme.ok))
 
           Column({ space: 2 }) {
-            Text(this.statusTip.length > 0
-              ? this.statusTip
-              : (!this.downloadPermGranted
-                ? '需要授予下载目录权限'
-                : (isVersionReady(this.editVersionId) ? '准备就绪' : '请导入或一键安装游戏包')))
+            Text(this.activeRuntimeCompat().level !== 'ok'
+              ? ('⚠ ' + this.activeRuntimeCompat().reason)
+              : (this.enabledIncompatibleModsCount() > 0
+                ? ('⚠ 有 ' + this.enabledIncompatibleModsCount().toString() + ' 个已启用 Mod 不适配当前游戏/运行时')
+                : (this.statusTip.length > 0
+                  ? this.statusTip
+                  : (!this.downloadPermGranted
+                    ? '需要授予下载目录权限'
+                    : (isVersionReady(this.editVersionId) ? '准备就绪' : '请导入或一键安装游戏包')))))
               .fontSize(12)
-              .fontColor(this.theme.fg)
+              .fontColor(this.activeRuntimeCompat().level === 'error'
+                ? this.theme.err
+                : ((this.activeRuntimeCompat().level === 'warn' || this.enabledIncompatibleModsCount() > 0)
+                  ? this.theme.warn
+                  : this.theme.fg))
               .fontWeight(FontWeight.Medium)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-            Text((this.isCoreclrInstalled() ? 'CoreCLR (ZIP)' : 'CoreCLR（未安装）') +
+            Text((this.activeRuntimeChannel()?.installed
+              ? (this.activeRuntimeChannel()!.label)
+              : (this.effectiveChannelId() + '（未安装）')) +
               ' · ' +
               (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '未选择游戏包') +
               ' · ' + this.windowModeLabel(this.editWindowMode) +

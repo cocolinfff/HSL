@@ -4,7 +4,8 @@ import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import { DownloadCancelToken } from '../common/Runtime';
 import {
-  RuntimeChannel, RuntimeImportResult, detectAll, importRuntimePackage, CORECLR_CHANNEL
+  RuntimeChannel, RuntimeImportResult, detectAll, importRuntimePackage,
+  deleteRuntimeChannel, CORECLR_CHANNEL
 } from '../common/Runtimes';
 import {
   storeInit, loadLauncherSettings, saveLauncherSettings, LauncherSettings
@@ -181,7 +182,7 @@ struct RuntimePage {
     }
 
     this.busy = true;
-    this.status = '正在解压并部署 CoreCLR 运行时…';
+    this.status = '正在解压并部署运行时…';
     const res: RuntimeImportResult = await importRuntimePackage(uri, name, (msg: string) => {
       this.status = msg;
     }, ctx);
@@ -189,9 +190,9 @@ struct RuntimePage {
     this.status = res.message;
     if (res.ok) {
       const s: LauncherSettings = loadLauncherSettings();
-      s.runtimeChannel = CORECLR_CHANNEL;
+      s.runtimeChannel = res.channel;
       saveLauncherSettings(s);
-      this.detail = '安装路径：' + res.runtimeDir + '\nCoreCLR 运行时已就绪，返回主界面即可直接启动游戏。';
+      this.detail = '通道：' + res.channel + '\n安装路径：' + res.runtimeDir + '\n运行时已就绪，可在主界面为实例切换使用。';
     } else {
       this.detail = '';
     }
@@ -232,20 +233,60 @@ struct RuntimePage {
               .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
               .padding({ left: 7, right: 7, top: 2, bottom: 2 })
               .borderRadius(this.radius.chip)
+              .layoutWeight(1)
+            if (c.installed) {
+              Button('删除', { type: ButtonType.Normal })
+                .height(24)
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontColor(this.theme.err)
+                .backgroundColor(this.theme.errSoft)
+                .padding({ left: 10, right: 10 })
+                .enabled(!this.busy && !this.checking && !this.updating)
+                .onClick(() => {
+                  const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+                  deleteRuntimeChannel(c.channel, ctx);
+                  AppStorage.setOrCreate<number>('hslStorageTick', Date.now());
+                  this.status = '已删除运行时：' + c.channel;
+                  this.getUIContext().getPromptAction().showToast({ message: this.status });
+                  this.refresh();
+                })
+            }
           }
+          .width('100%')
           Row({ space: 6 }) {
-            Text('支持全部原版与 C# DLL Mod / Harmony')
-              .fontSize(10)
-              .fontColor(this.theme.ok)
-              .backgroundColor(this.theme.okSoft)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .borderRadius(this.radius.chip)
-            Text('3.0 单包内置加载')
-              .fontSize(10)
-              .fontColor(this.theme.info)
-              .backgroundColor(this.theme.infoSoft)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .borderRadius(this.radius.chip)
+            if (c.capabilities.dotnet) {
+              Text('CoreCLR / C# DLL')
+                .fontSize(10)
+                .fontColor(this.theme.ok)
+                .backgroundColor(this.theme.okSoft)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .borderRadius(this.radius.chip)
+            }
+            if (c.capabilities.gdscript) {
+              Text('GDScript')
+                .fontSize(10)
+                .fontColor(this.theme.info)
+                .backgroundColor(this.theme.infoSoft)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .borderRadius(this.radius.chip)
+            }
+            if (c.capabilities.fmod || c.capabilities.spine) {
+              Text('FMOD / Spine')
+                .fontSize(10)
+                .fontColor(this.theme.ok)
+                .backgroundColor(this.theme.okSoft)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .borderRadius(this.radius.chip)
+            }
+            if (c.excludedGames.indexOf('sts2') >= 0 || !c.capabilities.dotnet) {
+              Text('不支持 STS2')
+                .fontSize(10)
+                .fontColor(this.theme.warn)
+                .backgroundColor(this.theme.warnSoft)
+                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                .borderRadius(this.radius.chip)
+            }
           }
           Text(c.detail).fontSize(11).fontColor(this.theme.dim)
         }
