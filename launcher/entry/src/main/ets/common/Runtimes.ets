@@ -14,6 +14,9 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { sandboxRoot, removeTree } from './Store';
 import { ProgressCallback } from './Theme';
 
+export type RuntimeKind = 'godot4' | 'godot3' | 'renpy' | 'rpgmaker' | 'custom';
+export type GameEngineKind = 'sts2' | 'godot4' | 'godot3' | 'renpy' | 'rpgmaker' | 'unknown';
+
 export interface RuntimeCapabilities {
   dotnet: boolean;
   gdscript: boolean;
@@ -21,6 +24,9 @@ export interface RuntimeCapabilities {
   spine: boolean;
   vulkan: boolean;
   opengl3: boolean;
+  gles2?: boolean;
+  python?: boolean;
+  webview?: boolean;
 }
 
 export interface RuntimeCompatibility {
@@ -42,6 +48,15 @@ export interface RuntimeChannel {
   capabilities: RuntimeCapabilities;
   supportedGames: string[];
   excludedGames: string[];
+  runtimeKind: RuntimeKind;
+  entryLib: string;
+  displayName?: string;
+  shortLabel?: string;
+  description?: string;
+  monoEnabled?: boolean;
+  supportedEngines?: string[];
+  engineMd5?: string;
+  version?: string;
 }
 
 export interface RuntimeImportResult {
@@ -82,17 +97,100 @@ export function zipRuntimeDir(ctx?: common.Context, channel: string = CORECLR_CH
   return zipRuntimeBaseDir(ctx) + '/' + ch;
 }
 
-// HSL 3.0 natively hosts .NET 9 CoreCLR, so C# DLL mods are always supported.
-export function channelSupportsDll(channel?: string): boolean {
+export function channelSupportsDll(channel?: string, rt?: RuntimeChannel): boolean {
+  if (rt !== undefined) {
+    return rt.capabilities.dotnet;
+  }
   return channel === undefined || channel.length === 0 || channel === CORECLR_CHANNEL;
 }
 
-export function channelLabel(channel?: string): string {
-  return 'CoreCLR 运行时（ZIP）';
+export function channelLabel(channel?: string, rt?: RuntimeChannel): string {
+  if (rt !== undefined && rt.displayName !== undefined && rt.displayName.trim().length > 0) {
+    return rt.displayName.trim();
+  }
+  const ch: string = (channel !== undefined && channel.trim().length > 0
+    ? channel
+    : (rt !== undefined ? rt.channel : '')).trim().toLowerCase();
+  if (ch.length === 0 || ch === CORECLR_CHANNEL) {
+    return 'CoreCLR 运行时（ZIP）';
+  }
+  if (ch === UNIVERSAL_CHANNEL) {
+    return '通用 Godot 4.5 运行时';
+  }
+  if (ch === 'godot3') {
+    return 'Godot 3 运行时';
+  }
+  if (ch === 'renpy') {
+    return 'Ren\'Py 运行时';
+  }
+  if (ch === 'rpgmaker') {
+    return 'RPG Maker 运行时';
+  }
+  if (rt !== undefined && rt.label.trim().length > 0) {
+    return rt.label.trim();
+  }
+  const rawName: string = channel !== undefined && channel.trim().length > 0 ? channel.trim() : ch;
+  return '自定义运行时 · ' + rawName;
 }
 
-export function channelShortLabel(channel?: string): string {
-  return 'CoreCLR (ZIP)';
+export function channelShortLabel(channel?: string, rt?: RuntimeChannel): string {
+  if (rt !== undefined && rt.shortLabel !== undefined && rt.shortLabel.trim().length > 0) {
+    return rt.shortLabel.trim();
+  }
+  if (rt !== undefined && rt.displayName !== undefined && rt.displayName.trim().length > 0) {
+    return rt.displayName.trim();
+  }
+  const ch: string = (channel !== undefined && channel.trim().length > 0
+    ? channel
+    : (rt !== undefined ? rt.channel : '')).trim().toLowerCase();
+  if (ch.length === 0 || ch === CORECLR_CHANNEL) {
+    return 'CoreCLR';
+  }
+  if (ch === UNIVERSAL_CHANNEL) {
+    return 'Godot 4.5';
+  }
+  if (ch === 'godot3') {
+    return 'Godot 3';
+  }
+  if (ch === 'renpy') {
+    return 'Ren\'Py';
+  }
+  if (ch === 'rpgmaker') {
+    return 'RPG Maker';
+  }
+  return channel !== undefined && channel.trim().length > 0 ? channel.trim() : '自定义';
+}
+
+const DEFAULT_ENTRY_LIB: string = 'libs/libgodot.so';
+
+const STAGED_DOWNLOAD_ROOTS: string[] = [
+  '/storage/Users/currentUser/Download/HSL',
+  '/storage/media/100/local/files/Docs/Download/HSL'
+];
+
+function normalizeEntryLib(raw: string): string {
+  let clean: string = raw.trim().replace(/\\/g, '/');
+  while (clean.startsWith('./')) {
+    clean = clean.substring(2);
+  }
+  while (clean.startsWith('/')) {
+    clean = clean.substring(1);
+  }
+  return clean.length > 0 ? clean : DEFAULT_ENTRY_LIB;
+}
+
+function readEntryLib(dir: string): string {
+  const raw: string = readText(dir + '/runtime_manifest.json');
+  if (raw.length > 0) {
+    try {
+      const doc = JSON.parse(raw) as Record<string, Object>;
+      if (typeof doc['entryLib'] === 'string' && (doc['entryLib'] as string).trim().length > 0) {
+        return normalizeEntryLib(doc['entryLib'] as string);
+      }
+    } catch (e) {
+    }
+  }
+  return DEFAULT_ENTRY_LIB;
 }
 
 function fileExists(path: string): boolean {
@@ -121,21 +219,42 @@ function isDirPath(path: string): boolean {
 }
 
 /**
- * Returns true if the 3.0 CoreCLR ZIP runtime at `<filesDir>/runtimes/coreclr`
- * has `libs/libgodot.so`, `managed/sts2.dll`, and `.ready` or `runtime_manifest.json`.
+ * Returns true if the ZIP runtime at `<filesDir>/runtimes/<channel>` has its
+ * manifest-declared `entryLib` (default `libs/libgodot.so`) and `.ready` or
+ * `runtime_manifest.json`.
  */
 export function isZipRuntimeReady(ctx?: common.Context, channel: string = CORECLR_CHANNEL): boolean {
   const dir: string = zipRuntimeDir(ctx, channel);
-  if (fileSize(dir + '/libs/libgodot.so') <= 0) {
+  const entryLib: string = readEntryLib(dir);
+  if (fileSize(dir + '/' + entryLib) <= 0) {
     return false;
   }
   return fileExists(dir + '/.ready') || fileExists(dir + '/runtime_manifest.json');
 }
 
+function parseTimestampValue(v: Object | undefined): number {
+  if (typeof v === 'number') {
+    const n: number = v as number;
+    if (n > 0) {
+      return n < 10000000000 ? Math.round(n * 1000) : Math.round(n);
+    }
+  } else if (typeof v === 'string') {
+    const s: string = (v as string).trim();
+    if (s.length > 0) {
+      const parsed: number = Date.parse(s);
+      if (!isNaN(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return 0;
+}
+
 export function readZipRuntimeInfo(ctx?: common.Context, channel: string = CORECLR_CHANNEL): ZipRuntimeReadyRecord {
-  const dir: string = zipRuntimeDir(ctx, channel);
+  const ch: string = channel.length > 0 ? channel : CORECLR_CHANNEL;
+  const dir: string = zipRuntimeDir(ctx, ch);
   const out: ZipRuntimeReadyRecord = {
-    channel: CORECLR_CHANNEL,
+    channel: ch,
     version: '',
     sha256: '',
     installedAt: 0
@@ -157,23 +276,30 @@ export function readZipRuntimeInfo(ctx?: common.Context, channel: string = COREC
       out.version = readyRaw.trim();
     }
   }
-  if (out.version.length === 0) {
-    const manifestRaw: string = readText(dir + '/runtime_manifest.json');
-    if (manifestRaw.length > 0) {
-      try {
-        const doc = JSON.parse(manifestRaw) as Record<string, Object>;
+  const manifestRaw: string = readText(dir + '/runtime_manifest.json');
+  if (manifestRaw.length > 0) {
+    try {
+      const doc = JSON.parse(manifestRaw) as Record<string, Object>;
+      if (out.version.length === 0) {
         if (typeof doc['version'] === 'string') {
           out.version = doc['version'] as string;
         } else if (typeof doc['versionName'] === 'string') {
           out.version = doc['versionName'] as string;
         }
-      } catch (e) {
       }
+      if (out.installedAt <= 0) {
+        const builtTs: number = parseTimestampValue(doc['builtAt'] ?? doc['created']);
+        if (builtTs > 0) {
+          out.installedAt = builtTs;
+        }
+      }
+    } catch (e) {
     }
   }
   if (out.installedAt <= 0) {
     try {
-      const st = fs.statSync(dir + '/libs/libgodot.so');
+      const entryLib: string = readEntryLib(dir);
+      const st = fs.statSync(dir + '/' + entryLib);
       if (st.mtime > 0) {
         out.installedAt = Math.round(st.mtime * 1000);
       }
@@ -184,13 +310,86 @@ export function readZipRuntimeInfo(ctx?: common.Context, channel: string = COREC
 }
 
 interface RuntimeMetaParsed {
+  runtimeKind: RuntimeKind;
+  entryLib: string;
+  displayName?: string;
+  shortLabel?: string;
+  description?: string;
+  monoEnabled?: boolean;
+  supportedEngines?: string[];
+  engineMd5?: string;
+  version?: string;
+  builtAt?: number;
   capabilities: RuntimeCapabilities;
   supportedGames: string[];
   excludedGames: string[];
 }
 
+function normalizeRuntimeKind(raw: string, channel: string): RuntimeKind {
+  const lower: string = raw.trim().toLowerCase();
+  if (lower === 'godot4' || lower === 'godot3' || lower === 'renpy' ||
+    lower === 'rpgmaker' || lower === 'custom') {
+    return lower as RuntimeKind;
+  }
+  const chLower: string = channel.trim().toLowerCase();
+  if (chLower === 'godot3') {
+    return 'godot3';
+  }
+  if (chLower === 'renpy') {
+    return 'renpy';
+  }
+  if (chLower === 'rpgmaker') {
+    return 'rpgmaker';
+  }
+  return 'godot4';
+}
+
 function defaultCapabilitiesFor(dir: string, channel: string): RuntimeCapabilities {
-  const hasSts2: boolean = fileExists(dir + '/managed/sts2.dll') || channel === CORECLR_CHANNEL;
+  const chLower: string = channel.trim().toLowerCase();
+  if (chLower === UNIVERSAL_CHANNEL) {
+    return {
+      dotnet: false,
+      gdscript: true,
+      fmod: false,
+      spine: false,
+      vulkan: true,
+      opengl3: false
+    };
+  }
+  if (chLower === 'godot3') {
+    return {
+      dotnet: false,
+      gdscript: true,
+      fmod: false,
+      spine: false,
+      vulkan: false,
+      opengl3: true,
+      gles2: true
+    };
+  }
+  if (chLower === 'renpy') {
+    return {
+      dotnet: false,
+      gdscript: false,
+      fmod: false,
+      spine: false,
+      vulkan: false,
+      opengl3: true,
+      python: true
+    };
+  }
+  if (chLower === 'rpgmaker') {
+    return {
+      dotnet: false,
+      gdscript: false,
+      fmod: false,
+      spine: false,
+      vulkan: false,
+      opengl3: false,
+      webview: true
+    };
+  }
+  const hasSts2: boolean = fileExists(dir + '/managed/sts2.dll') || chLower === CORECLR_CHANNEL;
   return {
     dotnet: hasSts2,
     gdscript: true,
@@ -201,22 +400,79 @@ function defaultCapabilitiesFor(dir: string, channel: string): RuntimeCapabiliti
   };
 }
 
+function readStringArrayLower(val: Object | undefined): string[] | undefined {
+  if (!Array.isArray(val)) {
+    return undefined;
+  }
+  const arr = val as Object[];
+  const out: string[] = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (typeof arr[i] === 'string') {
+      const s: string = (arr[i] as string).trim().toLowerCase();
+      if (s.length > 0) {
+        out.push(s);
+      }
+    }
+  }
+  return out;
+}
+
 function readRuntimeMeta(dir: string, channel: string): RuntimeMetaParsed {
   const caps: RuntimeCapabilities = defaultCapabilitiesFor(dir, channel);
   let supported: string[] = ['*'];
-  let excluded: string[] = [];
-  if (channel === UNIVERSAL_CHANNEL) {
-    caps.dotnet = false;
-    caps.fmod = false;
-    caps.spine = false;
-    excluded = ['sts2'];
-  }
+  let excluded: string[] = channel.trim().toLowerCase() === UNIVERSAL_CHANNEL ? ['sts2'] : [];
+  let runtimeKind: RuntimeKind = normalizeRuntimeKind('', channel);
+  let entryLib: string = DEFAULT_ENTRY_LIB;
+  let displayName: string | undefined = undefined;
+  let shortLabel: string | undefined = undefined;
+  let description: string | undefined = undefined;
+  let monoEnabled: boolean | undefined = undefined;
+  let supportedEngines: string[] | undefined = undefined;
+  let engineMd5: string | undefined = undefined;
+  let version: string | undefined = undefined;
+  let builtAt: number | undefined = undefined;
+
   const raw: string = readText(dir + '/runtime_manifest.json');
   if (raw.length > 0) {
     try {
       const doc = JSON.parse(raw) as Record<string, Object>;
+      if (typeof doc['runtimeKind'] === 'string') {
+        runtimeKind = normalizeRuntimeKind(doc['runtimeKind'] as string, channel);
+      } else if (typeof doc['runtime_kind'] === 'string') {
+        runtimeKind = normalizeRuntimeKind(doc['runtime_kind'] as string, channel);
+      }
+      if (typeof doc['entryLib'] === 'string' && (doc['entryLib'] as string).trim().length > 0) {
+        entryLib = normalizeEntryLib(doc['entryLib'] as string);
+      }
+      if (typeof doc['displayName'] === 'string' && (doc['displayName'] as string).trim().length > 0) {
+        displayName = (doc['displayName'] as string).trim();
+      }
+      if (typeof doc['shortLabel'] === 'string' && (doc['shortLabel'] as string).trim().length > 0) {
+        shortLabel = (doc['shortLabel'] as string).trim();
+      }
+      if (typeof doc['description'] === 'string' && (doc['description'] as string).trim().length > 0) {
+        description = (doc['description'] as string).trim();
+      }
       if (typeof doc['monoEnabled'] === 'boolean') {
-        caps.dotnet = doc['monoEnabled'] as boolean;
+        monoEnabled = doc['monoEnabled'] as boolean;
+        caps.dotnet = monoEnabled;
+      }
+      if (typeof doc['version'] === 'string' && (doc['version'] as string).trim().length > 0) {
+        version = (doc['version'] as string).trim();
+      } else if (typeof doc['versionName'] === 'string' && (doc['versionName'] as string).trim().length > 0) {
+        version = (doc['versionName'] as string).trim();
+      }
+      if (typeof doc['engineMd5Stripped'] === 'string' && (doc['engineMd5Stripped'] as string).trim().length > 0) {
+        engineMd5 = (doc['engineMd5Stripped'] as string).trim();
+      } else if (typeof doc['engine_md5_stripped'] === 'string' &&
+        (doc['engine_md5_stripped'] as string).trim().length > 0) {
+        engineMd5 = (doc['engine_md5_stripped'] as string).trim();
+      } else if (typeof doc['engineMd5'] === 'string' && (doc['engineMd5'] as string).trim().length > 0) {
+        engineMd5 = (doc['engineMd5'] as string).trim();
+      }
+      const parsedBuiltAt: number = parseTimestampValue(doc['builtAt'] ?? doc['created']);
+      if (parsedBuiltAt > 0) {
+        builtAt = parsedBuiltAt;
       }
       const cObj = doc['capabilities'] as Record<string, Object> | undefined;
       if (cObj !== undefined && typeof cObj === 'object') {
@@ -226,67 +482,193 @@ function readRuntimeMeta(dir: string, channel: string): RuntimeMetaParsed {
         if (typeof cObj['spine'] === 'boolean') caps.spine = cObj['spine'] as boolean;
         if (typeof cObj['vulkan'] === 'boolean') caps.vulkan = cObj['vulkan'] as boolean;
         if (typeof cObj['opengl3'] === 'boolean') caps.opengl3 = cObj['opengl3'] as boolean;
+        if (typeof cObj['gles2'] === 'boolean') caps.gles2 = cObj['gles2'] as boolean;
+        if (typeof cObj['python'] === 'boolean') caps.python = cObj['python'] as boolean;
+        if (typeof cObj['webview'] === 'boolean') caps.webview = cObj['webview'] as boolean;
       }
-      if (Array.isArray(doc['supportedGames'])) {
-        const arr = doc['supportedGames'] as Object[];
-        const out: string[] = [];
-        for (let i = 0; i < arr.length; i++) {
-          if (typeof arr[i] === 'string') out.push((arr[i] as string).toLowerCase());
-        }
-        if (out.length > 0) supported = out;
+      const parsedSupported: string[] | undefined = readStringArrayLower(doc['supportedGames']);
+      if (parsedSupported !== undefined && parsedSupported.length > 0) {
+        supported = parsedSupported;
       }
-      if (Array.isArray(doc['excludedGames'])) {
-        const arr = doc['excludedGames'] as Object[];
-        const out: string[] = [];
-        for (let i = 0; i < arr.length; i++) {
-          if (typeof arr[i] === 'string') out.push((arr[i] as string).toLowerCase());
-        }
-        excluded = out;
+      const parsedExcluded: string[] | undefined = readStringArrayLower(doc['excludedGames']);
+      if (parsedExcluded !== undefined) {
+        excluded = parsedExcluded;
+      }
+      const parsedEngines: string[] | undefined = readStringArrayLower(doc['supportedEngines']);
+      if (parsedEngines !== undefined && parsedEngines.length > 0) {
+        supportedEngines = parsedEngines;
       }
     } catch (e) {
     }
   }
-  return { capabilities: caps, supportedGames: supported, excludedGames: excluded };
+  return {
+    runtimeKind: runtimeKind,
+    entryLib: entryLib,
+    displayName: displayName,
+    shortLabel: shortLabel,
+    description: description,
+    monoEnabled: monoEnabled,
+    supportedEngines: supportedEngines,
+    engineMd5: engineMd5,
+    version: version,
+    builtAt: builtAt,
+    capabilities: caps,
+    supportedGames: supported,
+    excludedGames: excluded
+  };
 }
 
-export function checkRuntimeCompatibility(isSts2: boolean, ch: RuntimeChannel | undefined): RuntimeCompatibility {
-  if (ch === undefined || !ch.installed) {
-    return { ok: false, level: 'error', reason: '所选运行时未安装，请先导入或安装运行时 ZIP' };
+export function checkRuntimeCompatibility(
+  rt: RuntimeChannel | undefined,
+  gameKind: GameEngineKind
+): RuntimeCompatibility {
+  if (rt === undefined || !rt.installed) {
+    return { ok: false, level: 'error', reason: '运行时未安装，请先导入或安装运行时 ZIP' };
   }
-  if (isSts2) {
-    if (ch.excludedGames.indexOf('sts2') >= 0 || !ch.capabilities.dotnet) {
+  if (gameKind === 'sts2') {
+    if (rt.excludedGames.indexOf('sts2') >= 0 || !rt.capabilities.dotnet) {
       return {
         ok: false,
         level: 'error',
-        reason: '当前运行时（' + ch.label + '）不支持《杀戮尖塔 2》（缺少 .NET CoreCLR / FMOD / Spine），无法运行该游戏'
+        reason: '此游戏需要 .NET (CoreCLR) 运行时，当前运行时不支持 STS2 / C#'
       };
     }
-    if (ch.supportedGames.indexOf('*') < 0 && ch.supportedGames.indexOf('sts2') < 0) {
+    if (rt.supportedGames.indexOf('*') < 0 && rt.supportedGames.indexOf('sts2') < 0) {
       return {
         ok: false,
         level: 'error',
-        reason: '运行时配置未声明支持《杀戮尖塔 2》'
+        reason: '运行时配置未声明支持 STS2'
       };
     }
     return { ok: true, level: 'ok', reason: '' };
   }
-  if (!ch.capabilities.gdscript) {
-    return { ok: false, level: 'error', reason: '当前运行时不支持 GDScript' };
+  if (gameKind === 'godot3') {
+    const supportsG3: boolean = rt.runtimeKind === 'godot3' ||
+      (rt.supportedEngines !== undefined && rt.supportedEngines.indexOf('godot3') >= 0);
+    if (!supportsG3) {
+      return {
+        ok: false,
+        level: 'error',
+        reason: 'Godot 3 游戏需要 Godot 3 运行时，当前为 ' + channelShortLabel(rt.channel, rt)
+      };
+    }
+    return { ok: true, level: 'ok', reason: '' };
   }
-  if (ch.supportedGames.indexOf('*') < 0 && ch.supportedGames.indexOf('sts2') >= 0) {
-    return {
-      ok: true,
-      level: 'warn',
-      reason: '该运行时仅声明支持 STS2，运行通用 Godot 游戏可能存在兼容风险'
-    };
+  if (gameKind === 'renpy') {
+    const supportsRenpy: boolean = rt.runtimeKind === 'renpy' ||
+      (rt.supportedEngines !== undefined && rt.supportedEngines.indexOf('renpy') >= 0);
+    if (!supportsRenpy) {
+      return {
+        ok: false,
+        level: 'error',
+        reason: 'Ren\'Py 游戏需要 Ren\'Py 运行时'
+      };
+    }
+    return { ok: true, level: 'ok', reason: '' };
+  }
+  if (gameKind === 'rpgmaker') {
+    const supportsRpgMaker: boolean = rt.runtimeKind === 'rpgmaker' ||
+      (rt.supportedEngines !== undefined && rt.supportedEngines.indexOf('rpgmaker') >= 0);
+    if (!supportsRpgMaker) {
+      return {
+        ok: false,
+        level: 'error',
+        reason: 'RPG Maker 游戏需要 RPG Maker 运行时'
+      };
+    }
+    return { ok: true, level: 'ok', reason: '' };
+  }
+  if (gameKind === 'godot4') {
+    const supportsG4: boolean = rt.runtimeKind === 'godot4' ||
+      (rt.supportedEngines !== undefined && rt.supportedEngines.indexOf('godot4') >= 0);
+    if (!supportsG4) {
+      return {
+        ok: false,
+        level: 'error',
+        reason: 'Godot 4 游戏需要 Godot 4 运行时'
+      };
+    }
+    if (!rt.capabilities.gdscript) {
+      return { ok: false, level: 'error', reason: '当前运行时不支持 GDScript' };
+    }
+    return { ok: true, level: 'ok', reason: '' };
   }
   return { ok: true, level: 'ok', reason: '' };
 }
 
-function stagedZipExists(channel: string): boolean {
-  const p1: string = '/storage/Users/currentUser/Download/HSL/' + channel + '/hsl-runtime-' + channel + '.zip';
-  const p2: string = '/storage/media/100/local/files/Docs/Download/HSL/' + channel + '/hsl-runtime-' + channel + '.zip';
-  return fileSize(p1) > 0 || fileSize(p2) > 0;
+export function findBestCompatibleRuntime(
+  channels: RuntimeChannel[],
+  gameKind: GameEngineKind
+): RuntimeChannel | null {
+  const compatible: RuntimeChannel[] = [];
+  for (let i = 0; i < channels.length; i++) {
+    const c: RuntimeChannel = channels[i];
+    if (!c.installed) {
+      continue;
+    }
+    const compat: RuntimeCompatibility = checkRuntimeCompatibility(c, gameKind);
+    if (compat.level !== 'error') {
+      compatible.push(c);
+    }
+  }
+  if (compatible.length === 0) {
+    return null;
+  }
+  if (gameKind === 'godot4') {
+    for (let i = 0; i < compatible.length; i++) {
+      if (compatible[i].channel === UNIVERSAL_CHANNEL) {
+        return compatible[i];
+      }
+    }
+    for (let i = 0; i < compatible.length; i++) {
+      if (compatible[i].channel !== CORECLR_CHANNEL && compatible[i].runtimeKind === 'godot4') {
+        return compatible[i];
+      }
+    }
+    for (let i = 0; i < compatible.length; i++) {
+      if (compatible[i].channel === CORECLR_CHANNEL) {
+        return compatible[i];
+      }
+    }
+  } else if (gameKind === 'sts2') {
+    for (let i = 0; i < compatible.length; i++) {
+      if (compatible[i].channel === CORECLR_CHANNEL) {
+        return compatible[i];
+      }
+    }
+  } else if (gameKind !== 'unknown') {
+    for (let i = 0; i < compatible.length; i++) {
+      if (compatible[i].runtimeKind === gameKind) {
+        return compatible[i];
+      }
+    }
+  }
+  return compatible[0];
+}
+
+export function findStagedZipForChannel(ctx: common.Context | undefined, channel: string): string {
+  const ch: string = channel.trim();
+  if (ch.length === 0) {
+    return '';
+  }
+  const fileName: string = 'hsl-runtime-' + ch + '.zip';
+  for (let i = 0; i < STAGED_DOWNLOAD_ROOTS.length; i++) {
+    const candidate: string = STAGED_DOWNLOAD_ROOTS[i] + '/' + ch + '/' + fileName;
+    if (fileSize(candidate) > 0) {
+      return candidate;
+    }
+  }
+  if (ctx !== undefined) {
+    const sandboxCandidate: string = zipRuntimeBaseDir(ctx) + '/staged/' + fileName;
+    if (fileSize(sandboxCandidate) > 0) {
+      return sandboxCandidate;
+    }
+  }
+  return '';
+}
+
+function stagedZipExists(channel: string, ctx?: common.Context): boolean {
+  return findStagedZipForChannel(ctx, channel).length > 0;
 }
 
 export function detectCoreclrRuntime(ctx?: common.Context): RuntimeChannel {
@@ -296,49 +678,77 @@ export function detectCoreclrRuntime(ctx?: common.Context): RuntimeChannel {
     ? readZipRuntimeInfo(ctx, CORECLR_CHANNEL)
     : { channel: CORECLR_CHANNEL, version: '', sha256: '', installedAt: 0 };
   const meta: RuntimeMetaParsed = readRuntimeMeta(dir, CORECLR_CHANNEL);
+  const resolvedVersion: string = ready
+    ? (info.version.length > 0 ? info.version : (meta.version ?? '3.0-zip'))
+    : '';
   return {
     channel: CORECLR_CHANNEL,
-    label: 'CoreCLR 运行时（ZIP）',
-    detail: '内置加载 .NET 9 CoreCLR，支持全部原版与 C# DLL Mod（Harmony / BaseLib / RitsuLib）',
+    label: meta.displayName ?? 'CoreCLR 运行时（ZIP）',
+    detail: meta.description ??
+      '内置加载 .NET 9 CoreCLR，支持全部原版与 C# DLL Mod（Harmony / BaseLib / RitsuLib）',
     installed: ready,
     isZipRuntime: true,
     runtimeDir: dir,
-    versionName: ready ? (info.version.length > 0 ? info.version : '3.0-zip') : '',
-    installedAt: info.installedAt,
+    versionName: resolvedVersion,
+    installedAt: info.installedAt > 0 ? info.installedAt : (meta.builtAt ?? 0),
     sha256: info.sha256,
     capabilities: meta.capabilities,
     supportedGames: meta.supportedGames,
-    excludedGames: meta.excludedGames
+    excludedGames: meta.excludedGames,
+    runtimeKind: meta.runtimeKind,
+    entryLib: meta.entryLib,
+    displayName: meta.displayName,
+    shortLabel: meta.shortLabel,
+    description: meta.description,
+    monoEnabled: meta.monoEnabled,
+    supportedEngines: meta.supportedEngines,
+    engineMd5: meta.engineMd5,
+    version: meta.version
   };
 }
 
 export function detectGenericRuntime(channel: string, ctx?: common.Context): RuntimeChannel {
   const ch: string = channel.length > 0 ? channel : CORECLR_CHANNEL;
+  if (ch === CORECLR_CHANNEL) {
+    return detectCoreclrRuntime(ctx);
+  }
   const dir: string = zipRuntimeDir(ctx, ch);
   const unpacked: boolean = isZipRuntimeReady(ctx, ch);
-  const staged: boolean = !unpacked && stagedZipExists(ch);
+  const staged: boolean = !unpacked && stagedZipExists(ch, ctx);
   const ready: boolean = unpacked || staged;
   const info: ZipRuntimeReadyRecord = unpacked
     ? readZipRuntimeInfo(ctx, ch)
     : { channel: ch, version: staged ? (ch + '-zip') : '', sha256: '', installedAt: 0 };
   const meta: RuntimeMetaParsed = readRuntimeMeta(dir, ch);
+  const fallbackLabel: string = channelLabel(ch);
+  const fallbackDetail: string = unpacked
+    ? ('已导入的 ELF 兼容运行时（' + dir + '）')
+    : ('已检测到待解包运行时包 hsl-runtime-' + ch + '.zip（启动时自动解包）');
+  const resolvedVersion: string = ready
+    ? (info.version.length > 0 ? info.version : (meta.version ?? ch))
+    : '';
   return {
     channel: ch,
-    label: ch === CORECLR_CHANNEL ? 'CoreCLR 运行时（ZIP）' : ('Godot 运行时 · ' + ch),
-    detail: ch === CORECLR_CHANNEL
-      ? '内置加载 .NET 9 CoreCLR，支持全部原版与 C# DLL Mod（Harmony / BaseLib / RitsuLib）'
-      : (unpacked
-        ? ('已导入的 ELF 兼容 Godot 运行时（' + dir + '）')
-        : ('已检测到待解包运行时包 hsl-runtime-' + ch + '.zip（启动时自动解包）')),
+    label: meta.displayName ?? fallbackLabel,
+    detail: meta.description ?? fallbackDetail,
     installed: ready,
     isZipRuntime: true,
     runtimeDir: dir,
-    versionName: ready ? (info.version.length > 0 ? info.version : ch) : '',
-    installedAt: info.installedAt,
+    versionName: resolvedVersion,
+    installedAt: info.installedAt > 0 ? info.installedAt : (meta.builtAt ?? 0),
     sha256: info.sha256,
     capabilities: meta.capabilities,
     supportedGames: meta.supportedGames,
-    excludedGames: meta.excludedGames
+    excludedGames: meta.excludedGames,
+    runtimeKind: meta.runtimeKind,
+    entryLib: meta.entryLib,
+    displayName: meta.displayName,
+    shortLabel: meta.shortLabel,
+    description: meta.description,
+    monoEnabled: meta.monoEnabled,
+    supportedEngines: meta.supportedEngines,
+    engineMd5: meta.engineMd5,
+    version: meta.version
   };
 }
 
@@ -358,19 +768,15 @@ export function listInstalledChannels(ctx?: common.Context): string[] {
     }
   } catch (e) {
   }
-  const downloadRoots: string[] = [
-    '/storage/Users/currentUser/Download/HSL',
-    '/storage/media/100/local/files/Docs/Download/HSL'
-  ];
-  for (let r = 0; r < downloadRoots.length; r++) {
+  for (let r = 0; r < STAGED_DOWNLOAD_ROOTS.length; r++) {
     try {
-      const subs: string[] = fs.listFileSync(downloadRoots[r]);
+      const subs: string[] = fs.listFileSync(STAGED_DOWNLOAD_ROOTS[r]);
       for (let i = 0; i < subs.length; i++) {
         const ch: string = subs[i];
         if (ch.startsWith('.') || out.indexOf(ch) >= 0) {
           continue;
         }
-        if (fileSize(downloadRoots[r] + '/' + ch + '/hsl-runtime-' + ch + '.zip') > 0) {
+        if (findStagedZipForChannel(ctx, ch).length > 0) {
           out.push(ch);
         }
       }
@@ -380,22 +786,31 @@ export function listInstalledChannels(ctx?: common.Context): string[] {
   return out;
 }
 
-export function deleteRuntimeChannel(channel: string, ctx?: common.Context): boolean {
+export function deleteRuntimeChannel(
+  ctx: common.Context | undefined,
+  channel: string,
+  removeStagedZip: boolean = false
+): boolean {
   const ch: string = channel.trim();
   if (ch.length === 0) {
     return false;
   }
   const dir: string = zipRuntimeDir(ctx, ch);
   removeTree(dir);
-  removeTree(dir + '.ready');
-  removeTree(dir + '.unpack');
-  const p1: string = '/storage/Users/currentUser/Download/HSL/' + ch + '/hsl-runtime-' + ch + '.zip';
-  const p2: string = '/storage/media/100/local/files/Docs/Download/HSL/' + ch + '/hsl-runtime-' + ch + '.zip';
-  if (fileExists(p1)) {
-    removeTree(p1);
-  }
-  if (fileExists(p2)) {
-    removeTree(p2);
+  if (removeStagedZip) {
+    const fileName: string = 'hsl-runtime-' + ch + '.zip';
+    for (let i = 0; i < STAGED_DOWNLOAD_ROOTS.length; i++) {
+      const p: string = STAGED_DOWNLOAD_ROOTS[i] + '/' + ch + '/' + fileName;
+      if (fileExists(p)) {
+        removeTree(p);
+      }
+    }
+    if (ctx !== undefined) {
+      const sandboxStaged: string = zipRuntimeBaseDir(ctx) + '/staged/' + fileName;
+      if (fileExists(sandboxStaged)) {
+        removeTree(sandboxStaged);
+      }
+    }
   }
   return true;
 }
@@ -417,7 +832,7 @@ export function detectAll(ctx?: common.Context): RuntimeChannel[] {
  */
 export function resolveLaunchTarget(ctx: common.UIAbilityContext, preferredChannel: string = CORECLR_CHANNEL): LaunchTarget {
   const pref: string = preferredChannel.trim();
-  if (pref.length > 0 && (isZipRuntimeReady(ctx, pref) || stagedZipExists(pref))) {
+  if (pref.length > 0 && (isZipRuntimeReady(ctx, pref) || stagedZipExists(pref, ctx))) {
     return {
       ok: true,
       bundleName: ctx.applicationInfo.name,
@@ -441,21 +856,9 @@ export function resolveLaunchTarget(ctx: common.UIAbilityContext, preferredChann
         };
       }
     }
-    const uZip1: string = '/storage/Users/currentUser/Download/HSL/universal/hsl-runtime-universal.zip';
-    const uZip2: string = '/storage/media/100/local/files/Docs/Download/HSL/universal/hsl-runtime-universal.zip';
-    if (fileExists(uZip1) || fileExists(uZip2)) {
-      return {
-        ok: true,
-        bundleName: ctx.applicationInfo.name,
-        abilityName: 'GameAbility',
-        runtimeDir: zipRuntimeDir(ctx, UNIVERSAL_CHANNEL),
-        channel: UNIVERSAL_CHANNEL,
-        message: ''
-      };
-    }
   }
   const dir: string = zipRuntimeDir(ctx, CORECLR_CHANNEL);
-  if (isZipRuntimeReady(ctx, CORECLR_CHANNEL)) {
+  if (isZipRuntimeReady(ctx, CORECLR_CHANNEL) || stagedZipExists(CORECLR_CHANNEL, ctx)) {
     return {
       ok: true,
       bundleName: ctx.applicationInfo.name,
@@ -471,7 +874,7 @@ export function resolveLaunchTarget(ctx: common.UIAbilityContext, preferredChann
     abilityName: '',
     runtimeDir: pref.length > 0 ? zipRuntimeDir(ctx, pref) : dir,
     channel: pref.length > 0 ? pref : CORECLR_CHANNEL,
-    message: '尚未安装可用运行时，请导入运行时 .zip（含 libs/libgodot.so）'
+    message: '尚未安装可用运行时，请导入运行时 .zip（含 runtime_manifest.json / entryLib）'
   };
 }
 
@@ -588,15 +991,19 @@ async function computeFileSha256(path: string): Promise<string> {
 }
 
 function locateZipRuntimeRoot(extractedDir: string): string {
-  if (fileSize(extractedDir + '/libs/libgodot.so') > 0) {
+  const topEntry: string = readEntryLib(extractedDir);
+  if (fileSize(extractedDir + '/' + topEntry) > 0) {
     return extractedDir;
   }
   try {
     const names: string[] = fs.listFileSync(extractedDir);
     for (let i = 0; i < names.length; i++) {
       const sub: string = extractedDir + '/' + names[i];
-      if (isDirPath(sub) && fileSize(sub + '/libs/libgodot.so') > 0) {
-        return sub;
+      if (isDirPath(sub)) {
+        const subEntry: string = readEntryLib(sub);
+        if (fileSize(sub + '/' + subEntry) > 0) {
+          return sub;
+        }
       }
     }
   } catch (e) {
@@ -652,15 +1059,18 @@ function installExtractedRuntimeTree(
   onProgress?: ProgressCallback,
   fallbackChannel?: string
 ): RuntimeImportResult {
-  if (fileSize(payloadRoot + '/libs/libgodot.so') <= 0) {
+  const entryLib: string = readEntryLib(payloadRoot);
+  if (fileSize(payloadRoot + '/' + entryLib) <= 0) {
     return {
       ok: false, channel: CORECLR_CHANNEL, versionName: '',
       installed: false, runtimeDir: '',
-      message: '运行时包缺少 libs/libgodot.so'
+      message: '运行时包缺少 ' + entryLib
     };
   }
 
   const ch: string = readManifestChannel(payloadRoot, fallbackChannel);
+  const meta: RuntimeMetaParsed = readRuntimeMeta(payloadRoot, ch);
+  const label: string = meta.displayName ?? channelShortLabel(ch);
   const version: string = readManifestVersion(payloadRoot);
   const baseRoot: string = zipRuntimeBaseDir(ctx);
   ensureDir(baseRoot);
@@ -668,7 +1078,7 @@ function installExtractedRuntimeTree(
   const backupDir: string = baseRoot + '/.' + ch + '-old-' + Date.now().toString(36);
 
   if (onStep !== undefined) {
-    onStep(ch === UNIVERSAL_CHANNEL ? '部署通用 Godot 运行时…' : '部署 CoreCLR 运行时…');
+    onStep('部署 ' + label + '…');
   }
   if (onProgress !== undefined) {
     onProgress({ phase: '部署运行时', detail: '写入沙盒目录…', percent: 90 });
@@ -712,7 +1122,7 @@ function installExtractedRuntimeTree(
   }
 
   if (onProgress !== undefined) {
-    onProgress({ phase: '运行时就绪', detail: ch === UNIVERSAL_CHANNEL ? '通用运行时已安装' : 'CoreCLR ZIP 已安装', percent: 100 });
+    onProgress({ phase: '运行时就绪', detail: label + '已安装', percent: 100 });
   }
   return {
     ok: true,
@@ -720,15 +1130,15 @@ function installExtractedRuntimeTree(
     versionName: version,
     installed: true,
     runtimeDir: targetDir,
-    message: (ch === UNIVERSAL_CHANNEL ? '已安装通用 Godot 运行时（' : '已安装 CoreCLR 运行时（') + version + '）'
+    message: '已安装 ' + label + '（' + version + '）'
   };
 }
 
 /**
- * Installs `hsl-runtime-coreclr.zip` directly into `<filesDir>/runtimes/coreclr`:
- * decompresses via `@ohos.zlib` into a staging dir, verifies `libs/libgodot.so`
- * and `managed/sts2.dll` (plus optional SHA-256), atomically swaps into place,
- * and writes `.ready`.
+ * Installs a ZIP runtime (e.g. `hsl-runtime-coreclr.zip` or `hsl-runtime-universal.zip`)
+ * directly into `<filesDir>/runtimes/<channel>`: decompresses via `@ohos.zlib` into a
+ * staging dir, verifies the manifest's `entryLib` (default `libs/libgodot.so`) plus
+ * optional SHA-256, atomically swaps into place, and writes `.ready`.
  */
 export async function installRuntimeZip(
   ctx: common.Context | undefined,
@@ -813,7 +1223,7 @@ export async function installRuntimeZip(
 
     const payloadRoot: string = locateZipRuntimeRoot(staging);
     if (payloadRoot.length === 0) {
-      return fail('压缩包缺少 libs/libgodot.so');
+      return fail('压缩包缺少入口库（如 libs/libgodot.so）');
     }
 
     const rawZipName: string = fallbackName !== undefined && fallbackName.length > 0
