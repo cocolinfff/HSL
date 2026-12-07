@@ -537,7 +537,12 @@ static void hsl_prepare_launch() {
 	// earlier, in crash_guard.cpp hsts_host_boot() (DOTNET_GCHeapHardLimit /
 	// GCRegionRange = 100000000 hex = 4 GiB), because the region GC's default
 	// 256 GB reservation is what the sandbox refuses. Nothing here overrides it.
-	setenv("HSL_FORCE_DOTNET", "1", 1);
+	const bool generic_godot = (extra.find("generic-godot") != std::string::npos);
+	if (generic_godot) {
+		unsetenv("HSL_FORCE_DOTNET");
+	} else {
+		setenv("HSL_FORCE_DOTNET", "1", 1);
+	}
 	setenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1", 1); // OHOS ships no ICU
 	// In invariant mode .NET still rejects culture *names* it cannot find
 	// ("en-US is an invalid culture identifier.") because PredefinedCulturesOnly
@@ -598,31 +603,33 @@ static void hsl_prepare_launch() {
 				fprintf(out, "--main-pack\n%s\n", g_hsl_launch.pckPath.c_str());
 			}
 			fprintf(out, "--print-fps\n");
-			// Steam bring-up. CoreCLR loads the pure-C# Steam Relay shim
-			// (Steamworks.NET.dll), which drives `HstsRelay.exe` over TCP. With no
-			// relay configured the missing `steam_api64` native would abort startup,
-			// so the offline switch is the safe default; with a relay configured we
-			// let the game try for real.
-			bool force_steam_off = true;
-			if (extra.find("force-steam") != std::string::npos) {
-				force_steam_off = false; // the caller (launch.json extraArgs) decided
-			} else if (!effective_mp_host.empty()) {
-				// Probe first: a dead relay must not turn into a Steam error modal.
-				std::string relay_host;
-				int relay_port = 33772;
-				hsl_parse_host_port(effective_mp_host, relay_host, relay_port);
-				const bool relay_up = hsl_tcp_probe(relay_host, relay_port, 300);
-				fprintf(stderr, "[hsl] steam relay %s:%d %s; %s\n", relay_host.c_str(), relay_port,
-						relay_up ? "reachable" : "unreachable",
-						relay_up ? "Steam enabled" : "falling back to --force-steam=off");
-				fflush(stderr);
-				force_steam_off = !relay_up;
-			}
-			if (force_steam_off) {
-				fprintf(out, "--force-steam=off\n");
-			}
-			if (!extra.empty()) {
-				fprintf(out, "%s\n", extra.c_str());
+			if (!generic_godot) {
+				// Steam bring-up. CoreCLR loads the pure-C# Steam Relay shim
+				// (Steamworks.NET.dll), which drives `HstsRelay.exe` over TCP. With no
+				// relay configured the missing `steam_api64` native would abort startup,
+				// so the offline switch is the safe default; with a relay configured we
+				// let the game try for real.
+				bool force_steam_off = true;
+				if (extra.find("force-steam") != std::string::npos) {
+					force_steam_off = false; // the caller (launch.json extraArgs) decided
+				} else if (!effective_mp_host.empty()) {
+					// Probe first: a dead relay must not turn into a Steam error modal.
+					std::string relay_host;
+					int relay_port = 33772;
+					hsl_parse_host_port(effective_mp_host, relay_host, relay_port);
+					const bool relay_up = hsl_tcp_probe(relay_host, relay_port, 300);
+					fprintf(stderr, "[hsl] steam relay %s:%d %s; %s\n", relay_host.c_str(), relay_port,
+							relay_up ? "reachable" : "unreachable",
+							relay_up ? "Steam enabled" : "falling back to --force-steam=off");
+					fflush(stderr);
+					force_steam_off = !relay_up;
+				}
+				if (force_steam_off) {
+					fprintf(out, "--force-steam=off\n");
+				}
+				if (!extra.empty()) {
+					fprintf(out, "%s\n", extra.c_str());
+				}
 			}
 		}
 		fclose(out);
