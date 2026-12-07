@@ -45,6 +45,7 @@ export interface InstanceMeta {
   keepScreenOn: boolean;
   mpHost: string;
   consoleUnlocked: boolean;
+  runtimeChannel?: string;
   createdAt: number;
   lastPlayed: number;
 }
@@ -1198,6 +1199,73 @@ function insertIntoCfg(raw: string, section: string, line: string): string {
   }
   const sep: string = raw.length > 0 && !raw.endsWith('\n') ? '\n' : '';
   return raw + sep + section + '\n' + line + '\n';
+}
+
+/**
+ * Writes/patches `<pck_dir>/override.cfg` for generic (non-STS2) Godot games:
+ * only sets PSO chunk size, mobile/Vulkan renderer fallback (for gl_compatibility
+ * projects on OpenHarmony's Vulkan-only backend), and render_scale.
+ * Never injects STS2's HslWarmup / HslParticles autoloads.
+ */
+export function ensureGenericOverrideCfg(pckPath: string, renderScale: number = 1.0): boolean {
+  if (pckPath.length === 0) {
+    return false;
+  }
+  const slash: number = pckPath.lastIndexOf('/');
+  if (slash <= 0) {
+    return false;
+  }
+  const target: string = pckPath.substring(0, slash) + '/override.cfg';
+  try {
+    let raw: string = exists(target) ? readText(target) : '';
+    let changed: boolean = false;
+    if (raw.indexOf(CFG_CHUNK_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_RENDERING, CFG_CHUNK_LINE);
+      changed = true;
+    }
+    const scale: number = renderScale >= 0.1 && renderScale <= 1.0 ? renderScale : 1.0;
+    const scaleLine: string = CFG_SCALE_KEY + '=' + scale.toFixed(2);
+    if (raw.indexOf(CFG_SCALE_KEY) < 0) {
+      raw = insertIntoCfg(raw, CFG_DISPLAY, scaleLine);
+      changed = true;
+    } else {
+      const next: string = raw.replace(new RegExp(CFG_SCALE_KEY + '=[^\n]*'), scaleLine);
+      if (next !== raw) {
+        raw = next;
+        changed = true;
+      }
+    }
+    if (!changed) {
+      return false;
+    }
+    if (!raw.endsWith('\n')) {
+      raw += '\n';
+    }
+    writeText(target, raw);
+    hilog.info(DOMAIN, TAG, 'generic override.cfg updated: %{public}s', target);
+    return true;
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'generic override.cfg failed for %{public}s: %{public}s',
+      target, JSON.stringify(e));
+    return false;
+  }
+}
+
+/**
+ * Returns true when an instance belongs to Slay the Spire 2 (and should keep
+ * all STS2-specific warmup, particle, save-slot, and CoreCLR tuning intact).
+ */
+export function isSts2Instance(instance: InstanceMeta): boolean {
+  const ver: VersionMeta | undefined = findVersion(instance.versionId);
+  if (ver !== undefined && ver.hasData) {
+    return true;
+  }
+  if (exists(versionDir(instance.versionId) + '/release_info.json')) {
+    return true;
+  }
+  const label: string = ((ver !== undefined ? ver.name : '') + ' ' + instance.name).toLowerCase();
+  return label.indexOf('slay') >= 0 || label.indexOf('spire') >= 0 ||
+    label.indexOf('sts2') >= 0 || label.indexOf('杀戮尖塔') >= 0;
 }
 
 /**
@@ -2891,6 +2959,14 @@ export async function prepareLaunch(instance: InstanceMeta,
   // save dir gets the pre-warmed Maleoon 935 cache (never overwriting a warmer
   // cache the player already produced).
   const applyLaunchConfig = (pckPath: string): void => {
+    if (!isSts2Instance(instance)) {
+      ensureInstanceDirs(instance.id);
+      const userData: string = globalUserDataDir();
+      mkdirp(userData);
+      ensureGenericOverrideCfg(pckPath, instance.renderScale);
+      applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
+      return;
+    }
     ensureInstanceDirs(instance.id);
     syncReleaseInfo(instance.versionId, instance.id);
     const userData: string = globalUserDataDir();
