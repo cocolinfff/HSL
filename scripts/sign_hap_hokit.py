@@ -288,7 +288,9 @@ def run(argv: list[str]) -> str:
                        encoding="utf-8", errors="replace")
     out = (p.stdout or "") + (p.stderr or "")
     if p.returncode != 0:
-        print(out[-4000:])
+        safe_out = out[-4000:].encode(sys.stdout.encoding or "utf-8", errors="replace").decode(
+            sys.stdout.encoding or "utf-8", errors="replace")
+        print(safe_out)
         fail(f"exit {p.returncode}: {argv[0]}")
     return out
 
