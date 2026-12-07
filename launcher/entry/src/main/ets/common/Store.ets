@@ -3,6 +3,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { resourceManager } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { util } from '@kit.ArkTS';
 import {
   storageRoot, isPublic, DOWNLOAD_PERM, initStorage, fallbackToSandboxStorage,
   hasDownloadPermission, checkDownloadPermission, setDownloadPermissionState,
@@ -12,6 +13,7 @@ import { applyConsole, applyDisplay, applyFastMode } from './Console';
 import {
   ensureInitialSaveMigration, reconcileActiveSlotFromUserData, mirrorActiveSlotToUserData
 } from './SaveSlots';
+import { GameEngineKind } from './Runtimes';
 import entry from 'libentry.so';
 import { ProgressCallback, formatBytes } from './Theme';
 
@@ -28,6 +30,7 @@ export interface VersionMeta {
   // Plan D: 'astc' (diet, GPU-native) | 'desktop' (raw Steam BC7/PNG) | 'unknown'.
   // Optional so meta.json files written by older builds keep parsing.
   textureFormat?: string;
+  engineKind?: GameEngineKind;
 }
 
 export interface InstanceMeta {
@@ -46,6 +49,8 @@ export interface InstanceMeta {
   mpHost: string;
   consoleUnlocked: boolean;
   runtimeChannel?: string;
+  engineKind?: GameEngineKind;
+  extraArgs?: string;
   createdAt: number;
   lastPlayed: number;
 }
@@ -827,12 +832,14 @@ export function loadLauncherSettings(): LauncherSettings {
       migrated = true;
     }
     const rawChannelVersion: number = typeof parsed.channelVersion === 'number' ? parsed.channelVersion : 2;
-    const rawChannel: string = typeof parsed.runtimeChannel === 'string' ? parsed.runtimeChannel : '';
-    let runtimeChannel: string = 'coreclr';
+    const rawChannel: string = typeof parsed.runtimeChannel === 'string' ? parsed.runtimeChannel.trim() : '';
+    let runtimeChannel: string = rawChannel.length > 0 ? rawChannel : 'coreclr';
     let channelVersion: number = rawChannelVersion;
-    // HSL 3.0 only supports the CoreCLR ZIP runtime; normalize any legacy channel.
-    if (channelVersion < 3 || rawChannel !== 'coreclr') {
-      runtimeChannel = 'coreclr';
+    // Migrate legacy pre-3.0 runtime channels ('apk'/'hap') once; keep multi-runtime channels intact.
+    if (channelVersion < 3) {
+      if (rawChannel.length === 0 || rawChannel === 'apk' || rawChannel === 'hap') {
+        runtimeChannel = 'coreclr';
+      }
       channelVersion = 3;
       migrated = true;
     }
@@ -1252,20 +1259,177 @@ export function ensureGenericOverrideCfg(pckPath: string, renderScale: number = 
 }
 
 /**
+ * Minimal Godot 3 override.cfg writer: avoids Godot 4-only keys such as
+ * `rendering_device/pipeline_cache/save_chunk_size_mb`, `rendering/scaling_3d/scale`,
+ * and `window/stretch/render_scale`.
+ */
+export function ensureGodot3OverrideCfg(pckPath: string): boolean {
+  if (pckPath.length === 0) {
+    return false;
+  }
+  const slash: number = pckPath.lastIndexOf('/');
+  if (slash <= 0) {
+    return false;
+  }
+  const target: string = pckPath.substring(0, slash) + '/override.cfg';
+  try {
+    let raw: string = exists(target) ? readText(target) : '';
+    let changed: boolean = false;
+    const hidpiKey: string = 'window/dpi/allow_hidpi';
+    if (raw.indexOf(hidpiKey) < 0) {
+      raw = insertIntoCfg(raw, CFG_DISPLAY, hidpiKey + '=true');
+      changed = true;
+    }
+    if (!changed) {
+      return false;
+    }
+    if (!raw.endsWith('\n')) {
+      raw += '\n';
+    }
+    writeText(target, raw);
+    hilog.info(DOMAIN, TAG, 'godot3 override.cfg updated: %{public}s', target);
+    return true;
+  } catch (e) {
+    hilog.warn(DOMAIN, TAG, 'godot3 override.cfg failed for %{public}s: %{public}s',
+      target, JSON.stringify(e));
+    return false;
+  }
+}
+
+function isSts2NameHint(label: string): boolean {
+  const lower: string = label.toLowerCase();
+  return lower.indexOf('slay') >= 0 || lower.indexOf('spire') >= 0 ||
+    lower.indexOf('sts2') >= 0 || lower.indexOf('杀戮尖塔') >= 0;
+}
+
+export function gameEngineLabel(kind: GameEngineKind): string {
+  if (kind === 'sts2') {
+    return 'STS2 · .NET';
+  }
+  if (kind === 'godot4') {
+    return 'Godot 4';
+  }
+  if (kind === 'godot3') {
+    return 'Godot 3';
+  }
+  if (kind === 'renpy') {
+    return 'Ren\'Py';
+  }
+  if (kind === 'rpgmaker') {
+    return 'RPG Maker';
+  }
+  return '未知引擎';
+}
+
+export function detectPckEngineKind(
+  pckPath: string,
+  hasData?: boolean,
+  nameHint?: string
+): GameEngineKind {
+  if (hasData === true || (nameHint !== undefined && isSts2NameHint(nameHint)) || isSts2NameHint(pckPath)) {
+    return 'sts2';
+  }
+  if (pckPath.length > 0) {
+    try {
+      const f: fs.File = fs.openSync(pckPath, fs.OpenMode.READ_ONLY);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(16);
+        const n: number = fs.readSync(f.fd, buf, { offset: 0, length: 16 });
+        if (n >= 12) {
+          const bytes: Uint8Array = new Uint8Array(buf);
+          if (bytes[0] === 0x47 && bytes[1] === 0x44 && bytes[2] === 0x50 && bytes[3] === 0x43) {
+            const verMajor: number = (bytes[8] | (bytes[9] << 8) | (bytes[10] << 16) | (bytes[11] << 24)) >>> 0;
+            if (verMajor === 4) {
+              return 'godot4';
+            }
+            if (verMajor === 3) {
+              return 'godot3';
+            }
+          }
+        }
+      } finally {
+        fs.closeSync(f.fd);
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'detectPckEngineKind failed for %{public}s: %{public}s',
+        pckPath, formatIoError(e as Object));
+    }
+  }
+  return 'godot4';
+}
+
+export function detectFolderEngineKind(dirPath: string): GameEngineKind {
+  if (dirPath.length === 0 || !exists(dirPath)) {
+    return 'unknown';
+  }
+  if (exists(dirPath + '/game/script.rpy') || isDirPath(dirPath + '/renpy')) {
+    return 'renpy';
+  }
+  if (exists(dirPath + '/www/js/rpg_core.js') || exists(dirPath + '/js/rmmz_core.js')) {
+    return 'rpgmaker';
+  }
+  const projectFile: string = dirPath + '/project.godot';
+  if (exists(projectFile)) {
+    try {
+      const f: fs.File = fs.openSync(projectFile, fs.OpenMode.READ_ONLY);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(1024);
+        const n: number = fs.readSync(f.fd, buf, { offset: 0, length: 1024 });
+        if (n > 0) {
+          const head: string = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf.slice(0, n)));
+          if (head.indexOf('config_version=4') >= 0) {
+            return 'godot3';
+          }
+        }
+      } finally {
+        fs.closeSync(f.fd);
+      }
+    } catch (e) {
+    }
+    return 'godot4';
+  }
+  return 'unknown';
+}
+
+export function resolveInstanceEngineKind(
+  inst: InstanceMeta | undefined,
+  ver?: VersionMeta
+): GameEngineKind {
+  if (inst !== undefined && inst.engineKind !== undefined && inst.engineKind !== 'unknown') {
+    return inst.engineKind;
+  }
+  const v: VersionMeta | undefined = ver ??
+    (inst !== undefined && inst.versionId.length > 0 ? findVersion(inst.versionId) : undefined);
+  if (v !== undefined && v.engineKind !== undefined && v.engineKind !== 'unknown') {
+    return v.engineKind;
+  }
+  if (v !== undefined && (v.hasData || exists(versionDir(v.id) + '/release_info.json'))) {
+    return 'sts2';
+  }
+  if (inst !== undefined && inst.versionId.length > 0 &&
+    exists(versionDir(inst.versionId) + '/release_info.json')) {
+    return 'sts2';
+  }
+  const label: string = ((v !== undefined ? v.name : '') + ' ' + (inst !== undefined ? inst.name : '')).trim();
+  if (isSts2NameHint(label)) {
+    return 'sts2';
+  }
+  if (v !== undefined) {
+    const pubPck: string = resolvePublicVersionPck(v.id);
+    const pckPath: string = pubPck.length > 0 ? pubPck : resolveVersionPck(v.id);
+    if (pckPath.length > 0) {
+      return detectPckEngineKind(pckPath, v.hasData, label);
+    }
+  }
+  return 'godot4';
+}
+
+/**
  * Returns true when an instance belongs to Slay the Spire 2 (and should keep
  * all STS2-specific warmup, particle, save-slot, and CoreCLR tuning intact).
  */
-export function isSts2Instance(instance: InstanceMeta): boolean {
-  const ver: VersionMeta | undefined = findVersion(instance.versionId);
-  if (ver !== undefined && ver.hasData) {
-    return true;
-  }
-  if (exists(versionDir(instance.versionId) + '/release_info.json')) {
-    return true;
-  }
-  const label: string = ((ver !== undefined ? ver.name : '') + ' ' + instance.name).toLowerCase();
-  return label.indexOf('slay') >= 0 || label.indexOf('spire') >= 0 ||
-    label.indexOf('sts2') >= 0 || label.indexOf('杀戮尖塔') >= 0;
+export function isSts2Instance(instance: InstanceMeta, ver?: VersionMeta): boolean {
+  return resolveInstanceEngineKind(instance, ver) === 'sts2';
 }
 
 /**
@@ -2014,7 +2178,15 @@ export function ensureDevActive(): boolean {
 
 function makeReadableVersionId(displayName: string): string {
   const lower: string = displayName.toLowerCase();
-  const base: string = lower.indexOf('diet') >= 0 ? 'sts2-diet' : 'sts2';
+  let base: string = 'game';
+  if (isSts2NameHint(displayName)) {
+    base = lower.indexOf('diet') >= 0 ? 'sts2-diet' : 'sts2';
+  } else {
+    const slug: string = lower.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (slug.length > 0) {
+      base = slug.substring(0, 32);
+    }
+  }
   if (!exists(versionDir(base)) && !exists(sandboxVersionDir(base))) {
     return base;
   }
@@ -2200,6 +2372,9 @@ export function duplicateInstance(sourceId: string): InstanceMeta | undefined {
     keepScreenOn: src.keepScreenOn,
     mpHost: src.mpHost,
     consoleUnlocked: src.consoleUnlocked,
+    runtimeChannel: src.runtimeChannel,
+    engineKind: src.engineKind,
+    extraArgs: src.extraArgs,
     createdAt: now,
     lastPlayed: now
   };
@@ -2683,17 +2858,30 @@ function finalizeImportedVersion(
   onStep: (msg: string) => void,
   onProgress?: ProgressCallback
 ): ImportResult {
+  const hasReleaseInfo: boolean = exists(dir + '/release_info.json');
+  const engineKind: GameEngineKind = (hasData || hasReleaseInfo)
+    ? 'sts2'
+    : detectPckEngineKind(pckDst, hasData, displayName);
   // Plan A: let Godot flush the Vulkan PSO cache mid-session (pack directory).
-  ensurePckOverrideCfg(pckDst);
+  if (engineKind === 'sts2') {
+    ensurePckOverrideCfg(pckDst);
+  } else if (engineKind === 'godot4' || engineKind === 'unknown') {
+    ensureGenericOverrideCfg(pckDst);
+  } else if (engineKind === 'godot3') {
+    ensureGodot3OverrideCfg(pckDst);
+  }
   // Plan D: classify the pack we just wrote (native probe, milliseconds).
-  const textureFormat: string = inspectPckTextureFormat(pckDst);
+  const textureFormat: string = (engineKind === 'sts2' || engineKind === 'godot4')
+    ? inspectPckTextureFormat(pckDst)
+    : 'unknown';
   const meta: VersionMeta = {
     id: id,
     name: displayName.length > 0 ? displayName : 'Slay the Spire 2',
     importedAt: Date.now(),
     pckBytes: pckBytes,
     hasData: hasData,
-    textureFormat: textureFormat
+    textureFormat: textureFormat,
+    engineKind: engineKind
   };
   if (!writeText(dir + '/meta.json', JSON.stringify(meta, null, 2))) {
     hilog.error(DOMAIN, TAG, 'write meta.json failed dir=%{public}s', dir);
@@ -2704,9 +2892,14 @@ function finalizeImportedVersion(
   if (onProgress !== undefined) {
     onProgress({ phase: '完成', detail: meta.name, percent: 100 });
   }
-  const done: string = textureFormat === 'astc'
-    ? '导入成功（ASTC 优化包）'
-    : (textureFormat === 'desktop' ? '导入成功（原版桌面纹理，建议改用 Diet ASTC 优化包）' : '导入成功');
+  let done: string = '导入成功';
+  if (engineKind === 'sts2') {
+    done = textureFormat === 'astc'
+      ? '导入成功（ASTC 优化包）'
+      : (textureFormat === 'desktop' ? '导入成功（原版桌面纹理，建议改用 Diet ASTC 优化包）' : '导入成功');
+  } else {
+    done = '导入成功（' + gameEngineLabel(engineKind) + '）';
+  }
   return { ok: true, message: done, version: meta };
 }
 
@@ -2959,18 +3152,25 @@ export async function prepareLaunch(instance: InstanceMeta,
   // save dir gets the pre-warmed Maleoon 935 cache (never overwriting a warmer
   // cache the player already produced).
   const applyLaunchConfig = (pckPath: string): void => {
-    if (!isSts2Instance(instance)) {
-      ensureInstanceDirs(instance.id);
-      const userData: string = globalUserDataDir();
-      mkdirp(userData);
+    const engineKind: GameEngineKind = resolveInstanceEngineKind(instance);
+    ensureInstanceDirs(instance.id);
+    const userData: string = globalUserDataDir();
+    mkdirp(userData);
+    if (engineKind === 'godot4' || engineKind === 'unknown') {
       ensureGenericOverrideCfg(pckPath, instance.renderScale);
       applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
       return;
     }
-    ensureInstanceDirs(instance.id);
+    if (engineKind === 'godot3') {
+      ensureGodot3OverrideCfg(pckPath);
+      applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
+      return;
+    }
+    if (engineKind === 'renpy' || engineKind === 'rpgmaker') {
+      applyDisplay(instance.windowMode === 'fullscreen', instance.resWidth, instance.resHeight);
+      return;
+    }
     syncReleaseInfo(instance.versionId, instance.id);
-    const userData: string = globalUserDataDir();
-    mkdirp(userData);
     // Global 3-slot saves: fold whatever the game wrote last session back into the
     // active slot (newest wins), then mirror it into all four account/mod trees so
     // this launch - offline or relay, vanilla or modded - starts from the same save.

@@ -6,12 +6,13 @@ import { unifiedDataChannel } from '@kit.ArkData';
 import {
   importGameFolder, importPckFile, createInstance, loadLauncherSettings,
   saveLauncherSettings, sandboxRoot, mkdirp, removeTree, exists,
-  locateGameRoot, findGamePckInDir, findInstance, listInstances, saveInstance
+  locateGameRoot, findGamePckInDir, findInstance, listInstances, saveInstance,
+  detectPckEngineKind, isSts2Instance
 } from './Store';
 import { importModsInto, ModImportResult } from './ModImport';
 import { copyFileWithProgress } from './GameStorage';
 import { installRuntimeZip, setActiveRuntime } from './Runtime';
-import { installRuntimeZip as installRuntimeZip30, RuntimeImportResult } from './Runtimes';
+import { installRuntimeZip as installRuntimeZip30, RuntimeImportResult, GameEngineKind } from './Runtimes';
 import { ProgressCallback } from './Theme';
 
 // Drag-drop entry point for the launcher window.
@@ -188,7 +189,7 @@ function baseNameOf(rawUri: string, fsPath: string): string {
   return src;
 }
 
-function newInstanceFor(versionId: string, name: string): void {
+function newInstanceFor(versionId: string, name: string, engineKind?: GameEngineKind): void {
   const settings = loadLauncherSettings();
   let inst = settings.selectedInstanceId.length > 0 ? findInstance(settings.selectedInstanceId) : undefined;
   if (inst === undefined) {
@@ -196,6 +197,9 @@ function newInstanceFor(versionId: string, name: string): void {
     inst = all.length > 0 ? all[0] : createInstance(name.length > 0 ? name : '默认配置', versionId, settings.defaultRenderScale);
   }
   inst.versionId = versionId;
+  if (engineKind !== undefined) {
+    inst.engineKind = engineKind;
+  }
   saveInstance(inst);
   settings.selectedInstanceId = inst.id;
   saveLauncherSettings(settings);
@@ -237,13 +241,18 @@ async function dropOne(
     const root: string = locateGameRoot(fsPath);
     if (root.length > 0) {
       const pckFile: string = findGamePckInDir(root);
-      const isDiet: boolean = pckFile.toLowerCase().indexOf('diet') >= 0;
-      const displayName: string = isDiet ? 'Slay the Spire 2 (Diet)' : 'Slay the Spire 2';
+      const pckLower: string = pckFile.toLowerCase();
+      const isDiet: boolean = pckLower.indexOf('diet') >= 0;
+      const isSts2Dir: boolean = pckLower.indexOf('slaythespire2') >= 0 ||
+        exists(root + '/release_info.json') || exists(root + '/data_sts2_windows_x86_64');
+      const displayName: string = isSts2Dir
+        ? (isDiet ? 'Slay the Spire 2 (Diet)' : 'Slay the Spire 2')
+        : (fileName.length > 0 ? fileName : 'Godot Game');
       const res = await importGameFolder(root, displayName, onStep, onProgress);
       if (!res.ok || res.version === undefined) {
         return res.message;
       }
-      newInstanceFor(res.version.id, res.version.name);
+      newInstanceFor(res.version.id, res.version.name, res.version.engineKind);
       return '已导入游戏本体 ' + res.version.name;
     }
     if (targetInstanceId !== undefined && targetInstanceId.length > 0) {
@@ -261,8 +270,21 @@ async function dropOne(
   if (lower.endsWith('.pck')) {
     const size: number = probeFileSize(fsPath, rawUri);
     const isSts2Name: boolean = lower.indexOf('slaythespire2') >= 0;
+    const hasTargetInst: boolean = targetInstanceId !== undefined && targetInstanceId.length > 0;
+    const targetInst = hasTargetInst ? findInstance(targetInstanceId!) : undefined;
+    const targetIsSts2: boolean = targetInst !== undefined ? isSts2Instance(targetInst) : false;
+    let hasSidecarManifest: boolean = false;
+    if (fsPath.length > 0) {
+      const dot: number = fsPath.lastIndexOf('.');
+      if (dot > 0) {
+        hasSidecarManifest = exists(fsPath.substring(0, dot) + '.json');
+      }
+    }
+    const pckProbePath: string = canReadPathDirectly(fsPath) ? fsPath : rawUri;
+    const probedKind: GameEngineKind = detectPckEngineKind(pckProbePath, false, fileName);
+    const isStandaloneGodot: boolean = (!hasSidecarManifest && !targetIsSts2) || probedKind === 'godot3';
     const isGameBody: boolean = isSts2Name || size >= GAME_PCK_MIN_BYTES ||
-      targetInstanceId === undefined || targetInstanceId.length === 0;
+      !hasTargetInst || targetInst === undefined || !targetIsSts2 || isStandaloneGodot;
     if (isGameBody) {
       const src: string = canReadPathDirectly(fsPath) ? fsPath : rawUri;
       let displayName: string = fileName.replace(/\.pck$/i, '');
@@ -275,7 +297,7 @@ async function dropOne(
       if (!res.ok || res.version === undefined) {
         return res.message;
       }
-      newInstanceFor(res.version.id, res.version.name);
+      newInstanceFor(res.version.id, res.version.name, res.version.engineKind);
       return '已导入游戏本体 ' + res.version.name;
     }
     if (targetInstanceId !== undefined && targetInstanceId.length > 0) {
@@ -318,7 +340,7 @@ async function dropOne(
   try {
     if (zipHasEntry(zipPath, 'libs/libgodot.so') || zipHasEntry(zipPath, 'runtime_manifest.json')) {
       const rtRes: RuntimeImportResult = await installRuntimeZip30(
-        undefined, zipPath, undefined, onStep, onProgress);
+        undefined, zipPath, undefined, onStep, onProgress, fileName);
       return rtRes.message;
     }
     if (zipHasEntry(zipPath, 'runtime.json')) {
@@ -340,13 +362,19 @@ async function dropOne(
       const root: string = locateGameRoot(tmpDir);
       if (root.length > 0) {
         const pckFile: string = findGamePckInDir(root);
-        const isDiet: boolean = lower.indexOf('diet') >= 0 || pckFile.toLowerCase().indexOf('diet') >= 0;
-        const displayName: string = isDiet ? 'Slay the Spire 2 (Diet)' : 'Slay the Spire 2';
+        const pckLower: string = pckFile.toLowerCase();
+        const isDiet: boolean = lower.indexOf('diet') >= 0 || pckLower.indexOf('diet') >= 0;
+        const isSts2Zip: boolean = lower.indexOf('sts2') >= 0 || lower.indexOf('slaythespire2') >= 0 ||
+          pckLower.indexOf('slaythespire2') >= 0 || exists(root + '/release_info.json') ||
+          exists(root + '/data_sts2_windows_x86_64');
+        const displayName: string = isSts2Zip
+          ? (isDiet ? 'Slay the Spire 2 (Diet)' : 'Slay the Spire 2')
+          : fileName.replace(/\.zip$/i, '');
         const res = await importGameFolder(root, displayName, onStep, onProgress);
         if (!res.ok || res.version === undefined) {
           return res.message;
         }
-        newInstanceFor(res.version.id, res.version.name);
+        newInstanceFor(res.version.id, res.version.name, res.version.engineKind);
         return '已导入游戏本体 ' + res.version.name;
       }
       if (targetInstanceId !== undefined && targetInstanceId.length > 0) {
