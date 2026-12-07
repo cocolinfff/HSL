@@ -183,6 +183,9 @@ struct Launcher {
   @State quickInstallHovered: boolean = false;
   @State compactLayout: boolean = deviceInfo.deviceType === 'phone';
   @State compactWidth: boolean = deviceInfo.deviceType === 'phone';
+  @State winW: number = 0;
+  @State winH: number = 0;
+  @State compactTab: number = 0;
   @State jitPermOk: boolean = true;
   @State jitBannerDismissed: boolean = false;
   @State settings: LauncherSettings = loadLauncherSettings();
@@ -849,6 +852,8 @@ struct Launcher {
       return;
     }
     inst.versionId = this.editVersionId;
+    const ver: VersionMeta | undefined = this.selectedVersionMeta();
+    inst.engineKind = ver !== undefined ? resolveInstanceEngineKind(undefined, ver) : undefined;
     inst.renderScale = Math.round(this.editScale * 100) / 100;
     inst.windowMode = this.editWindowMode;
     inst.particleDensity = this.editParticleDensity;
@@ -1767,47 +1772,6 @@ struct Launcher {
     return '待安装';
   }
 
-  @Builder
-  m3Chip(label: string, fg: string, bg: string) {
-    Text(label)
-      .fontSize(10)
-      .fontColor(fg)
-      .fontWeight(FontWeight.Medium)
-      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-      .borderRadius(this.radius.chip)
-      .backgroundColor(bg)
-  }
-
-  @Builder
-  sectionHeader(title: string, microTag: string) {
-    Row({ space: 6 }) {
-      Row()
-        .width(3)
-        .height(14)
-        .borderRadius(1.5)
-        .backgroundColor(this.theme.accent)
-        .flexShrink(0)
-      Text(title)
-        .fontSize(13)
-        .fontColor(this.theme.fg)
-        .fontWeight(FontWeight.Bold)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .flexShrink(0)
-      if (microTag.length > 0) {
-        Text(microTag)
-          .fontSize(9)
-          .fontFamily('monospace')
-          .fontColor(this.theme.dim)
-          .letterSpacing(0.6)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .flexShrink(1)
-      }
-    }
-    .alignItems(VerticalAlign.Center)
-  }
-
   private runtimeCapLabels(c: RuntimeChannel): string[] {
     const tags: string[] = [];
     if (c.capabilities.dotnet) {
@@ -1849,89 +1813,134 @@ struct Launcher {
     return checkRuntimeCompatibility(c, this.activeGameEngineKind()).level === 'error';
   }
 
+  private isShortViewport(): boolean {
+    if (this.winH > 0) {
+      return this.winH < 520;
+    }
+    return deviceInfo.deviceType === 'phone';
+  }
+
+  private isNarrowWidth(): boolean {
+    return this.winW > 0 && this.winW < 700;
+  }
+
+  private leftColWidth(): number {
+    if (this.isShortViewport() && this.compactWidth) {
+      return this.winW > 0 && this.winW < 840 ? 216 : 232;
+    }
+    return this.compactWidth ? 248 : 268;
+  }
+
+  private middleColWidth(): number {
+    if (this.isShortViewport() && this.compactWidth) {
+      return this.winW > 0 && this.winW < 840 ? 252 : 272;
+    }
+    return this.compactWidth ? 296 : 328;
+  }
+
   // Top App Bar
   @Builder
   topAppBar() {
     Row() {
-      Row({ space: 10 }) {
+      Row({ space: this.isShortViewport() ? 7 : 10 }) {
         Image($r('app.media.app_icon'))
-          .width(28)
-          .height(28)
+          .width(this.isShortViewport() ? 22 : 28)
+          .height(this.isShortViewport() ? 22 : 28)
           .borderRadius(this.radius.btn)
           .border({ width: 1, color: this.theme.border })
-        Row({ space: 7 }) {
+        Row({ space: this.isShortViewport() ? 5 : 7 }) {
           Row()
             .width(3)
-            .height(14)
+            .height(this.isShortViewport() ? 12 : 14)
             .borderRadius(1.5)
             .backgroundColor(this.theme.accent)
           Text('HSL')
-            .fontSize(16)
+            .fontSize(this.isShortViewport() ? 14 : 16)
             .fontColor(this.theme.fg)
             .fontWeight(FontWeight.Bold)
           Text(this.activeGameEngineKind() === 'sts2'
             ? '杀戮尖塔 2'
-            : (this.selectedVersionMeta() !== undefined ? this.selectedVersionMeta()!.name : '多引擎启动器'))
-            .fontSize(12)
+            : (this.selectedVersionMeta() !== undefined && this.selectedVersionMeta()!.name.trim().length > 0
+              ? this.selectedVersionMeta()!.name
+              : '通用游戏启动器'))
+            .fontSize(this.isShortViewport() ? 11 : 12)
             .fontColor(this.theme.fgSub)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .constraintSize({ maxWidth: 180 })
-          this.m3Chip(
-            gameEngineLabel(this.activeGameEngineKind()),
-            this.activeGameEngineKind() === 'sts2' ? this.theme.onAccentSoft : this.theme.info,
-            this.activeGameEngineKind() === 'sts2' ? this.theme.accentSoft : this.theme.infoSoft
-          )
-          Text(getDeviceBadgeLabel())
-            .fontSize(9)
-            .fontFamily('monospace')
-            .fontColor(this.theme.onAccentSoft)
-            .backgroundColor(this.theme.accentSoft)
-            .padding({ left: 5, right: 5, top: 2, bottom: 2 })
-            .borderRadius(this.radius.chip)
+            .constraintSize({ maxWidth: this.isShortViewport() ? 110 : 180 })
+          if (!this.isNarrowWidth()) {
+            Text(gameEngineLabel(this.activeGameEngineKind()))
+              .fontSize(this.isShortViewport() ? 9 : 10)
+              .fontColor(this.activeGameEngineKind() === 'sts2' ? this.theme.onAccentSoft : this.theme.info)
+              .fontWeight(FontWeight.Medium)
+              .padding({
+                left: this.isShortViewport() ? 5 : 6,
+                right: this.isShortViewport() ? 5 : 6,
+                top: this.isShortViewport() ? 1 : 2,
+                bottom: this.isShortViewport() ? 1 : 2
+              })
+              .borderRadius(this.radius.chip)
+              .backgroundColor(this.activeGameEngineKind() === 'sts2' ? this.theme.accentSoft : this.theme.infoSoft)
+            Text(getDeviceBadgeLabel())
+              .fontSize(9)
+              .fontFamily('monospace')
+              .fontColor(this.theme.onAccentSoft)
+              .backgroundColor(this.theme.accentSoft)
+              .padding({
+                left: this.isShortViewport() ? 4 : 5,
+                right: this.isShortViewport() ? 4 : 5,
+                top: this.isShortViewport() ? 1 : 2,
+                bottom: this.isShortViewport() ? 1 : 2
+              })
+              .borderRadius(this.radius.chip)
+          }
         }
         .alignItems(VerticalAlign.Center)
       }
       .layoutWeight(1)
       .alignItems(VerticalAlign.Center)
 
-      Row({ space: 6 }) {
+      Row({ space: this.isShortViewport() ? 5 : 6 }) {
         Button({ type: ButtonType.Normal }) {
-          Row({ space: 5 }) {
-            Circle({ width: 6, height: 6 }).fill(this.theme.tertiary)
+          Row({ space: 4 }) {
+            Circle({ width: this.isShortViewport() ? 5 : 6, height: this.isShortViewport() ? 5 : 6 })
+              .fill(this.theme.tertiary)
             Text('一键安装')
-              .fontSize(11)
+              .fontSize(this.isShortViewport() ? 10 : 11)
               .fontColor(this.theme.onTertiarySoft)
               .fontWeight(FontWeight.Medium)
           }
         }
-        .height(30)
+        .height(this.isShortViewport() ? 26 : 30)
         .borderRadius(this.radius.btn)
-        .padding({ left: 12, right: 12 })
+        .padding({ left: this.isShortViewport() ? 8 : 12, right: this.isShortViewport() ? 8 : 12 })
         .backgroundColor(this.theme.tertiarySoft)
         .border({ width: 1, color: this.theme.border })
         .onClick(() => { this.openOneClickModal(); })
 
         Button({ type: ButtonType.Normal }) {
-          Row({ space: 5 }) {
+          Row({ space: 4 }) {
             if (this.hasCrashLog) {
-              Circle({ width: 6, height: 6 }).fill(this.theme.err)
+              Circle({ width: this.isShortViewport() ? 5 : 6, height: this.isShortViewport() ? 5 : 6 })
+                .fill(this.theme.err)
             }
-            Text('日志').fontSize(11).fontColor(this.theme.fg)
+            Text('日志')
+              .fontSize(this.isShortViewport() ? 10 : 11)
+              .fontColor(this.theme.fg)
           }
         }
-        .height(30)
+        .height(this.isShortViewport() ? 26 : 30)
         .borderRadius(this.radius.btn)
-        .padding({ left: 12, right: 12 })
+        .padding({ left: this.isShortViewport() ? 8 : 12, right: this.isShortViewport() ? 8 : 12 })
         .backgroundColor(this.theme.btnSec)
         .border({ width: 1, color: this.hasCrashLog ? this.theme.err : this.theme.border })
         .onClick(() => { router.pushUrl({ url: 'pages/Logs' }); })
 
         Button('设置', { type: ButtonType.Normal })
-          .height(30)
+          .height(this.isShortViewport() ? 26 : 30)
           .borderRadius(this.radius.btn)
-          .padding({ left: 12, right: 12 })
-          .fontSize(11)
+          .padding({ left: this.isShortViewport() ? 8 : 12, right: this.isShortViewport() ? 8 : 12 })
+          .fontSize(this.isShortViewport() ? 10 : 11)
           .fontColor(this.theme.fg)
           .backgroundColor(this.theme.btnSec)
           .border({ width: 1, color: this.theme.border })
@@ -1939,8 +1948,13 @@ struct Launcher {
       }
     }
     .width('100%')
-    .height(48)
-    .padding({ left: 16, right: 16 })
+    .height(this.isShortViewport() ? 36 : 48)
+    .padding({
+      left: this.isShortViewport() ? 10 : 16,
+      right: this.isShortViewport() ? 10 : 16,
+      top: this.isShortViewport() ? 4 : 0,
+      bottom: this.isShortViewport() ? 4 : 0
+    })
     .backgroundColor(this.theme.bgDock)
     .border({ width: { bottom: 1 }, color: this.theme.border })
     .alignItems(VerticalAlign.Center)
@@ -1948,131 +1962,221 @@ struct Launcher {
 
   @Builder
   mascotCard() {
-    Row({ space: 10 }) {
-      Stack() {
-        Image(this.resolveMascotState().img)
-          .width(50)
-          .height(50)
-          .objectFit(ImageFit.Contain)
-      }
-      .width(56)
-      .height(56)
-      .borderRadius(this.radius.item)
-      .backgroundColor(this.theme.bgCardAlt)
-      .border({
-        width: 1,
-        color: this.mascotHovered ? this.theme.borderHi : this.theme.borderSoft
-      })
-      .flexShrink(0)
-
-      Column({ space: 3 }) {
-        Row({ space: 5 }) {
-          Row()
-            .width(3)
-            .height(10)
-            .borderRadius(1.5)
-            .backgroundColor(this.theme.accent)
-          Text('COMPANION')
-            .fontSize(9)
-            .fontFamily('monospace')
-            .fontColor(this.theme.dim)
-            .letterSpacing(0.6)
-            .layoutWeight(1)
-          Text(this.resolveMascotState().tag)
-            .fontSize(9)
-            .fontFamily('monospace')
-            .fontWeight(FontWeight.Medium)
-            .fontColor(
-              this.resolveMascotState().tone === 'err' ? this.theme.err :
-              (this.resolveMascotState().tone === 'warn' ? this.theme.warn :
-              (this.resolveMascotState().tone === 'ok' ? this.theme.ok :
-              (this.resolveMascotState().tone === 'accent' ? this.theme.onAccentSoft : this.theme.fgSub)))
-            )
-            .backgroundColor(
-              this.resolveMascotState().tone === 'err' ? this.theme.errSoft :
-              (this.resolveMascotState().tone === 'warn' ? this.theme.warnSoft :
-              (this.resolveMascotState().tone === 'ok' ? this.theme.okSoft :
-              (this.resolveMascotState().tone === 'accent' ? this.theme.accentSoft : this.theme.bgCardAlt)))
-            )
-            .padding({ left: 5, right: 5, top: 1, bottom: 1 })
-            .borderRadius(this.radius.chip)
+    if (this.isShortViewport()) {
+      Row({ space: 7 }) {
+        Stack() {
+          Image(this.resolveMascotState().img)
+            .width(26)
+            .height(26)
+            .objectFit(ImageFit.Contain)
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+        .width(30)
+        .height(30)
+        .borderRadius(this.radius.item)
+        .backgroundColor(this.theme.bgCardAlt)
+        .border({
+          width: 1,
+          color: this.mascotHovered ? this.theme.borderHi : this.theme.borderSoft
+        })
+        .flexShrink(0)
+
+        Row()
+          .width(2.5)
+          .height(10)
+          .borderRadius(1.5)
+          .backgroundColor(this.theme.accent)
+          .flexShrink(0)
+
+        Text(this.resolveMascotState().tag)
+          .fontSize(9)
+          .fontFamily('monospace')
+          .fontWeight(FontWeight.Medium)
+          .fontColor(
+            this.resolveMascotState().tone === 'err' ? this.theme.err :
+            (this.resolveMascotState().tone === 'warn' ? this.theme.warn :
+            (this.resolveMascotState().tone === 'ok' ? this.theme.ok :
+            (this.resolveMascotState().tone === 'accent' ? this.theme.onAccentSoft : this.theme.fgSub)))
+          )
+          .backgroundColor(
+            this.resolveMascotState().tone === 'err' ? this.theme.errSoft :
+            (this.resolveMascotState().tone === 'warn' ? this.theme.warnSoft :
+            (this.resolveMascotState().tone === 'ok' ? this.theme.okSoft :
+            (this.resolveMascotState().tone === 'accent' ? this.theme.accentSoft : this.theme.bgCardAlt)))
+          )
+          .padding({ left: 4, right: 4, top: 1, bottom: 1 })
+          .borderRadius(this.radius.chip)
+          .flexShrink(0)
 
         Text(this.resolveMascotState().line)
-          .fontSize(11)
+          .fontSize(10)
           .fontColor(this.theme.fgSub)
-          .lineHeight(15)
-          .maxLines(2)
+          .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+          .layoutWeight(1)
       }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
+      .width('100%')
+      .height(40)
+      .padding({ left: 7, right: 8, top: 4, bottom: 4 })
+      .borderRadius(this.radius.card)
+      .backgroundColor(this.theme.bgCard)
+      .border({
+        width: 1,
+        color: this.mascotHovered ? this.theme.borderHi : this.theme.border
+      })
+      .alignItems(VerticalAlign.Center)
+      .animation({ duration: this.animMs(140), curve: Curve.FastOutSlowIn })
+      .onHover((hover: boolean) => { this.mascotHovered = hover; })
+      .onClick(() => { this.onMascotTap(); })
+    } else {
+      Row({ space: 10 }) {
+        Stack() {
+          Image(this.resolveMascotState().img)
+            .width(50)
+            .height(50)
+            .objectFit(ImageFit.Contain)
+        }
+        .width(56)
+        .height(56)
+        .borderRadius(this.radius.item)
+        .backgroundColor(this.theme.bgCardAlt)
+        .border({
+          width: 1,
+          color: this.mascotHovered ? this.theme.borderHi : this.theme.borderSoft
+        })
+        .flexShrink(0)
+
+        Column({ space: 3 }) {
+          Row({ space: 5 }) {
+            Row()
+              .width(3)
+              .height(10)
+              .borderRadius(1.5)
+              .backgroundColor(this.theme.accent)
+            Text('COMPANION')
+              .fontSize(9)
+              .fontFamily('monospace')
+              .fontColor(this.theme.dim)
+              .letterSpacing(0.6)
+              .layoutWeight(1)
+            Text(this.resolveMascotState().tag)
+              .fontSize(9)
+              .fontFamily('monospace')
+              .fontWeight(FontWeight.Medium)
+              .fontColor(
+                this.resolveMascotState().tone === 'err' ? this.theme.err :
+                (this.resolveMascotState().tone === 'warn' ? this.theme.warn :
+                (this.resolveMascotState().tone === 'ok' ? this.theme.ok :
+                (this.resolveMascotState().tone === 'accent' ? this.theme.onAccentSoft : this.theme.fgSub)))
+              )
+              .backgroundColor(
+                this.resolveMascotState().tone === 'err' ? this.theme.errSoft :
+                (this.resolveMascotState().tone === 'warn' ? this.theme.warnSoft :
+                (this.resolveMascotState().tone === 'ok' ? this.theme.okSoft :
+                (this.resolveMascotState().tone === 'accent' ? this.theme.accentSoft : this.theme.bgCardAlt)))
+              )
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .borderRadius(this.radius.chip)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Text(this.resolveMascotState().line)
+            .fontSize(11)
+            .fontColor(this.theme.fgSub)
+            .lineHeight(15)
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .height(74)
+      .padding({ left: 9, right: 10, top: 8, bottom: 8 })
+      .borderRadius(this.radius.card)
+      .backgroundColor(this.theme.bgCard)
+      .border({
+        width: 1,
+        color: this.mascotHovered ? this.theme.borderHi : this.theme.border
+      })
+      .alignItems(VerticalAlign.Center)
+      .animation({ duration: this.animMs(140), curve: Curve.FastOutSlowIn })
+      .onHover((hover: boolean) => { this.mascotHovered = hover; })
+      .onClick(() => { this.onMascotTap(); })
     }
-    .width('100%')
-    .height(74)
-    .padding({ left: 9, right: 10, top: 8, bottom: 8 })
-    .borderRadius(this.radius.card)
-    .backgroundColor(this.theme.bgCard)
-    .border({
-      width: 1,
-      color: this.mascotHovered ? this.theme.borderHi : this.theme.border
-    })
-    .alignItems(VerticalAlign.Center)
-    .animation({ duration: this.animMs(140), curve: Curve.FastOutSlowIn })
-    .onHover((hover: boolean) => { this.mascotHovered = hover; })
-    .onClick(() => { this.onMascotTap(); })
   }
 
   // Left narrow column: Runtime + Game Package + Quick One-Click + Mascot Companion
   @Builder
   runtimeCard() {
-    Column({ space: 7 }) {
+    Column({ space: this.isShortViewport() ? 4 : 7 }) {
       Row() {
         Row() {
-          this.sectionHeader('运行时', 'RUNTIME')
+          Row({ space: 6 }) {
+            Row()
+              .width(3)
+              .height(this.isShortViewport() ? 12 : 14)
+              .borderRadius(1.5)
+              .backgroundColor(this.theme.accent)
+              .flexShrink(0)
+            Text('运行时')
+              .fontSize(this.isShortViewport() ? 12 : 13)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Bold)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(0)
+            Text('RUNTIME')
+              .fontSize(9)
+              .fontFamily('monospace')
+              .fontColor(this.theme.dim)
+              .letterSpacing(0.6)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
+          }
+          .alignItems(VerticalAlign.Center)
         }.layoutWeight(1)
 
-        Row({ space: 5 }) {
+        Row({ space: this.isShortViewport() ? 4 : 5 }) {
           Button('导入', { type: ButtonType.Normal })
-            .height(24)
+            .height(this.isShortViewport() ? 22 : 24)
             .borderRadius(this.radius.btn)
             .fontSize(10)
             .fontColor(this.theme.fgSub)
             .backgroundColor(this.theme.btnSec)
             .border({ width: 1, color: this.theme.border })
-            .padding({ left: 8, right: 8 })
+            .padding({ left: this.isShortViewport() ? 7 : 8, right: this.isShortViewport() ? 7 : 8 })
             .enabled(!this.busy)
             .onClick(() => { this.quickImportRuntimeZip(); })
 
           Button('管理', { type: ButtonType.Normal })
-            .height(24)
+            .height(this.isShortViewport() ? 22 : 24)
             .borderRadius(this.radius.btn)
             .fontSize(10)
             .fontColor(this.theme.onAccentSoft)
             .backgroundColor(this.theme.accentSoft)
             .border({ width: 1, color: this.theme.borderSoft })
-            .padding({ left: 8, right: 8 })
+            .padding({ left: this.isShortViewport() ? 7 : 8, right: this.isShortViewport() ? 7 : 8 })
             .onClick(() => { router.pushUrl({ url: 'pages/Runtime' }); })
         }
       }
       .width('100%')
 
       // All available ELF runtimes (click any card to switch active runtime for this instance)
-      Column({ space: 6 }) {
+      Column({ space: this.isShortViewport() ? 4 : 6 }) {
         ForEach(this.channels, (c: RuntimeChannel) => {
-          Row({ space: 8 }) {
-            Circle({ width: 7, height: 7 })
+          Row({ space: this.isShortViewport() ? 6 : 8 }) {
+            Circle({ width: this.isShortViewport() ? 6 : 7, height: this.isShortViewport() ? 6 : 7 })
               .fill(!c.installed
                 ? this.theme.warn
                 : (this.runtimeRowCompatError(c) ? this.theme.err : this.theme.ok))
 
-            Column({ space: 3 }) {
-              Row({ space: 6 }) {
+            Column({ space: this.isShortViewport() ? 2 : 3 }) {
+              Row({ space: 5 }) {
                 Text(channelShortLabel(c.channel, c))
-                  .fontSize(12)
+                  .fontSize(this.isShortViewport() ? 11 : 12)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
                   .maxLines(1)
@@ -2080,38 +2184,38 @@ struct Launcher {
                   .layoutWeight(1)
                 if (this.effectiveChannelId() === c.channel) {
                   Text(this.runtimeRowCompatError(c) ? '当前·不兼容' : '当前')
-                    .fontSize(10)
+                    .fontSize(this.isShortViewport() ? 9 : 10)
                     .fontColor(this.theme.accentText)
                     .backgroundColor(this.runtimeRowCompatError(c) ? this.theme.err : this.theme.accent)
-                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .padding({ left: this.isShortViewport() ? 5 : 6, right: this.isShortViewport() ? 5 : 6, top: 1, bottom: 1 })
                     .borderRadius(this.radius.chip)
                 } else if (!c.installed) {
                   Text('未装')
-                    .fontSize(10)
+                    .fontSize(this.isShortViewport() ? 9 : 10)
                     .fontColor(this.theme.warn)
                     .backgroundColor(this.theme.warnSoft)
-                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .padding({ left: this.isShortViewport() ? 5 : 6, right: this.isShortViewport() ? 5 : 6, top: 1, bottom: 1 })
                     .borderRadius(this.radius.chip)
                 } else if (this.runtimeRowCompatError(c)) {
                   Text('不兼容')
-                    .fontSize(10)
+                    .fontSize(this.isShortViewport() ? 9 : 10)
                     .fontColor(this.theme.err)
                     .backgroundColor(this.theme.errSoft)
-                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .padding({ left: this.isShortViewport() ? 5 : 6, right: this.isShortViewport() ? 5 : 6, top: 1, bottom: 1 })
                     .borderRadius(this.radius.chip)
                 } else {
                   Text('兼容')
-                    .fontSize(10)
+                    .fontSize(this.isShortViewport() ? 9 : 10)
                     .fontColor(this.theme.ok)
                     .backgroundColor(this.theme.okSoft)
-                    .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                    .padding({ left: this.isShortViewport() ? 5 : 6, right: this.isShortViewport() ? 5 : 6, top: 1, bottom: 1 })
                     .borderRadius(this.radius.chip)
                 }
               }
               .width('100%')
 
               Text(channelLabel(c.channel, c) + (c.versionName.length > 0 ? (' · ' + c.versionName) : ''))
-                .fontSize(10)
+                .fontSize(this.isShortViewport() ? 9.5 : 10)
                 .fontColor(this.theme.dim)
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -2119,7 +2223,7 @@ struct Launcher {
               Flex({ wrap: FlexWrap.Wrap }) {
                 ForEach(this.runtimeCapLabels(c), (tag: string) => {
                   Text(tag)
-                    .fontSize(9)
+                    .fontSize(this.isShortViewport() ? 8.5 : 9)
                     .fontColor(tag === '.NET' || tag === 'FMOD' || tag === 'Spine'
                       ? this.theme.ok
                       : (tag === 'GDScript' || tag === 'Godot 3' || tag === 'Python' || tag === 'WebView'
@@ -2130,9 +2234,14 @@ struct Launcher {
                       : (tag === 'GDScript' || tag === 'Godot 3' || tag === 'Python' || tag === 'WebView'
                         ? this.theme.infoSoft
                         : this.theme.bgCardAlt))
-                    .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                    .padding({
+                      left: this.isShortViewport() ? 4 : 5,
+                      right: this.isShortViewport() ? 4 : 5,
+                      top: 1,
+                      bottom: 1
+                    })
                     .borderRadius(this.radius.chip)
-                    .margin({ right: 4, top: 2 })
+                    .margin({ right: this.isShortViewport() ? 3 : 4, top: this.isShortViewport() ? 1 : 2 })
                 }, (tag: string) => tag)
               }
               .width('100%')
@@ -2141,7 +2250,12 @@ struct Launcher {
             .layoutWeight(1)
           }
           .width('100%')
-          .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+          .padding({
+            left: this.isShortViewport() ? 8 : 10,
+            right: this.isShortViewport() ? 8 : 10,
+            top: this.isShortViewport() ? 5 : 7,
+            bottom: this.isShortViewport() ? 5 : 7
+          })
           .borderRadius(this.radius.item)
           .backgroundColor(this.effectiveChannelId() === c.channel ? this.theme.accentSoft : this.theme.bgInput)
           .border({
@@ -2158,7 +2272,7 @@ struct Launcher {
           c.versionName + '_' + c.runtimeKind + '_' + this.effectiveChannelId() + '_' + this.activeGameEngineKind())
 
         if (this.activeRuntimeCompat().level === 'error') {
-          Column({ space: 6 }) {
+          Column({ space: this.isShortViewport() ? 4 : 6 }) {
             Text(this.activeRuntimeCompat().reason)
               .fontSize(10)
               .fontColor(this.theme.err)
@@ -2170,10 +2284,10 @@ struct Launcher {
                 this.bestCompatibleForActive()!.channel,
                 this.bestCompatibleForActive()!
               ), { type: ButtonType.Normal })
-                .height(26)
+                .height(this.isShortViewport() ? 24 : 26)
                 .width('100%')
                 .borderRadius(this.radius.btn)
-                .fontSize(11)
+                .fontSize(this.isShortViewport() ? 10 : 11)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.theme.accentText)
                 .backgroundColor(this.theme.accent)
@@ -2185,10 +2299,10 @@ struct Launcher {
                 })
             } else {
               Button('前往导入运行时', { type: ButtonType.Normal })
-                .height(26)
+                .height(this.isShortViewport() ? 24 : 26)
                 .width('100%')
                 .borderRadius(this.radius.btn)
-                .fontSize(11)
+                .fontSize(this.isShortViewport() ? 10 : 11)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.theme.err)
                 .backgroundColor(this.theme.bgCard)
@@ -2197,7 +2311,7 @@ struct Launcher {
             }
           }
           .width('100%')
-          .padding(8)
+          .padding(this.isShortViewport() ? 6 : 8)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.errSoft)
           .border({ width: 1, color: this.theme.err })
@@ -2207,7 +2321,7 @@ struct Launcher {
       .width('100%')
     }
     .width('100%')
-    .padding(10)
+    .padding(this.isShortViewport() ? 7 : 10)
     .borderRadius(this.radius.card)
     .backgroundColor(this.theme.bgCard)
     .border({ width: 1, color: this.theme.border })
@@ -2217,28 +2331,51 @@ struct Launcher {
   gamePackHeaderAndHint() {
     Row() {
       Row() {
-        this.sectionHeader('游戏包', 'GAME PACK')
+        Row({ space: 6 }) {
+          Row()
+            .width(3)
+            .height(this.isShortViewport() ? 12 : 14)
+            .borderRadius(1.5)
+            .backgroundColor(this.theme.accent)
+            .flexShrink(0)
+          Text('游戏包')
+            .fontSize(this.isShortViewport() ? 12 : 13)
+            .fontColor(this.theme.fg)
+            .fontWeight(FontWeight.Bold)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(0)
+          Text('GAME PACK')
+            .fontSize(9)
+            .fontFamily('monospace')
+            .fontColor(this.theme.dim)
+            .letterSpacing(0.6)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+        }
+        .alignItems(VerticalAlign.Center)
       }.layoutWeight(1)
 
-      Row({ space: 5 }) {
+      Row({ space: this.isShortViewport() ? 4 : 5 }) {
         Button('导入', { type: ButtonType.Normal })
-          .height(24)
+          .height(this.isShortViewport() ? 22 : 24)
           .borderRadius(this.radius.btn)
           .fontSize(10)
           .fontColor(this.theme.accentText)
           .fontWeight(FontWeight.Medium)
           .backgroundColor(this.theme.accent)
-          .padding({ left: 8, right: 8 })
+          .padding({ left: this.isShortViewport() ? 7 : 8, right: this.isShortViewport() ? 7 : 8 })
           .onClick(() => { router.pushUrl({ url: 'pages/Import' }); })
 
         Button('扫描', { type: ButtonType.Normal })
-          .height(24)
+          .height(this.isShortViewport() ? 22 : 24)
           .borderRadius(this.radius.btn)
           .fontSize(10)
           .fontColor(this.theme.fgSub)
           .backgroundColor(this.theme.btnSec)
           .border({ width: 1, color: this.theme.border })
-          .padding({ left: 8, right: 8 })
+          .padding({ left: this.isShortViewport() ? 7 : 8, right: this.isShortViewport() ? 7 : 8 })
           .enabled(!this.busy)
           .onClick(() => { this.scanDownload(); })
       }
@@ -2255,11 +2392,16 @@ struct Launcher {
           .fontSize(10)
           .fontColor(this.theme.warn)
           .layoutWeight(1)
-          .maxLines(3)
+          .maxLines(this.isShortViewport() ? 2 : 3)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
-      .padding({ left: 8, right: 8, top: 6, bottom: 6 })
+      .padding({
+        left: this.isShortViewport() ? 7 : 8,
+        right: this.isShortViewport() ? 7 : 8,
+        top: this.isShortViewport() ? 4 : 6,
+        bottom: this.isShortViewport() ? 4 : 6
+      })
       .borderRadius(this.radius.item)
       .backgroundColor(this.theme.warnSoft)
       .border({ width: 1, color: this.theme.warn })
@@ -2270,7 +2412,7 @@ struct Launcher {
   gamePackEmptyState() {
     Column({ space: 3 }) {
       Text('未导入游戏包')
-        .fontSize(12)
+        .fontSize(this.isShortViewport() ? 11 : 12)
         .fontColor(this.theme.warn)
         .fontWeight(FontWeight.Medium)
       Text(isPublic() ? '拖入 .pck / .zip 或一键安装' : '点「导入」选择文件，或「一键安装」')
@@ -2278,7 +2420,7 @@ struct Launcher {
         .fontColor(this.theme.fgSub)
     }
     .width('100%')
-    .padding(10)
+    .padding(this.isShortViewport() ? 8 : 10)
     .borderRadius(this.radius.item)
     .backgroundColor(this.theme.bgCardAlt)
     .border({ width: 1, color: this.theme.border })
@@ -2287,37 +2429,66 @@ struct Launcher {
 
   @Builder
   gamePackList() {
-    Column({ space: 5 }) {
+    Column({ space: this.isShortViewport() ? 4 : 5 }) {
       ForEach(this.versions, (v: VersionMeta) => {
-        Row({ space: 8 }) {
-          Circle({ width: 7, height: 7 })
+        Row({ space: this.isShortViewport() ? 6 : 8 }) {
+          Circle({ width: this.isShortViewport() ? 6 : 7, height: this.isShortViewport() ? 6 : 7 })
             .fill(v.id === this.editVersionId ? this.theme.accent : this.theme.dim)
           Column({ space: 2 }) {
             Text(v.name)
-              .fontSize(12)
+              .fontSize(this.isShortViewport() ? 11 : 12)
               .fontColor(v.id === this.editVersionId ? this.theme.onAccentSoft : this.theme.fg)
               .fontWeight(v.id === this.editVersionId ? FontWeight.Medium : FontWeight.Normal)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Row({ space: 5 }) {
+            Row({ space: 4 }) {
               Text(formatBytes(v.pckBytes))
-                .fontSize(10)
+                .fontSize(this.isShortViewport() ? 9.5 : 10)
                 .fontFamily('monospace')
                 .fontColor(v.id === this.editVersionId ? this.theme.fgSub : this.theme.dim)
               if (!isVersionReady(v.id)) {
-                Text('缺失').fontSize(10).fontColor(this.theme.err)
+                Text('缺失').fontSize(this.isShortViewport() ? 9.5 : 10).fontColor(this.theme.err)
               }
-              this.m3Chip(
-                gameEngineLabel(resolveInstanceEngineKind(undefined, v)),
-                this.theme.info,
-                this.theme.infoSoft
-              )
+              Text(gameEngineLabel(resolveInstanceEngineKind(undefined, v)))
+                .fontSize(this.isShortViewport() ? 9 : 10)
+                .fontColor(this.theme.info)
+                .fontWeight(FontWeight.Medium)
+                .padding({
+                  left: this.isShortViewport() ? 4 : 6,
+                  right: this.isShortViewport() ? 4 : 6,
+                  top: this.isShortViewport() ? 1 : 2,
+                  bottom: this.isShortViewport() ? 1 : 2
+                })
+                .borderRadius(this.radius.chip)
+                .backgroundColor(this.theme.infoSoft)
               // Plan D badge: GPU-native ASTC vs raw desktop textures (STS2).
               if (v.textureFormat === 'astc') {
-                this.m3Chip('ASTC 优化', this.theme.ok, this.theme.okSoft)
+                Text('ASTC 优化')
+                  .fontSize(this.isShortViewport() ? 9 : 10)
+                  .fontColor(this.theme.ok)
+                  .fontWeight(FontWeight.Medium)
+                  .padding({
+                    left: this.isShortViewport() ? 4 : 6,
+                    right: this.isShortViewport() ? 4 : 6,
+                    top: this.isShortViewport() ? 1 : 2,
+                    bottom: this.isShortViewport() ? 1 : 2
+                  })
+                  .borderRadius(this.radius.chip)
+                  .backgroundColor(this.theme.okSoft)
               } else if (v.textureFormat === 'desktop' &&
                 resolveInstanceEngineKind(undefined, v) === 'sts2') {
-                this.m3Chip('原版纹理', this.theme.warn, this.theme.warnSoft)
+                Text('原版纹理')
+                  .fontSize(this.isShortViewport() ? 9 : 10)
+                  .fontColor(this.theme.warn)
+                  .fontWeight(FontWeight.Medium)
+                  .padding({
+                    left: this.isShortViewport() ? 4 : 6,
+                    right: this.isShortViewport() ? 4 : 6,
+                    top: this.isShortViewport() ? 1 : 2,
+                    bottom: this.isShortViewport() ? 1 : 2
+                  })
+                  .borderRadius(this.radius.chip)
+                  .backgroundColor(this.theme.warnSoft)
               }
             }
           }
@@ -2325,7 +2496,12 @@ struct Launcher {
           .layoutWeight(1)
         }
         .width('100%')
-        .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+        .padding({
+          left: this.isShortViewport() ? 8 : 10,
+          right: this.isShortViewport() ? 8 : 10,
+          top: this.isShortViewport() ? 5 : 7,
+          bottom: this.isShortViewport() ? 5 : 7
+        })
         .borderRadius(this.radius.item)
         .backgroundColor(v.id === this.editVersionId ? this.theme.accentSoft : this.theme.bgCardAlt)
         .border({
@@ -2350,10 +2526,10 @@ struct Launcher {
 
   @Builder
   quickInstallCard() {
-    Column({ space: 3 }) {
+    Column({ space: this.isShortViewport() ? 2 : 3 }) {
       Row() {
         Text('快速安装')
-          .fontSize(12)
+          .fontSize(this.isShortViewport() ? 11 : 12)
           .fontColor(this.theme.onTertiarySoft)
           .fontWeight(FontWeight.Medium)
           .layoutWeight(1)
@@ -2364,13 +2540,18 @@ struct Launcher {
       }
       .width('100%')
       Text(isPublic() ? '一键拉取运行时与 Diet 包，或拖拽文件导入' : '一键拉取运行时与 Diet 包（存储于应用沙箱）')
-        .fontSize(10)
+        .fontSize(this.isShortViewport() ? 9.5 : 10)
         .fontColor(this.theme.fgSub)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
-    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
+    .padding({
+      left: this.isShortViewport() ? 8 : 10,
+      right: this.isShortViewport() ? 8 : 10,
+      top: this.isShortViewport() ? 5 : 8,
+      bottom: this.isShortViewport() ? 5 : 8
+    })
     .borderRadius(this.radius.card)
     .backgroundColor(this.theme.tertiarySoft)
     .border({
@@ -2387,37 +2568,43 @@ struct Launcher {
 
   @Builder
   packagesColumn() {
-    if (this.compactLayout) {
-      Scroll() {
-        Column({ space: 8 }) {
-          this.runtimeCard()
+    if (this.compactLayout || this.isShortViewport() || this.isNarrowWidth()) {
+      Column() {
+        Scroll() {
+          Column({ space: this.isShortViewport() ? 5 : 8 }) {
+            this.runtimeCard()
 
-          Column({ space: 7 }) {
-            this.gamePackHeaderAndHint()
-            if (this.versions.length === 0) {
-              this.gamePackEmptyState()
-            } else {
-              this.gamePackList()
+            Column({ space: this.isShortViewport() ? 4 : 7 }) {
+              this.gamePackHeaderAndHint()
+              if (this.versions.length === 0) {
+                this.gamePackEmptyState()
+              } else {
+                this.gamePackList()
+              }
             }
+            .width('100%')
+            .padding(this.isShortViewport() ? 7 : 10)
+            .borderRadius(this.radius.card)
+            .backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border })
+            .alignItems(HorizontalAlign.Start)
+
+            this.quickInstallCard()
+            this.mascotCard()
           }
           .width('100%')
-          .padding(10)
-          .borderRadius(this.radius.card)
-          .backgroundColor(this.theme.bgCard)
-          .border({ width: 1, color: this.theme.border })
           .alignItems(HorizontalAlign.Start)
-
-          this.quickInstallCard()
-          this.mascotCard()
+          .padding({ bottom: 2 })
         }
+        .layoutWeight(1)
         .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .padding({ bottom: 2 })
+        .align(Alignment.TopStart)
+        .scrollBar(BarState.Off)
+        .edgeEffect(EdgeEffect.Spring)
       }
-      .width(this.compactWidth ? 248 : 268)
+      .width(this.isNarrowWidth() ? '100%' : this.leftColWidth())
       .height('100%')
-      .align(Alignment.Top)
-      .scrollBar(BarState.Off)
+      .alignItems(HorizontalAlign.Start)
     } else {
       Column({ space: 8 }) {
         this.runtimeCard()
@@ -2431,8 +2618,10 @@ struct Launcher {
               this.gamePackList()
             }
             .layoutWeight(1)
-            .align(Alignment.Top)
+            .width('100%')
+            .align(Alignment.TopStart)
             .scrollBar(BarState.Off)
+            .edgeEffect(EdgeEffect.Spring)
           }
         }
         .width('100%')
@@ -2446,7 +2635,7 @@ struct Launcher {
         this.quickInstallCard()
         this.mascotCard()
       }
-      .width(this.compactWidth ? 248 : 268)
+      .width(this.leftColWidth())
       .height('100%')
       .alignItems(HorizontalAlign.Start)
     }
@@ -2455,38 +2644,68 @@ struct Launcher {
   // Middle vertical column: Display, Resolution Select, Render Scale, Network, Console
   @Builder
   configColumn() {
-    Column({ space: 6 }) {
+    Column({ space: this.isShortViewport() ? 4 : 6 }) {
       Row() {
         Row() {
-          this.sectionHeader('启动配置', 'LAUNCH CONFIG')
+          Row({ space: 6 }) {
+            Row()
+              .width(3)
+              .height(this.isShortViewport() ? 12 : 14)
+              .borderRadius(1.5)
+              .backgroundColor(this.theme.accent)
+              .flexShrink(0)
+            Text('启动配置')
+              .fontSize(this.isShortViewport() ? 12 : 13)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Bold)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(0)
+            Text('LAUNCH CONFIG')
+              .fontSize(9)
+              .fontFamily('monospace')
+              .fontColor(this.theme.dim)
+              .letterSpacing(0.6)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(1)
+          }
+          .alignItems(VerticalAlign.Center)
         }.layoutWeight(1)
-        this.m3Chip(
-          gameEngineLabel(this.activeGameEngineKind()),
-          this.activeGameEngineKind() === 'sts2' ? this.theme.onAccentSoft : this.theme.info,
-          this.activeGameEngineKind() === 'sts2' ? this.theme.accentSoft : this.theme.infoSoft
-        )
+        Text(gameEngineLabel(this.activeGameEngineKind()))
+          .fontSize(this.isShortViewport() ? 9 : 10)
+          .fontColor(this.activeGameEngineKind() === 'sts2' ? this.theme.onAccentSoft : this.theme.info)
+          .fontWeight(FontWeight.Medium)
+          .padding({
+            left: this.isShortViewport() ? 5 : 6,
+            right: this.isShortViewport() ? 5 : 6,
+            top: this.isShortViewport() ? 1 : 2,
+            bottom: this.isShortViewport() ? 1 : 2
+          })
+          .borderRadius(this.radius.chip)
+          .backgroundColor(this.activeGameEngineKind() === 'sts2' ? this.theme.accentSoft : this.theme.infoSoft)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
       Scroll() {
-        Column({ space: 6 }) {
+        Column({ space: this.isShortViewport() ? 4 : 6 }) {
           // 1. Window Mode, Animation Speed (STS2), Particle Density (STS2) & Resolution Select
-          Column({ space: 5 }) {
-            Row({ space: 8 }) {
+          Column({ space: this.isShortViewport() ? 4 : 5 }) {
+            Row({ space: 6 }) {
               Text('显示模式')
-                .fontSize(11)
+                .fontSize(this.isShortViewport() ? 10.5 : 11)
                 .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
-                .width(52)
+                .width(this.isShortViewport() ? 48 : 52)
 
               Row({ space: 3 }) {
                 ForEach(WINDOW_MODES, (opt: SegmentedOption) => {
                   Button(opt.label, { type: ButtonType.Normal })
-                    .height(24)
+                    .height(this.isShortViewport() ? 22 : 24)
                     .padding({ left: 4, right: 4 })
                     .borderRadius(this.radius.btn)
-                    .fontSize(11)
+                    .fontSize(this.isShortViewport() ? 10 : 11)
                     .fontWeight(this.editWindowMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
                     .layoutWeight(1)
                     .backgroundColor(this.editWindowMode === opt.id ? this.theme.accent : Color.Transparent)
@@ -2508,20 +2727,20 @@ struct Launcher {
             .alignItems(VerticalAlign.Center)
 
             if (this.activeGameEngineKind() === 'sts2') {
-              Row({ space: 8 }) {
+              Row({ space: 6 }) {
                 Text('动画速度')
-                  .fontSize(11)
+                  .fontSize(this.isShortViewport() ? 10.5 : 11)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
-                  .width(52)
+                  .width(this.isShortViewport() ? 48 : 52)
 
                 Row({ space: 3 }) {
                   ForEach(FAST_MODES, (opt: SegmentedOption) => {
                     Button(opt.label, { type: ButtonType.Normal })
-                      .height(24)
+                      .height(this.isShortViewport() ? 22 : 24)
                       .padding({ left: 4, right: 4 })
                       .borderRadius(this.radius.btn)
-                      .fontSize(11)
+                      .fontSize(this.isShortViewport() ? 10 : 11)
                       .fontWeight(this.editFastMode === opt.id ? FontWeight.Medium : FontWeight.Normal)
                       .layoutWeight(1)
                       .backgroundColor(this.editFastMode === opt.id ? this.theme.accent : Color.Transparent)
@@ -2542,20 +2761,20 @@ struct Launcher {
               .width('100%')
               .alignItems(VerticalAlign.Center)
 
-              Row({ space: 8 }) {
+              Row({ space: 6 }) {
                 Text('粒子效果')
-                  .fontSize(11)
+                  .fontSize(this.isShortViewport() ? 10.5 : 11)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
-                  .width(52)
+                  .width(this.isShortViewport() ? 48 : 52)
 
                 Row({ space: 3 }) {
                   ForEach(PARTICLE_MODES, (opt: SegmentedOption) => {
                     Button(opt.label, { type: ButtonType.Normal })
-                      .height(24)
+                      .height(this.isShortViewport() ? 22 : 24)
                       .padding({ left: 4, right: 4 })
                       .borderRadius(this.radius.btn)
-                      .fontSize(11)
+                      .fontSize(this.isShortViewport() ? 10 : 11)
                       .fontWeight(this.editParticleDensity === opt.id ? FontWeight.Medium : FontWeight.Normal)
                       .layoutWeight(1)
                       .backgroundColor(this.editParticleDensity === opt.id ? this.theme.accent : Color.Transparent)
@@ -2578,16 +2797,16 @@ struct Launcher {
             }
 
             // In-game style Resolution Select dropdown
-            Row({ space: 8 }) {
+            Row({ space: 6 }) {
               Text('分辨率')
-                .fontSize(11)
+                .fontSize(this.isShortViewport() ? 10.5 : 11)
                 .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
-                .width(52)
+                .width(this.isShortViewport() ? 48 : 52)
               Select(RES_SELECT_ITEMS)
                 .selected(this.editResIndex)
                 .value(this.currentResSelectLabel())
-                .font({ size: 11, weight: FontWeight.Medium })
+                .font({ size: this.isShortViewport() ? 10.5 : 11, weight: FontWeight.Medium })
                 .fontColor(this.theme.fg)
                 .selectedOptionBgColor(this.theme.accentSoft)
                 .selectedOptionFontColor(this.theme.onAccentSoft)
@@ -2596,7 +2815,7 @@ struct Launcher {
                 .menuBackgroundColor(this.theme.bgCard)
                 .backgroundColor(this.theme.bgInput)
                 .borderRadius(this.radius.input)
-                .height(28)
+                .height(this.isShortViewport() ? 26 : 28)
                 .layoutWeight(1)
                 .onSelect((index: number) => {
                   this.onSelectResolution(index);
@@ -2609,7 +2828,7 @@ struct Launcher {
               Row({ space: 6 }) {
                 TextInput({ text: this.editResWText, placeholder: '宽 (如 1600)' })
                   .layoutWeight(1)
-                  .height(28)
+                  .height(this.isShortViewport() ? 26 : 28)
                   .fontSize(11)
                   .fontFamily('monospace')
                   .fontColor(this.theme.fg)
@@ -2624,7 +2843,7 @@ struct Launcher {
                 Text('×').fontSize(12).fontColor(this.theme.dim)
                 TextInput({ text: this.editResHText, placeholder: '高 (如 900)' })
                   .layoutWeight(1)
-                  .height(28)
+                  .height(this.isShortViewport() ? 26 : 28)
                   .fontSize(11)
                   .fontFamily('monospace')
                   .fontColor(this.theme.fg)
@@ -2641,7 +2860,7 @@ struct Launcher {
             }
           }
           .width('100%')
-          .padding(8)
+          .padding(this.isShortViewport() ? 6 : 8)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgCardAlt)
           .border({ width: 1, color: this.theme.border })
@@ -2650,20 +2869,26 @@ struct Launcher {
           if (this.activeGameEngineKind() === 'sts2' ||
             this.activeGameEngineKind() === 'godot4' ||
             this.activeGameEngineKind() === 'unknown') {
-            Column({ space: 4 }) {
+            Column({ space: this.isShortViewport() ? 3 : 4 }) {
               Row() {
                 Text('渲染倍率')
-                  .fontSize(11)
+                  .fontSize(this.isShortViewport() ? 10.5 : 11)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
                   .layoutWeight(1)
                 Row({ space: 6 }) {
                   Text(this.editScale.toFixed(2) + 'x')
-                    .fontSize(12)
+                    .fontSize(this.isShortViewport() ? 11 : 12)
                     .fontFamily('monospace')
                     .fontColor(this.theme.accent)
                     .fontWeight(FontWeight.Bold)
-                  this.m3Chip(this.scaleHint(this.editScale), this.theme.onAccentSoft, this.theme.accentSoft)
+                  Text(this.scaleHint(this.editScale))
+                    .fontSize(this.isShortViewport() ? 9.5 : 10)
+                    .fontColor(this.theme.onAccentSoft)
+                    .fontWeight(FontWeight.Medium)
+                    .padding({ left: 6, right: 6, top: this.isShortViewport() ? 1 : 2, bottom: this.isShortViewport() ? 1 : 2 })
+                    .borderRadius(this.radius.chip)
+                    .backgroundColor(this.theme.accentSoft)
                 }
                 .alignItems(VerticalAlign.Center)
               }
@@ -2671,7 +2896,7 @@ struct Launcher {
 
               Slider({ value: this.editScale, min: 0.25, max: 1.5, step: 0.05 })
                 .width('100%')
-                .height(26)
+                .height(this.isShortViewport() ? 22 : 26)
                 .selectedColor(this.theme.accent)
                 .trackColor(this.theme.bgTrack)
                 .onChange((v: number) => {
@@ -2682,9 +2907,9 @@ struct Launcher {
               Row({ space: 4 }) {
                 ForEach(SCALE_PRESETS, (preset: number) => {
                   Button(preset.toFixed(2) + 'x', { type: ButtonType.Normal })
-                    .height(22)
+                    .height(this.isShortViewport() ? 20 : 22)
                     .padding({ left: 2, right: 2 })
-                    .fontSize(10)
+                    .fontSize(this.isShortViewport() ? 9.5 : 10)
                     .fontFamily('monospace')
                     .fontWeight(Math.abs(this.editScale - preset) < 0.01 ? FontWeight.Medium : FontWeight.Normal)
                     .layoutWeight(1)
@@ -2705,7 +2930,7 @@ struct Launcher {
               .width('100%')
             }
             .width('100%')
-            .padding(8)
+            .padding(this.isShortViewport() ? 6 : 8)
             .borderRadius(this.radius.item)
             .backgroundColor(this.theme.bgCardAlt)
             .border({ width: 1, color: this.theme.border })
@@ -2713,10 +2938,10 @@ struct Launcher {
 
           // 3. Multiplayer Relay (STS2 only)
           if (this.activeGameEngineKind() === 'sts2') {
-            Column({ space: 4 }) {
+            Column({ space: 3 }) {
               Row() {
                 Text('联机中继')
-                  .fontSize(11)
+                  .fontSize(this.isShortViewport() ? 10.5 : 11)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
                   .layoutWeight(1)
@@ -2733,7 +2958,7 @@ struct Launcher {
               .width('100%')
 
               TextInput({ text: this.editMpHost, placeholder: '可选，如 192.168.1.10:33772' })
-                .height(30)
+                .height(this.isShortViewport() ? 26 : 30)
                 .padding({ left: 8, right: 8, top: 0, bottom: 0 })
                 .backgroundColor(this.theme.bgInput)
                 .fontColor(this.theme.fg)
@@ -2747,7 +2972,7 @@ struct Launcher {
                 })
             }
             .width('100%')
-            .padding(8)
+            .padding(this.isShortViewport() ? 6 : 8)
             .borderRadius(this.radius.item)
             .backgroundColor(this.theme.bgCardAlt)
             .border({ width: 1, color: this.theme.border })
@@ -2755,12 +2980,12 @@ struct Launcher {
           }
 
           // 4. Toggles & Cache
-          Column({ space: 6 }) {
-            Row({ space: 6 }) {
+          Column({ space: this.isShortViewport() ? 4 : 6 }) {
+            Row({ space: this.isShortViewport() ? 4 : 6 }) {
               Row({ space: 2 }) {
                 Column({ space: 1 }) {
                   Text('保持屏幕常亮')
-                    .fontSize(11)
+                    .fontSize(this.isShortViewport() ? 10.5 : 11)
                     .fontColor(this.theme.fg)
                     .fontWeight(FontWeight.Medium)
                     .maxLines(1)
@@ -2775,14 +3000,19 @@ struct Launcher {
 
                 Toggle({ type: ToggleType.Switch, isOn: this.editKeepScreenOn })
                   .selectedColor(this.theme.accent)
-                  .scale({ x: 0.78, y: 0.78 })
+                  .scale({ x: this.isShortViewport() ? 0.72 : 0.78, y: this.isShortViewport() ? 0.72 : 0.78 })
                   .onChange((on: boolean) => {
                     this.editKeepScreenOn = on;
                     this.saveEdits(on ? '已开启屏幕常亮' : '已关闭屏幕常亮');
                   })
               }
               .layoutWeight(1)
-              .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+              .padding({
+                left: this.isShortViewport() ? 6 : 7,
+                right: this.isShortViewport() ? 2 : 3,
+                top: this.isShortViewport() ? 3 : 5,
+                bottom: this.isShortViewport() ? 3 : 5
+              })
               .borderRadius(this.radius.btn)
               .backgroundColor(this.theme.bgInput)
               .border({ width: 1, color: this.editKeepScreenOn ? this.theme.borderSoft : this.theme.border })
@@ -2792,7 +3022,7 @@ struct Launcher {
                 Row({ space: 2 }) {
                   Column({ space: 1 }) {
                     Text('性能优化')
-                      .fontSize(11)
+                      .fontSize(this.isShortViewport() ? 10.5 : 11)
                       .fontColor(this.theme.fg)
                       .fontWeight(FontWeight.Medium)
                       .maxLines(1)
@@ -2807,7 +3037,7 @@ struct Launcher {
 
                   Toggle({ type: ToggleType.Switch, isOn: this.editPerfTuning })
                     .selectedColor(this.theme.accent)
-                    .scale({ x: 0.78, y: 0.78 })
+                    .scale({ x: this.isShortViewport() ? 0.72 : 0.78, y: this.isShortViewport() ? 0.72 : 0.78 })
                     .onChange((on: boolean) => {
                       this.editPerfTuning = on;
                       this.saveSettingsFlag('perfTuningEnabled', on,
@@ -2816,7 +3046,12 @@ struct Launcher {
                     })
                 }
                 .layoutWeight(1)
-                .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+                .padding({
+                  left: this.isShortViewport() ? 6 : 7,
+                  right: this.isShortViewport() ? 2 : 3,
+                  top: this.isShortViewport() ? 3 : 5,
+                  bottom: this.isShortViewport() ? 3 : 5
+                })
                 .borderRadius(this.radius.btn)
                 .backgroundColor(this.theme.bgInput)
                 .border({ width: 1, color: this.editPerfTuning ? this.theme.borderSoft : this.theme.border })
@@ -2826,11 +3061,11 @@ struct Launcher {
             .width('100%')
 
             if (this.activeGameEngineKind() === 'sts2') {
-              Row({ space: 6 }) {
+              Row({ space: this.isShortViewport() ? 4 : 6 }) {
                 Row({ space: 2 }) {
                   Column({ space: 1 }) {
                     Text('诊断探针')
-                      .fontSize(11)
+                      .fontSize(this.isShortViewport() ? 10.5 : 11)
                       .fontColor(this.theme.fg)
                       .fontWeight(FontWeight.Medium)
                       .maxLines(1)
@@ -2845,7 +3080,7 @@ struct Launcher {
 
                   Toggle({ type: ToggleType.Switch, isOn: this.editProbe })
                     .selectedColor(this.theme.accent)
-                    .scale({ x: 0.78, y: 0.78 })
+                    .scale({ x: this.isShortViewport() ? 0.72 : 0.78, y: this.isShortViewport() ? 0.72 : 0.78 })
                     .onChange((on: boolean) => {
                       this.editProbe = on;
                       this.saveSettingsFlag('probeEnabled', on,
@@ -2854,7 +3089,12 @@ struct Launcher {
                     })
                 }
                 .layoutWeight(1)
-                .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+                .padding({
+                  left: this.isShortViewport() ? 6 : 7,
+                  right: this.isShortViewport() ? 2 : 3,
+                  top: this.isShortViewport() ? 3 : 5,
+                  bottom: this.isShortViewport() ? 3 : 5
+                })
                 .borderRadius(this.radius.btn)
                 .backgroundColor(this.theme.bgInput)
                 .border({ width: 1, color: this.editProbe ? this.theme.borderSoft : this.theme.border })
@@ -2863,7 +3103,7 @@ struct Launcher {
                 Row({ space: 2 }) {
                   Column({ space: 1 }) {
                     Text('开发者控制台')
-                      .fontSize(11)
+                      .fontSize(this.isShortViewport() ? 10.5 : 11)
                       .fontColor(this.theme.fg)
                       .fontWeight(FontWeight.Medium)
                       .maxLines(1)
@@ -2878,14 +3118,19 @@ struct Launcher {
 
                   Toggle({ type: ToggleType.Switch, isOn: this.editConsole })
                     .selectedColor(this.theme.accent)
-                    .scale({ x: 0.78, y: 0.78 })
+                    .scale({ x: this.isShortViewport() ? 0.72 : 0.78, y: this.isShortViewport() ? 0.72 : 0.78 })
                     .onChange((on: boolean) => {
                       this.editConsole = on;
                       this.saveEdits(on ? '已开启控制台' : '已关闭控制台');
                     })
                 }
                 .layoutWeight(1)
-                .padding({ left: 7, right: 3, top: 5, bottom: 5 })
+                .padding({
+                  left: this.isShortViewport() ? 6 : 7,
+                  right: this.isShortViewport() ? 2 : 3,
+                  top: this.isShortViewport() ? 3 : 5,
+                  bottom: this.isShortViewport() ? 3 : 5
+                })
                 .borderRadius(this.radius.btn)
                 .backgroundColor(this.theme.bgInput)
                 .border({ width: 1, color: this.editConsole ? this.theme.borderSoft : this.theme.border })
@@ -2899,13 +3144,13 @@ struct Launcher {
             Row() {
               Column({ space: 1 }) {
                 Text('运行缓存')
-                  .fontSize(11)
+                  .fontSize(this.isShortViewport() ? 10.5 : 11)
                   .fontColor(this.theme.fg)
                   .fontWeight(FontWeight.Medium)
                 Text(this.cacheSynced
                   ? '已同步就绪'
                   : (isVersionReady(this.editVersionId) ? '启动时自动同步' : '等待游戏包'))
-                  .fontSize(10)
+                  .fontSize(9.5)
                   .fontColor(this.cacheSynced ? this.theme.ok : this.theme.dim)
               }
               .alignItems(HorizontalAlign.Start)
@@ -2913,7 +3158,7 @@ struct Launcher {
 
               if (isVersionReady(this.editVersionId) && !this.cacheSynced) {
                 Button('预同步', { type: ButtonType.Normal })
-                  .height(23)
+                  .height(this.isShortViewport() ? 21 : 23)
                   .borderRadius(this.radius.btn)
                   .fontSize(10)
                   .fontColor(this.theme.onAccentSoft)
@@ -2922,21 +3167,23 @@ struct Launcher {
                   .enabled(!this.busy)
                   .onClick(() => { this.syncCacheNow(); })
               } else {
-                this.m3Chip(
-                  this.cacheSynced ? '就绪' : '待定',
-                  this.cacheSynced ? this.theme.ok : this.theme.dim,
-                  this.cacheSynced ? this.theme.okSoft : this.theme.bgInput
-                )
+                Text(this.cacheSynced ? '就绪' : '待定')
+                  .fontSize(10)
+                  .fontColor(this.cacheSynced ? this.theme.ok : this.theme.dim)
+                  .fontWeight(FontWeight.Medium)
+                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                  .borderRadius(this.radius.chip)
+                  .backgroundColor(this.cacheSynced ? this.theme.okSoft : this.theme.bgInput)
               }
               if (this.activeGameEngineKind() === 'sts2') {
                 Button('重置着色器', { type: ButtonType.Normal })
-                  .height(23)
+                  .height(this.isShortViewport() ? 21 : 23)
                   .borderRadius(this.radius.btn)
                   .fontSize(10)
                   .fontColor(this.theme.onAccentSoft)
                   .backgroundColor(this.theme.accentSoft)
                   .border({ width: 1, color: this.theme.borderSoft })
-                  .padding({ left: 8, right: 8 })
+                  .padding({ left: this.isShortViewport() ? 6 : 8, right: this.isShortViewport() ? 6 : 8 })
                   .margin({ left: 5 })
                   .enabled(!this.busy)
                   .onClick(() => { this.rewarmShaders(); })
@@ -2945,7 +3192,7 @@ struct Launcher {
             .width('100%')
           }
           .width('100%')
-          .padding(8)
+          .padding(this.isShortViewport() ? 6 : 8)
           .borderRadius(this.radius.item)
           .backgroundColor(this.theme.bgCardAlt)
           .border({ width: 1, color: this.theme.border })
@@ -2956,12 +3203,14 @@ struct Launcher {
         .padding({ bottom: 2 })
       }
       .layoutWeight(1)
-      .align(Alignment.Top)
+      .width('100%')
+      .align(Alignment.TopStart)
       .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
     }
-    .width(this.compactWidth ? 296 : 328)
+    .width(this.isNarrowWidth() ? '100%' : this.middleColWidth())
     .height('100%')
-    .padding(9)
+    .padding(this.isShortViewport() ? 7 : 9)
     .borderRadius(this.radius.card)
     .backgroundColor(this.theme.bgCard)
     .border({ width: 1, color: this.theme.border })
@@ -2971,27 +3220,61 @@ struct Launcher {
   // Right dedicated column: Mods
   @Builder
   modsColumn() {
-    Column({ space: 8 }) {
-      Row({ space: 6 }) {
-        Row({ space: 6 }) {
-          this.sectionHeader('Mod', this.compactWidth ? '' : 'MOD LOADOUT')
+    Column({ space: this.isShortViewport() ? 5 : 8 }) {
+      Row({ space: this.isShortViewport() ? 4 : 6 }) {
+        Row({ space: this.isShortViewport() ? 4 : 6 }) {
+          Row({ space: this.isShortViewport() ? 4 : 6 }) {
+            Row()
+              .width(3)
+              .height(this.isShortViewport() ? 12 : 14)
+              .borderRadius(1.5)
+              .backgroundColor(this.theme.accent)
+              .flexShrink(0)
+            Text('Mod')
+              .fontSize(this.isShortViewport() ? 12 : 13)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Bold)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .flexShrink(0)
+            if (!this.compactWidth) {
+              Text('MOD LOADOUT')
+                .fontSize(9)
+                .fontFamily('monospace')
+                .fontColor(this.theme.dim)
+                .letterSpacing(0.6)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .flexShrink(1)
+            }
+          }
+          .alignItems(VerticalAlign.Center)
           Text(this.modEnabledCount.toString() + ' / ' + this.modTotalCount.toString())
-            .fontSize(10)
+            .fontSize(this.isShortViewport() ? 9.5 : 10)
             .fontFamily('monospace')
             .fontWeight(FontWeight.Medium)
             .fontColor(this.modEnabledCount > 0 ? this.theme.onAccentSoft : this.theme.dim)
             .backgroundColor(this.modEnabledCount > 0 ? this.theme.accentSoft : this.theme.bgCardAlt)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .padding({
+              left: this.isShortViewport() ? 5 : 6,
+              right: this.isShortViewport() ? 5 : 6,
+              top: this.isShortViewport() ? 1 : 2,
+              bottom: this.isShortViewport() ? 1 : 2
+            })
             .borderRadius(this.radius.chip)
         }
         .alignItems(VerticalAlign.Center)
         .layoutWeight(1)
 
-        Row({ space: 5 }) {
+        Row({ space: this.isShortViewport() ? 4 : 5 }) {
           if (this.modTotalCount > 0) {
-            Button(this.modEnabledCount === this.modTotalCount ? '全部禁用' : '全部启用',
-              { type: ButtonType.Normal })
-              .height(26)
+            Button(
+              this.isShortViewport() && this.compactWidth
+                ? (this.modEnabledCount === this.modTotalCount ? '全禁' : '全启')
+                : (this.modEnabledCount === this.modTotalCount ? '全部禁用' : '全部启用'),
+              { type: ButtonType.Normal }
+            )
+              .height(this.isShortViewport() ? 23 : 26)
               .borderRadius(this.radius.btn)
               .fontSize(this.compactWidth ? 10 : 11)
               .fontColor(this.modEnabledCount === this.modTotalCount ? this.theme.fgSub : this.theme.onAccentSoft)
@@ -3000,49 +3283,49 @@ struct Launcher {
                 width: 1,
                 color: this.modEnabledCount === this.modTotalCount ? this.theme.border : this.theme.borderSoft
               })
-              .padding({ left: this.compactWidth ? 7 : 9, right: this.compactWidth ? 7 : 9 })
+              .padding({ left: this.compactWidth ? 6 : 9, right: this.compactWidth ? 6 : 9 })
               .onClick(() => {
                 this.toggleAllMods(this.modEnabledCount !== this.modTotalCount);
               })
           }
 
-          Button('+ 导入 zip', { type: ButtonType.Normal })
-            .height(26)
+          Button(this.isShortViewport() && this.compactWidth ? '+ ZIP' : '+ 导入 zip', { type: ButtonType.Normal })
+            .height(this.isShortViewport() ? 23 : 26)
             .borderRadius(this.radius.btn)
             .fontSize(this.compactWidth ? 10 : 11)
             .fontColor(this.theme.fg)
             .backgroundColor(this.theme.btnSec)
             .border({ width: 1, color: this.theme.border })
-            .padding({ left: this.compactWidth ? 7 : 9, right: this.compactWidth ? 7 : 9 })
+            .padding({ left: this.compactWidth ? 6 : 9, right: this.compactWidth ? 6 : 9 })
             .onClick(() => { this.pickAndAddMods(); })
 
-          Button('+ 文件夹', { type: ButtonType.Normal })
-            .height(26)
+          Button(this.isShortViewport() && this.compactWidth ? '+ 目录' : '+ 文件夹', { type: ButtonType.Normal })
+            .height(this.isShortViewport() ? 23 : 26)
             .borderRadius(this.radius.btn)
             .fontSize(this.compactWidth ? 10 : 11)
             .fontColor(this.theme.fg)
             .backgroundColor(this.theme.btnSec)
             .border({ width: 1, color: this.theme.border })
-            .padding({ left: this.compactWidth ? 7 : 9, right: this.compactWidth ? 7 : 9 })
+            .padding({ left: this.compactWidth ? 6 : 9, right: this.compactWidth ? 6 : 9 })
             .onClick(() => { this.pickAndAddModFolder(); })
         }
       }
       .width('100%')
 
       if (this.modEntries.length === 0) {
-        Column({ space: 6 }) {
+        Column({ space: this.isShortViewport() ? 4 : 6 }) {
           Text('暂无 Mod')
-            .fontSize(13)
+            .fontSize(this.isShortViewport() ? 12 : 13)
             .fontColor(this.theme.fgSub)
             .fontWeight(FontWeight.Medium)
           Text(isPublic()
             ? '拖入 .zip / 文件夹 / .pck / .dll，会自动识别并整理'
             : '点右上角「+ 导入 zip」或「+ 文件夹」导入 Mod')
-            .fontSize(11)
+            .fontSize(this.isShortViewport() ? 10 : 11)
             .fontColor(this.theme.dim)
             .textAlign(TextAlign.Center)
           Text('多层压缩包、一个包含多个 Mod、清单缺字段都能处理')
-            .fontSize(10)
+            .fontSize(this.isShortViewport() ? 9.5 : 10)
             .fontColor(this.theme.dim)
             .textAlign(TextAlign.Center)
         }
@@ -3056,27 +3339,32 @@ struct Launcher {
         .border({ width: 1, color: this.theme.borderSoft, style: BorderStyle.Dashed })
       } else {
         Scroll() {
-          Column({ space: 6 }) {
+          Column({ space: this.isShortViewport() ? 4 : 6 }) {
             ForEach(this.modEntries, (m: ModEntry, idx: number) => {
-              Row({ space: 8 }) {
+              Row({ space: this.isShortViewport() ? 5 : 8 }) {
                 // Monospace order badge (#01, #02, ...)
                 Text('#' + (idx + 1).toString().padStart(2, '0'))
-                  .fontSize(10)
+                  .fontSize(this.isShortViewport() ? 9 : 10)
                   .fontFamily('monospace')
                   .fontWeight(FontWeight.Bold)
                   .fontColor(m.enabled ? this.theme.onAccentSoft : this.theme.dim)
                   .backgroundColor(m.enabled ? this.theme.accentSoft : this.theme.bgCard)
-                  .padding({ left: 5, right: 5, top: 3, bottom: 3 })
+                  .padding({
+                    left: this.isShortViewport() ? 4 : 5,
+                    right: this.isShortViewport() ? 4 : 5,
+                    top: this.isShortViewport() ? 2 : 3,
+                    bottom: this.isShortViewport() ? 2 : 3
+                  })
                   .borderRadius(this.radius.chip)
                   .flexShrink(0)
 
                 // Bounded info column: every row width('100%') + the flexible
                 // text gets layoutWeight(1), so long names/chips ellipsize
                 // instead of pushing into the action buttons.
-                Column({ space: 3 }) {
-                  Row({ space: 5 }) {
+                Column({ space: this.isShortViewport() ? 2 : 3 }) {
+                  Row({ space: 4 }) {
                     Text(m.displayName)
-                      .fontSize(12)
+                      .fontSize(this.isShortViewport() ? 11 : 12)
                       .fontColor(m.enabled ? this.theme.fg : this.theme.fgSub)
                       .fontWeight(FontWeight.Medium)
                       .maxLines(1)
@@ -3084,35 +3372,67 @@ struct Launcher {
                       .layoutWeight(1)
 
                     if (this.versionLabel(m.version).length > 0) {
-                      this.m3Chip(this.versionLabel(m.version), this.theme.fgSub, this.theme.bgCard)
+                      Text(this.versionLabel(m.version))
+                        .fontSize(this.isShortViewport() ? 9 : 10)
+                        .fontColor(this.theme.fgSub)
+                        .fontWeight(FontWeight.Medium)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .borderRadius(this.radius.chip)
+                        .backgroundColor(this.theme.bgCard)
                     }
                     if (m.hasDll) {
-                      this.m3Chip('DLL', this.theme.ok, this.theme.okSoft)
+                      Text('DLL')
+                        .fontSize(this.isShortViewport() ? 9 : 10)
+                        .fontColor(this.theme.ok)
+                        .fontWeight(FontWeight.Medium)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .borderRadius(this.radius.chip)
+                        .backgroundColor(this.theme.okSoft)
                     }
                     if (this.modIncompatReason(m).length > 0) {
-                      this.m3Chip(this.modIncompatReason(m), this.theme.err, this.theme.errSoft)
+                      Text(this.modIncompatReason(m))
+                        .fontSize(this.isShortViewport() ? 9 : 10)
+                        .fontColor(this.theme.err)
+                        .fontWeight(FontWeight.Medium)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .borderRadius(this.radius.chip)
+                        .backgroundColor(this.theme.errSoft)
                     }
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
 
-                  Row({ space: 5 }) {
+                  Row({ space: 4 }) {
                     if (m.kind === 'autoload') {
-                      this.m3Chip('脚本', this.theme.info, this.theme.infoSoft)
+                      Text('脚本')
+                        .fontSize(this.isShortViewport() ? 9 : 10)
+                        .fontColor(this.theme.info)
+                        .fontWeight(FontWeight.Medium)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .borderRadius(this.radius.chip)
+                        .backgroundColor(this.theme.infoSoft)
                     }
                     if (m.isDirEntry) {
-                      this.m3Chip('目录', this.theme.fgSub, this.theme.bgCard)
+                      Text('目录')
+                        .fontSize(this.isShortViewport() ? 9 : 10)
+                        .fontColor(this.theme.fgSub)
+                        .fontWeight(FontWeight.Medium)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .borderRadius(this.radius.chip)
+                        .backgroundColor(this.theme.bgCard)
                     } else if (m.kind === 'content') {
-                      this.m3Chip(
-                        m.hasManifest ? '资源' : '缺清单',
-                        m.hasManifest ? this.theme.info : this.theme.warn,
-                        m.hasManifest ? this.theme.infoSoft : this.theme.warnSoft
-                      )
+                      Text(m.hasManifest ? '资源' : '缺清单')
+                        .fontSize(this.isShortViewport() ? 9 : 10)
+                        .fontColor(m.hasManifest ? this.theme.info : this.theme.warn)
+                        .fontWeight(FontWeight.Medium)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .borderRadius(this.radius.chip)
+                        .backgroundColor(m.hasManifest ? this.theme.infoSoft : this.theme.warnSoft)
                     }
                     Text(m.fileName + ' · ' + (m.isDirEntry
                       ? (m.files.toString() + ' 文件 · ' + formatBytes(m.bytes))
                       : formatBytes(m.bytes)))
-                      .fontSize(10)
+                      .fontSize(this.isShortViewport() ? 9.5 : 10)
                       .fontFamily('monospace')
                       .fontColor(this.theme.dim)
                       .maxLines(1)
@@ -3126,15 +3446,15 @@ struct Launcher {
                 .layoutWeight(1)
                 .constraintSize({ minWidth: 0 })
 
-                Row({ space: 4 }) {
+                Row({ space: this.isShortViewport() ? 3 : 4 }) {
                   Stack({ alignContent: Alignment.Center }) {
                     Text('↑')
-                      .fontSize(12)
+                      .fontSize(this.isShortViewport() ? 11 : 12)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(this.theme.fg)
                   }
-                  .width(24)
-                  .height(24)
+                  .width(this.isShortViewport() ? 22 : 24)
+                  .height(this.isShortViewport() ? 22 : 24)
                   .borderRadius(this.radius.btn)
                   .backgroundColor(this.theme.bgCard)
                   .border({ width: 1, color: this.theme.borderSoft })
@@ -3148,12 +3468,12 @@ struct Launcher {
 
                   Stack({ alignContent: Alignment.Center }) {
                     Text('↓')
-                      .fontSize(12)
+                      .fontSize(this.isShortViewport() ? 11 : 12)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(this.theme.fg)
                   }
-                  .width(24)
-                  .height(24)
+                  .width(this.isShortViewport() ? 22 : 24)
+                  .height(this.isShortViewport() ? 22 : 24)
                   .borderRadius(this.radius.btn)
                   .backgroundColor(this.theme.bgCard)
                   .border({ width: 1, color: this.theme.borderSoft })
@@ -3167,12 +3487,12 @@ struct Launcher {
 
                   Stack({ alignContent: Alignment.Center }) {
                     Text('×')
-                      .fontSize(13)
+                      .fontSize(this.isShortViewport() ? 12 : 13)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(this.theme.err)
                   }
-                  .width(24)
-                  .height(24)
+                  .width(this.isShortViewport() ? 22 : 24)
+                  .height(this.isShortViewport() ? 22 : 24)
                   .borderRadius(this.radius.btn)
                   .backgroundColor(this.theme.errSoft)
                   .border({ width: 1, color: this.theme.border })
@@ -3180,14 +3500,19 @@ struct Launcher {
 
                   Toggle({ type: ToggleType.Switch, isOn: m.enabled })
                     .selectedColor(this.theme.accent)
-                    .scale({ x: 0.86, y: 0.86 })
+                    .scale({ x: this.isShortViewport() ? 0.78 : 0.86, y: this.isShortViewport() ? 0.78 : 0.86 })
                     .onChange((on: boolean) => { this.toggleMod(m.fileName, on); })
                 }
                 .alignItems(VerticalAlign.Center)
                 .flexShrink(0)
               }
               .width('100%')
-              .padding({ left: 10, right: 8, top: 7, bottom: 7 })
+              .padding({
+                left: this.isShortViewport() ? 7 : 10,
+                right: this.isShortViewport() ? 5 : 8,
+                top: this.isShortViewport() ? 5 : 7,
+                bottom: this.isShortViewport() ? 5 : 7
+              })
               .borderRadius(this.radius.item)
               .backgroundColor(m.enabled ? this.theme.bgCardAlt : this.theme.bgInput)
               .border({
@@ -3206,13 +3531,15 @@ struct Launcher {
           .padding({ bottom: 4 })
         }
         .layoutWeight(1)
-        .align(Alignment.Top)
+        .width('100%')
+        .align(Alignment.TopStart)
         .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring)
       }
     }
     .layoutWeight(1)
     .height('100%')
-    .padding(11)
+    .padding(this.isShortViewport() ? 7 : 11)
     .borderRadius(this.radius.card)
     .backgroundColor(this.theme.bgCard)
     .border({ width: 1, color: this.theme.border })
@@ -3235,7 +3562,13 @@ struct Launcher {
               .fontColor(this.theme.accent)
               .fontWeight(FontWeight.Medium)
             if (this.progressStepText.length > 0) {
-              this.m3Chip(this.progressStepText, this.theme.onAccentSoft, this.theme.accentSoft)
+              Text(this.progressStepText)
+                .fontSize(10)
+                .fontColor(this.theme.onAccentSoft)
+                .fontWeight(FontWeight.Medium)
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(this.radius.chip)
+                .backgroundColor(this.theme.accentSoft)
             }
             Text(this.progressDetail)
               .fontSize(11)
@@ -3328,22 +3661,22 @@ struct Launcher {
       }
 
       Button({ type: ButtonType.Normal }) {
-        Row({ space: 7 }) {
+        Row({ space: this.isShortViewport() ? 5 : 7 }) {
           if (this.busy) {
             LoadingProgress()
-              .width(15)
-              .height(15)
+              .width(this.isShortViewport() ? 13 : 15)
+              .height(this.isShortViewport() ? 13 : 15)
               .color(this.theme.dim)
           }
           Text(this.busy ? '准备中…' : '启动游戏')
-            .fontSize(13)
+            .fontSize(this.isShortViewport() ? 12 : 13)
             .fontWeight(FontWeight.Bold)
             .fontColor(isVersionReady(this.editVersionId) && !this.busy ? this.theme.accentText : this.theme.dim)
         }
       }
-      .height(40)
+      .height(this.isShortViewport() ? 33 : 40)
       .borderRadius(this.radius.btn)
-      .padding({ left: 26, right: 26 })
+      .padding({ left: this.isShortViewport() ? 18 : 26, right: this.isShortViewport() ? 18 : 26 })
       .backgroundColor(isVersionReady(this.editVersionId) && !this.busy ? this.theme.accent : this.theme.bgTrack)
       .scale({ x: this.launchPressed ? 0.97 : 1.0, y: this.launchPressed ? 0.97 : 1.0 })
       .animation({ duration: this.animMs(120), curve: Curve.FastOutSlowIn })
@@ -3358,8 +3691,13 @@ struct Launcher {
       .onClick(() => { this.launchGame(); })
     }
     .width('100%')
-    .height(60)
-    .padding({ left: 16, right: 16 })
+    .height(this.isShortViewport() ? 44 : 60)
+    .padding({
+      left: this.isShortViewport() ? 12 : 16,
+      right: this.isShortViewport() ? 12 : 16,
+      top: this.isShortViewport() ? 5 : 0,
+      bottom: this.isShortViewport() ? 5 : 0
+    })
     .backgroundColor(this.theme.bgDock)
     .border({ width: { top: 1 }, color: this.theme.border })
     .alignItems(VerticalAlign.Center)
@@ -3398,53 +3736,6 @@ struct Launcher {
 
   // One-Click Install Modal
   @Builder
-  oneClickStepRow(title: string, note: string, checked: boolean, status: StepStatus, onToggle: (on: boolean) => void) {
-    Row({ space: 12 }) {
-      if (status === 'running') {
-        LoadingProgress()
-          .width(18)
-          .height(18)
-          .color(this.theme.accent)
-      } else {
-        Circle({ width: 9, height: 9 })
-          .fill(this.stepColor(status))
-      }
-
-      Column({ space: 2 }) {
-        Row({ space: 8 }) {
-          Text(title)
-            .fontSize(13)
-            .fontColor(this.theme.fg)
-            .fontWeight(FontWeight.Medium)
-          this.m3Chip(
-            this.stepLabel(status),
-            this.stepColor(status),
-            status === 'done' ? this.theme.okSoft : (status === 'error' ? this.theme.errSoft : this.theme.bgCard)
-          )
-        }
-        Text(note)
-          .fontSize(11)
-          .fontColor(this.theme.dim)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
-      Toggle({ type: ToggleType.Switch, isOn: checked })
-        .selectedColor(this.theme.accent)
-        .enabled(!this.ocRunning)
-        .onChange((on: boolean) => { onToggle(on); })
-    }
-    .width('100%')
-    .padding(12)
-    .borderRadius(this.radius.item)
-    .backgroundColor(this.theme.bgCardAlt)
-    .border({ width: status === 'running' ? 1 : 0, color: this.theme.borderHi })
-    .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
-  }
-
-  @Builder
   oneClickModal() {
     Stack() {
       Column()
@@ -3458,15 +3749,15 @@ struct Launcher {
         })
 
       Scroll() {
-        Column({ space: 14 }) {
+        Column({ space: this.isShortViewport() ? 8 : 14 }) {
           Row() {
             Column({ space: 3 }) {
               Text('一键安装')
-                .fontSize(18)
+                .fontSize(this.isShortViewport() ? 16 : 18)
                 .fontColor(this.theme.fg)
                 .fontWeight(FontWeight.Medium)
               Text('下载并自动部署 3.0 CoreCLR ZIP 运行时与 Diet 精简游戏包')
-                .fontSize(12)
+                .fontSize(this.isShortViewport() ? 11 : 12)
                 .fontColor(this.theme.fgSub)
             }
             .alignItems(HorizontalAlign.Start)
@@ -3476,16 +3767,16 @@ struct Launcher {
               QuarkBackupButton({
                 theme: this.theme,
                 radius: this.radius,
-                btnHeight: 30,
+                btnHeight: this.isShortViewport() ? 26 : 30,
                 onOpen: () => { this.showQuarkBackup = true; }
               })
 
               if (!this.ocRunning) {
                 Button('×', { type: ButtonType.Normal })
-                  .width(30)
-                  .height(30)
+                  .width(this.isShortViewport() ? 26 : 30)
+                  .height(this.isShortViewport() ? 26 : 30)
                   .borderRadius(this.radius.btn)
-                  .fontSize(16)
+                  .fontSize(this.isShortViewport() ? 14 : 16)
                   .fontColor(this.theme.fgSub)
                   .backgroundColor(this.theme.btnSec)
                   .onClick(() => { this.showOneClick = false; })
@@ -3498,9 +3789,9 @@ struct Launcher {
           Row({ space: 4 }) {
             ForEach(SOURCE_OPTIONS, (opt: SegmentedOption) => {
               Button(opt.label, { type: ButtonType.Normal })
-                .height(30)
+                .height(this.isShortViewport() ? 26 : 30)
                 .borderRadius(this.radius.btn)
-                .fontSize(12)
+                .fontSize(this.isShortViewport() ? 11 : 12)
                 .layoutWeight(1)
                 .backgroundColor(this.ocSourceMode === opt.id ? this.theme.accentSoft : Color.Transparent)
                 .fontColor(this.ocSourceMode === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
@@ -3538,7 +3829,7 @@ struct Launcher {
               text: this.ocMirrorUrl,
               placeholder: '可选镜像基址或 release.json（如 http://192.168.31.10:8765/）'
             })
-              .height(36)
+              .height(this.isShortViewport() ? 32 : 36)
               .padding({ left: 10, right: 10, top: 0, bottom: 0 })
               .fontSize(12)
               .fontColor(this.theme.fg)
@@ -3557,21 +3848,102 @@ struct Launcher {
           .width('100%')
           .alignItems(HorizontalAlign.Start)
 
-          Column({ space: 8 }) {
-            this.oneClickStepRow(
-              'CoreCLR 运行时（ZIP）',
-              this.ocRuntimeNote,
-              this.ocInstallRuntime,
-              this.ocRuntimeStatus,
-              (on: boolean) => { this.ocInstallRuntime = on; }
-            )
-            this.oneClickStepRow(
-              'Diet 精简游戏包',
-              this.ocDietNote,
-              this.ocInstallDiet,
-              this.ocDietStatus,
-              (on: boolean) => { this.ocInstallDiet = on; }
-            )
+          Column({ space: this.isShortViewport() ? 6 : 8 }) {
+            Row({ space: 12 }) {
+              if (this.ocRuntimeStatus === 'running') {
+                LoadingProgress()
+                  .width(18)
+                  .height(18)
+                  .color(this.theme.accent)
+              } else {
+                Circle({ width: 9, height: 9 })
+                  .fill(this.stepColor(this.ocRuntimeStatus))
+              }
+
+              Column({ space: 2 }) {
+                Row({ space: 8 }) {
+                  Text('CoreCLR 运行时（ZIP）')
+                    .fontSize(this.isShortViewport() ? 12 : 13)
+                    .fontColor(this.theme.fg)
+                    .fontWeight(FontWeight.Medium)
+                  Text(this.stepLabel(this.ocRuntimeStatus))
+                    .fontSize(10)
+                    .fontColor(this.stepColor(this.ocRuntimeStatus))
+                    .fontWeight(FontWeight.Medium)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(this.radius.chip)
+                    .backgroundColor(this.ocRuntimeStatus === 'done'
+                      ? this.theme.okSoft
+                      : (this.ocRuntimeStatus === 'error' ? this.theme.errSoft : this.theme.bgCard))
+                }
+                Text(this.ocRuntimeNote)
+                  .fontSize(11)
+                  .fontColor(this.theme.dim)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.ocInstallRuntime })
+                .selectedColor(this.theme.accent)
+                .enabled(!this.ocRunning)
+                .onChange((on: boolean) => { this.ocInstallRuntime = on; })
+            }
+            .width('100%')
+            .padding(this.isShortViewport() ? 8 : 12)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgCardAlt)
+            .border({ width: this.ocRuntimeStatus === 'running' ? 1 : 0, color: this.theme.borderHi })
+            .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
+
+            Row({ space: 12 }) {
+              if (this.ocDietStatus === 'running') {
+                LoadingProgress()
+                  .width(18)
+                  .height(18)
+                  .color(this.theme.accent)
+              } else {
+                Circle({ width: 9, height: 9 })
+                  .fill(this.stepColor(this.ocDietStatus))
+              }
+
+              Column({ space: 2 }) {
+                Row({ space: 8 }) {
+                  Text('Diet 精简游戏包')
+                    .fontSize(this.isShortViewport() ? 12 : 13)
+                    .fontColor(this.theme.fg)
+                    .fontWeight(FontWeight.Medium)
+                  Text(this.stepLabel(this.ocDietStatus))
+                    .fontSize(10)
+                    .fontColor(this.stepColor(this.ocDietStatus))
+                    .fontWeight(FontWeight.Medium)
+                    .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                    .borderRadius(this.radius.chip)
+                    .backgroundColor(this.ocDietStatus === 'done'
+                      ? this.theme.okSoft
+                      : (this.ocDietStatus === 'error' ? this.theme.errSoft : this.theme.bgCard))
+                }
+                Text(this.ocDietNote)
+                  .fontSize(11)
+                  .fontColor(this.theme.dim)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.ocInstallDiet })
+                .selectedColor(this.theme.accent)
+                .enabled(!this.ocRunning)
+                .onChange((on: boolean) => { this.ocInstallDiet = on; })
+            }
+            .width('100%')
+            .padding(this.isShortViewport() ? 8 : 12)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgCardAlt)
+            .border({ width: this.ocDietStatus === 'running' ? 1 : 0, color: this.theme.borderHi })
+            .animation({ duration: this.animMs(160), curve: Curve.FastOutSlowIn })
           }
           .width('100%')
 
@@ -3607,7 +3979,7 @@ struct Launcher {
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
             .width('100%')
-            .padding(12)
+            .padding(this.isShortViewport() ? 8 : 12)
             .borderRadius(this.radius.item)
             .backgroundColor(this.theme.bgInput)
           } else if (this.ocMessage.length > 0) {
@@ -3615,7 +3987,7 @@ struct Launcher {
               .fontSize(12)
               .fontColor(this.ocRuntimeStatus === 'error' || this.ocDietStatus === 'error' ? this.theme.err : this.theme.ok)
               .width('100%')
-              .padding(10)
+              .padding(this.isShortViewport() ? 8 : 10)
               .borderRadius(this.radius.item)
               .backgroundColor(this.theme.bgInput)
           }
@@ -3623,27 +3995,27 @@ struct Launcher {
           Row({ space: 10 }) {
             if (this.ocRunning) {
               Button('取消下载', { type: ButtonType.Normal })
-                .height(38)
+                .height(this.isShortViewport() ? 34 : 38)
                 .borderRadius(this.radius.btn)
-                .fontSize(13)
+                .fontSize(this.isShortViewport() ? 12 : 13)
                 .fontColor(this.theme.err)
                 .backgroundColor(this.theme.errSoft)
                 .layoutWeight(1)
                 .onClick(() => { this.cancelActiveDownload(); })
             } else {
               Button('关闭', { type: ButtonType.Normal })
-                .height(38)
+                .height(this.isShortViewport() ? 34 : 38)
                 .borderRadius(this.radius.btn)
-                .fontSize(13)
+                .fontSize(this.isShortViewport() ? 12 : 13)
                 .fontColor(this.theme.fgSub)
                 .backgroundColor(this.theme.btnSec)
-                .width(100)
+                .width(this.isShortViewport() ? 88 : 100)
                 .onClick(() => { this.showOneClick = false; })
 
               Button('开始安装', { type: ButtonType.Normal })
-                .height(38)
+                .height(this.isShortViewport() ? 34 : 38)
                 .borderRadius(this.radius.btn)
-                .fontSize(13)
+                .fontSize(this.isShortViewport() ? 12 : 13)
                 .fontWeight(FontWeight.Medium)
                 .fontColor(this.ocInstallRuntime || this.ocInstallDiet ? this.theme.accentText : this.theme.dim)
                 .backgroundColor(this.ocInstallRuntime || this.ocInstallDiet ? this.theme.accent : this.theme.bgTrack)
@@ -3656,10 +4028,12 @@ struct Launcher {
         }
         .width('100%')
       }
-      .width('92%')
-      .constraintSize({ maxWidth: 480, maxHeight: '92%' })
-      .scrollBar(BarState.Off)
-      .padding(20)
+      .width(this.isShortViewport() ? '94%' : '92%')
+      .constraintSize({ maxWidth: 480, maxHeight: '90%' })
+      .align(Alignment.TopStart)
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
+      .padding(this.isShortViewport() ? 12 : 20)
       .borderRadius(this.radius.modal)
       .backgroundColor(this.theme.bgCard)
       .border({ width: 1, color: this.theme.border })
@@ -3677,10 +4051,10 @@ struct Launcher {
 
   @Builder
   permissionBanner() {
-    Row({ space: 10 }) {
+    Row({ space: this.isShortViewport() ? 8 : 10 }) {
       Column({ space: 2 }) {
         Text('需要下载目录权限')
-          .fontSize(12)
+          .fontSize(this.isShortViewport() ? 11 : 12)
           .fontColor(this.theme.warn)
           .fontWeight(FontWeight.Medium)
         Text('授予 Download/HSL 读写权限后即可初始化配置、下载游戏包与导入 Mod')
@@ -3693,17 +4067,22 @@ struct Launcher {
       .layoutWeight(1)
 
       Button('授予权限', { type: ButtonType.Normal })
-        .height(28)
+        .height(this.isShortViewport() ? 24 : 28)
         .borderRadius(this.radius.btn)
-        .padding({ left: 12, right: 12 })
-        .fontSize(11)
+        .padding({ left: this.isShortViewport() ? 10 : 12, right: this.isShortViewport() ? 10 : 12 })
+        .fontSize(this.isShortViewport() ? 10 : 11)
         .fontWeight(FontWeight.Medium)
         .fontColor(this.theme.accentText)
         .backgroundColor(this.theme.accent)
         .onClick(() => { this.requestPermFromUi(); })
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+    .padding({
+      left: this.isShortViewport() ? 10 : 14,
+      right: this.isShortViewport() ? 10 : 14,
+      top: this.isShortViewport() ? 4 : 8,
+      bottom: this.isShortViewport() ? 4 : 8
+    })
     .backgroundColor(this.theme.warnSoft)
     .border({ width: { bottom: 1 }, color: this.theme.warn })
     .alignItems(VerticalAlign.Center)
@@ -3713,7 +4092,7 @@ struct Launcher {
   jitAclBanner() {
     Row({ space: 8 }) {
       Text('当前签名未授予 ALLOW_WRITABLE_CODE_MEMORY (JIT ACL)，启动游戏将被系统拦截；真机请使用 HoKit / DevEco 带 ACL 签名')
-        .fontSize(11)
+        .fontSize(this.isShortViewport() ? 10 : 11)
         .fontColor(this.theme.err)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -3726,7 +4105,12 @@ struct Launcher {
         .onClick(() => { this.jitBannerDismissed = true; })
     }
     .width('100%')
-    .padding({ left: 14, right: 14, top: 5, bottom: 5 })
+    .padding({
+      left: this.isShortViewport() ? 10 : 14,
+      right: this.isShortViewport() ? 10 : 14,
+      top: this.isShortViewport() ? 3 : 5,
+      bottom: this.isShortViewport() ? 3 : 5
+    })
     .backgroundColor(this.theme.errSoft)
     .border({ width: { bottom: 1 }, color: this.theme.err })
     .alignItems(VerticalAlign.Center)
@@ -3745,27 +4129,72 @@ struct Launcher {
           this.jitAclBanner()
         }
 
-        Row({ space: 10 }) {
-          this.packagesColumn()
-          this.configColumn()
-          this.modsColumn()
+        if (this.isNarrowWidth()) {
+          Column({ space: 6 }) {
+            Row({ space: 4 }) {
+              Button('运行时与游戏包', { type: ButtonType.Normal })
+                .height(28)
+                .layoutWeight(1)
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontWeight(this.compactTab === 0 ? FontWeight.Medium : FontWeight.Normal)
+                .backgroundColor(this.compactTab === 0 ? this.theme.accent : Color.Transparent)
+                .fontColor(this.compactTab === 0 ? this.theme.accentText : this.theme.fgSub)
+                .onClick(() => { this.compactTab = 0; })
+
+              Button('启动配置', { type: ButtonType.Normal })
+                .height(28)
+                .layoutWeight(1)
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontWeight(this.compactTab === 1 ? FontWeight.Medium : FontWeight.Normal)
+                .backgroundColor(this.compactTab === 1 ? this.theme.accent : Color.Transparent)
+                .fontColor(this.compactTab === 1 ? this.theme.accentText : this.theme.fgSub)
+                .onClick(() => { this.compactTab = 1; })
+
+              Button('Mod (' + this.modEnabledCount.toString() + '/' + this.modTotalCount.toString() + ')',
+                { type: ButtonType.Normal })
+                .height(28)
+                .layoutWeight(1)
+                .borderRadius(this.radius.btn)
+                .fontSize(11)
+                .fontWeight(this.compactTab === 2 ? FontWeight.Medium : FontWeight.Normal)
+                .backgroundColor(this.compactTab === 2 ? this.theme.accent : Color.Transparent)
+                .fontColor(this.compactTab === 2 ? this.theme.accentText : this.theme.fgSub)
+                .onClick(() => { this.compactTab = 2; })
+            }
+            .width('100%')
+            .padding(2)
+            .borderRadius(this.radius.item)
+            .backgroundColor(this.theme.bgCard)
+            .border({ width: 1, color: this.theme.border })
+
+            Row() {
+              if (this.compactTab === 0) {
+                this.packagesColumn()
+              } else if (this.compactTab === 1) {
+                this.configColumn()
+              } else {
+                this.modsColumn()
+              }
+            }
+            .width('100%')
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .padding(this.isShortViewport() ? 6 : 8)
+        } else {
+          Row({ space: this.isShortViewport() ? 6 : 10 }) {
+            this.packagesColumn()
+            this.configColumn()
+            this.modsColumn()
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .padding(this.isShortViewport() ? 6 : 10)
+          .alignItems(VerticalAlign.Top)
         }
-        .width('100%')
-        .layoutWeight(1)
-        .padding(10)
-        .alignItems(VerticalAlign.Top)
-        .onAreaChange((_oldVal: Area, newVal: Area) => {
-          const h: number = Number(newVal.height);
-          const w: number = Number(newVal.width);
-          const nextCompactH: boolean = h > 0 && h < 380;
-          const nextCompactW: boolean = w > 0 && w < 920;
-          if (nextCompactH !== this.compactLayout) {
-            this.compactLayout = nextCompactH;
-          }
-          if (nextCompactW !== this.compactWidth) {
-            this.compactWidth = nextCompactW;
-          }
-        })
 
         this.launchDock()
       }
@@ -3793,6 +4222,24 @@ struct Launcher {
     .width('100%')
     .height('100%')
     .backgroundColor(this.theme.bgRoot)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      const h: number = Number(newVal.height);
+      if (w > 0 && w !== this.winW) {
+        this.winW = w;
+      }
+      if (h > 0 && h !== this.winH) {
+        this.winH = h;
+      }
+      const nextCompactH: boolean = h > 0 && h < 520;
+      const nextCompactW: boolean = w > 0 && w < 960;
+      if (nextCompactH !== this.compactLayout) {
+        this.compactLayout = nextCompactH;
+      }
+      if (nextCompactW !== this.compactWidth) {
+        this.compactWidth = nextCompactW;
+      }
+    })
     .allowDrop([
       uniformTypeDescriptor.UniformDataType.FILE_URI,
       uniformTypeDescriptor.UniformDataType.FILE,

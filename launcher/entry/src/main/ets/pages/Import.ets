@@ -1,6 +1,6 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
-import { zlib } from '@kit.BasicServicesKit';
+import { zlib, deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { router } from '@kit.ArkUI';
 import {
@@ -71,8 +71,21 @@ struct Import {
   @State ocReady: boolean = false;
   @State zipRuntimeInstalled: boolean = false;
   @State showQuarkBackup: boolean = false;
+  @State winW: number = 0;
+  @State winH: number = 0;
 
   private cancelToken: DownloadCancelToken | undefined = undefined;
+
+  private isShortViewport(): boolean {
+    if (this.winH > 0) {
+      return this.winH < 520;
+    }
+    return deviceInfo.deviceType === 'phone';
+  }
+
+  private isNarrowWidth(): boolean {
+    return this.winW > 0 && this.winW < 600;
+  }
 
   onColorModeChange(): void {
     const s = loadLauncherSettings();
@@ -431,12 +444,69 @@ struct Import {
   }
 
   @Builder
+  stepRuntimeCard() {
+    Row({ space: 8 }) {
+      Circle({ width: 8, height: 8 }).fill(this.stepColor(this.ocRuntimeStatus))
+      Column({ space: 2 }) {
+        Row({ space: 6 }) {
+          Text('CoreCLR 运行时').fontSize(12).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+          if (this.zipRuntimeInstalled && this.ocRuntimeStatus === 'idle') {
+            Text('已安装')
+              .fontSize(10).fontColor(this.theme.ok).backgroundColor(this.theme.okSoft)
+              .padding({ left: 6, right: 6, top: 1, bottom: 1 }).borderRadius(this.radius.chip)
+          } else {
+            Text(this.stepLabel(this.ocRuntimeStatus))
+              .fontSize(10).fontColor(this.stepColor(this.ocRuntimeStatus))
+          }
+        }
+        Text(this.ocRuntimeNote).fontSize(10).fontColor(this.theme.dim)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: this.ocInstallRuntime })
+        .selectedColor(this.theme.accent)
+        .enabled(!this.ocRunning)
+        .onChange((on: boolean) => { this.ocInstallRuntime = on; })
+    }
+    .width('100%')
+    .padding(this.isShortViewport() ? 8 : 10)
+    .borderRadius(this.radius.item)
+    .backgroundColor(this.theme.bgCardAlt)
+  }
+
+  @Builder
+  stepDietCard() {
+    Row({ space: 8 }) {
+      Circle({ width: 8, height: 8 }).fill(this.stepColor(this.ocDietStatus))
+      Column({ space: 2 }) {
+        Row({ space: 6 }) {
+          Text('Diet 游戏包').fontSize(12).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+          Text(this.stepLabel(this.ocDietStatus))
+            .fontSize(10).fontColor(this.stepColor(this.ocDietStatus))
+        }
+        Text(this.ocDietNote).fontSize(10).fontColor(this.theme.dim)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: this.ocInstallDiet })
+        .selectedColor(this.theme.accent)
+        .enabled(!this.ocRunning)
+        .onChange((on: boolean) => { this.ocInstallDiet = on; })
+    }
+    .width('100%')
+    .padding(this.isShortViewport() ? 8 : 10)
+    .borderRadius(this.radius.item)
+    .backgroundColor(this.theme.bgCardAlt)
+  }
+
+  @Builder
   oneClickCard() {
-    Column({ space: 12 }) {
+    Column({ space: this.isShortViewport() ? 8 : 12 }) {
       Row() {
         Column({ space: 2 }) {
           Row({ space: 8 }) {
-            Text('一键安装（HSL 3.0）').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+            Text('一键安装（HSL 3.0）')
+              .fontSize(this.isShortViewport() ? 14 : 15)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Medium)
             Text('CoreCLR ZIP + Diet')
               .fontSize(10)
               .fontColor(this.theme.onAccentSoft)
@@ -453,9 +523,9 @@ struct Import {
       Row({ space: 4 }) {
         ForEach(SOURCE_PRESETS, (opt: SourcePreset) => {
           Button(opt.label, { type: ButtonType.Normal })
-            .height(32)
+            .height(this.isShortViewport() ? 28 : 32)
             .borderRadius(this.radius.btn)
-            .fontSize(12)
+            .fontSize(this.isShortViewport() ? 11 : 12)
             .layoutWeight(1)
             .backgroundColor(this.ocSourceMode === opt.id ? this.theme.accentSoft : Color.Transparent)
             .fontColor(this.ocSourceMode === opt.id ? this.theme.onAccentSoft : this.theme.fgSub)
@@ -490,7 +560,7 @@ struct Import {
           text: this.ocMirrorUrl,
           placeholder: '如 http://192.168.31.10:8765/ 或 GitHub Release JSON 地址'
         })
-          .height(36)
+          .height(this.isShortViewport() ? 32 : 36)
           .padding({ left: 10, right: 10, top: 0, bottom: 0 })
           .fontSize(12)
           .fontColor(this.theme.fg)
@@ -508,55 +578,17 @@ struct Import {
       }.width('100%').alignItems(HorizontalAlign.Start)
 
       // Step toggles
-      Row({ space: 10 }) {
-        Row({ space: 8 }) {
-          Circle({ width: 8, height: 8 }).fill(this.stepColor(this.ocRuntimeStatus))
-          Column({ space: 2 }) {
-            Row({ space: 6 }) {
-              Text('CoreCLR 运行时').fontSize(12).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
-              if (this.zipRuntimeInstalled && this.ocRuntimeStatus === 'idle') {
-                Text('已安装')
-                  .fontSize(10).fontColor(this.theme.ok).backgroundColor(this.theme.okSoft)
-                  .padding({ left: 6, right: 6, top: 1, bottom: 1 }).borderRadius(this.radius.chip)
-              } else {
-                Text(this.stepLabel(this.ocRuntimeStatus))
-                  .fontSize(10).fontColor(this.stepColor(this.ocRuntimeStatus))
-              }
-            }
-            Text(this.ocRuntimeNote).fontSize(10).fontColor(this.theme.dim)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.ocInstallRuntime })
-            .selectedColor(this.theme.accent)
-            .enabled(!this.ocRunning)
-            .onChange((on: boolean) => { this.ocInstallRuntime = on; })
-        }
-        .layoutWeight(1)
-        .padding(10)
-        .borderRadius(this.radius.item)
-        .backgroundColor(this.theme.bgCardAlt)
-
-        Row({ space: 8 }) {
-          Circle({ width: 8, height: 8 }).fill(this.stepColor(this.ocDietStatus))
-          Column({ space: 2 }) {
-            Row({ space: 6 }) {
-              Text('Diet 游戏包').fontSize(12).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
-              Text(this.stepLabel(this.ocDietStatus))
-                .fontSize(10).fontColor(this.stepColor(this.ocDietStatus))
-            }
-            Text(this.ocDietNote).fontSize(10).fontColor(this.theme.dim)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.ocInstallDiet })
-            .selectedColor(this.theme.accent)
-            .enabled(!this.ocRunning)
-            .onChange((on: boolean) => { this.ocInstallDiet = on; })
-        }
-        .layoutWeight(1)
-        .padding(10)
-        .borderRadius(this.radius.item)
-        .backgroundColor(this.theme.bgCardAlt)
-      }.width('100%')
+      if (this.isNarrowWidth()) {
+        Column({ space: 6 }) {
+          this.stepRuntimeCard()
+          this.stepDietCard()
+        }.width('100%')
+      } else {
+        Row({ space: 10 }) {
+          Column() { this.stepRuntimeCard() }.layoutWeight(1)
+          Column() { this.stepDietCard() }.layoutWeight(1)
+        }.width('100%')
+      }
 
       if (this.ocRunning) {
         Column({ space: 6 }) {
@@ -576,7 +608,8 @@ struct Import {
           Text(this.ocDetail).fontSize(11).fontColor(this.theme.dim)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        .width('100%').padding(12).borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
+        .width('100%').padding(this.isShortViewport() ? 9 : 12)
+        .borderRadius(this.radius.item).backgroundColor(this.theme.bgCardAlt)
       } else if (this.ocMessage.length > 0) {
         Text(this.ocMessage)
           .fontSize(12)
@@ -592,7 +625,7 @@ struct Import {
           Button('取消下载', { type: ButtonType.Normal })
             .backgroundColor(this.theme.errSoft).fontColor(this.theme.err)
             .fontWeight(FontWeight.Medium).borderRadius(this.radius.btn)
-            .layoutWeight(1).height(40)
+            .layoutWeight(1).height(this.isShortViewport() ? 34 : 40)
             .onClick(() => { this.cancelOneClick(); })
         } else {
           Button('一键安装', { type: ButtonType.Normal })
@@ -602,7 +635,7 @@ struct Import {
               ? this.theme.accentText : this.theme.dim)
             .fontWeight(FontWeight.Medium)
             .borderRadius(this.radius.btn)
-            .layoutWeight(1).height(40)
+            .layoutWeight(1).height(this.isShortViewport() ? 34 : 40)
             .enabled((this.ocInstallRuntime || this.ocInstallDiet) && !this.busy)
             .onClick(() => { this.startOneClick(); })
 
@@ -610,13 +643,16 @@ struct Import {
             Button('返回启动游戏', { type: ButtonType.Normal })
               .backgroundColor(this.theme.okSoft).fontColor(this.theme.ok)
               .fontWeight(FontWeight.Medium).borderRadius(this.radius.btn)
-              .height(40).padding({ left: 18, right: 18 })
+              .height(this.isShortViewport() ? 34 : 40).padding({ left: 18, right: 18 })
               .onClick(() => { router.back(); })
           }
         }
       }.width('100%')
     }
-    .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+    .width('100%')
+    .padding(this.isShortViewport() ? 11 : 16)
+    .borderRadius(this.radius.card)
+    .backgroundColor(this.theme.bgCard)
     .border({ width: 1, color: this.ocReady ? this.theme.ok : this.theme.border })
     .alignItems(HorizontalAlign.Start)
   }
@@ -625,68 +661,101 @@ struct Import {
     Stack() {
       Column() {
         Row() {
-          Text('导入与安装').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+          Text('导入与安装')
+            .fontSize(this.isShortViewport() ? 16 : 18)
+            .fontColor(this.theme.fg)
+            .fontWeight(FontWeight.Medium)
+            .layoutWeight(1)
           Row({ space: 8 }) {
             QuarkBackupButton({
               theme: this.theme,
               radius: this.radius,
-              btnHeight: 34,
+              btnHeight: this.isShortViewport() ? 28 : 34,
               onOpen: () => { this.showQuarkBackup = true; }
             })
             Button('返回', { type: ButtonType.Normal })
-              .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
-              .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
+              .backgroundColor(this.theme.btnSec)
+              .fontColor(this.theme.fg)
+              .fontSize(this.isShortViewport() ? 11 : 12)
+              .height(this.isShortViewport() ? 28 : 34)
+              .borderRadius(this.radius.btn)
+              .padding({ left: this.isShortViewport() ? 12 : 16, right: this.isShortViewport() ? 12 : 16 })
               .onClick(() => router.back())
           }
           .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .height(58)
-        .padding({ left: 20, right: 20 })
+        .height(this.isShortViewport() ? 42 : 58)
+        .padding({ left: this.isShortViewport() ? 12 : 20, right: this.isShortViewport() ? 12 : 20 })
         .backgroundColor(this.theme.bgDock)
         .border({ width: { bottom: 1 }, color: this.theme.border })
+        .alignItems(VerticalAlign.Center)
 
       Scroll() {
-        Column({ space: 14 }) {
+        Column({ space: this.isShortViewport() ? 10 : 14 }) {
           this.oneClickCard()
 
-          Column({ space: 12 }) {
-            Text('手动导入本地游戏包').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
-            Row({ space: 10 }) {
+          Column({ space: this.isShortViewport() ? 9 : 12 }) {
+            Text('手动导入本地游戏包')
+              .fontSize(this.isShortViewport() ? 14 : 15)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Medium)
+            Row({ space: this.isShortViewport() ? 6 : 10 }) {
               Button('选择 .pck 文件', { type: ButtonType.Normal })
-                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
-                .height(38).borderRadius(this.radius.btn).layoutWeight(1)
+                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .fontSize(this.isShortViewport() ? 11 : 12)
+                .height(this.isShortViewport() ? 32 : 38)
+                .borderRadius(this.radius.btn).layoutWeight(1)
                 .enabled(!this.busy && !this.ocRunning)
                 .onClick(() => { this.pickPck(); })
               Button('选择 .zip 压缩包', { type: ButtonType.Normal })
                 .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
-                .height(38).borderRadius(this.radius.btn).layoutWeight(1)
+                .fontSize(this.isShortViewport() ? 11 : 12)
+                .height(this.isShortViewport() ? 32 : 38)
+                .borderRadius(this.radius.btn).layoutWeight(1)
                 .enabled(!this.busy && !this.ocRunning)
                 .onClick(() => { this.pickZip(); })
               Button('选择文件夹', { type: ButtonType.Normal })
                 .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
-                .height(38).borderRadius(this.radius.btn).layoutWeight(1)
+                .fontSize(this.isShortViewport() ? 11 : 12)
+                .height(this.isShortViewport() ? 32 : 38)
+                .borderRadius(this.radius.btn).layoutWeight(1)
                 .enabled(!this.busy && !this.ocRunning)
                 .onClick(() => { this.pickFolder(); })
             }.width('100%')
 
             Row({ space: 8 }) {
               TextInput({ text: this.pickedPath, placeholder: '或直接输入目录路径' })
-                .layoutWeight(1).height(38).backgroundColor(this.theme.bgInput).fontColor(this.theme.fg)
-                .placeholderColor(this.theme.dim).fontSize(12).borderRadius(this.radius.input)
+                .layoutWeight(1)
+                .height(this.isShortViewport() ? 32 : 38)
+                .backgroundColor(this.theme.bgInput)
+                .fontColor(this.theme.fg)
+                .placeholderColor(this.theme.dim)
+                .fontSize(12)
+                .borderRadius(this.radius.input)
                 .onChange((v: string) => { this.pickedPath = v; })
               Button('扫描', { type: ButtonType.Normal })
                 .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12)
-                .height(38).borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
+                .height(this.isShortViewport() ? 32 : 38).borderRadius(this.radius.btn)
+                .padding({ left: 16, right: 16 })
                 .onClick(() => this.scan())
             }.width('100%')
           }
-          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
-          .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding(this.isShortViewport() ? 11 : 16)
+          .borderRadius(this.radius.card)
+          .backgroundColor(this.theme.bgCard)
+          .border({ width: 1, color: this.theme.border })
+          .alignItems(HorizontalAlign.Start)
 
-          Column({ space: 12 }) {
+          Column({ space: this.isShortViewport() ? 9 : 12 }) {
             Row() {
-              Text('确认本地导入').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+              Text('确认本地导入')
+                .fontSize(this.isShortViewport() ? 14 : 15)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .layoutWeight(1)
               if (this.found && this.pckSize > 0) {
                 Text('已就绪 · ' + formatBytes(this.pckSize))
                   .fontSize(11).fontColor(this.theme.ok).backgroundColor(this.theme.okSoft)
@@ -695,8 +764,12 @@ struct Import {
             }.width('100%')
 
             TextInput({ text: this.displayName, placeholder: '版本名称' })
-              .height(38).backgroundColor(this.theme.bgInput).fontColor(this.theme.fg).fontSize(13)
-              .placeholderColor(this.theme.dim).borderRadius(this.radius.input)
+              .height(this.isShortViewport() ? 32 : 38)
+              .backgroundColor(this.theme.bgInput)
+              .fontColor(this.theme.fg)
+              .fontSize(13)
+              .placeholderColor(this.theme.dim)
+              .borderRadius(this.radius.input)
               .onChange((v: string) => { this.displayName = v; })
 
             if (this.busy) {
@@ -721,7 +794,7 @@ struct Import {
               Text(this.status)
                 .fontSize(12)
                 .fontColor(this.found ? this.theme.ok : this.theme.fgSub)
-                .padding(12)
+                .padding(this.isShortViewport() ? 9 : 12)
                 .width('100%')
                 .borderRadius(this.radius.item)
                 .backgroundColor(this.theme.bgCardAlt)
@@ -732,19 +805,25 @@ struct Import {
               .fontColor(this.found && !this.busy ? this.theme.accentText : this.theme.dim)
               .fontWeight(FontWeight.Medium)
               .borderRadius(this.radius.btn)
-              .width('100%').height(42)
+              .width('100%').height(this.isShortViewport() ? 36 : 42)
               .enabled(this.found && !this.busy && !this.ocRunning)
               .onClick(() => { this.doImport(); })
           }
-          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+          .width('100%')
+          .padding(this.isShortViewport() ? 11 : 16)
+          .borderRadius(this.radius.card)
+          .backgroundColor(this.theme.bgCard)
           .border({ width: 1, color: this.found ? this.theme.borderHi : this.theme.border })
           .alignItems(HorizontalAlign.Start)
         }
-        .padding(18)
+        .padding(this.isShortViewport() ? 10 : 18)
         .width('100%')
       }
       .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.Top)
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .width('100%')
     .height('100%')
@@ -761,5 +840,15 @@ struct Import {
     .width('100%')
     .height('100%')
     .backgroundColor(this.theme.bgRoot)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      const h: number = Number(newVal.height);
+      if (w > 0 && w !== this.winW) {
+        this.winW = w;
+      }
+      if (h > 0 && h !== this.winH) {
+        this.winH = h;
+      }
+    })
   }
 }

@@ -1,4 +1,5 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { router } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import {
@@ -39,7 +40,20 @@ struct Logs {
   @State current: string = '';
   @State content: string = '';
   @State note: string = '';
+  @State winW: number = 0;
+  @State winH: number = 0;
   private logScroller: Scroller = new Scroller();
+
+  private isShortViewport(): boolean {
+    if (this.winH > 0) {
+      return this.winH < 520;
+    }
+    return deviceInfo.deviceType === 'phone';
+  }
+
+  private isNarrowWidth(): boolean {
+    return this.winW > 0 && this.winW < 580;
+  }
 
   onColorModeChange(): void {
     const s = loadLauncherSettings();
@@ -261,135 +275,208 @@ struct Logs {
     }
   }
 
+  @Builder
+  logFilesPanel() {
+    Column({ space: 4 }) {
+      Text('文件 (' + this.files.length.toString() + ')')
+        .fontSize(12)
+        .fontColor(this.theme.dim)
+        .padding({
+          left: 8,
+          top: this.isShortViewport() ? 3 : 6,
+          bottom: this.isShortViewport() ? 3 : 6
+        })
+      Scroll() {
+        Column({ space: 4 }) {
+          ForEach(this.files, (f: LogFile) => {
+            Row({ space: 4 }) {
+              if (f.isCrash) {
+                Circle({ width: 6, height: 6 }).fill(this.theme.err).margin({ right: 2 })
+              }
+              Text(f.name)
+                .fontSize(this.isShortViewport() ? 11 : 12)
+                .fontColor(f.name === this.current ? this.theme.onAccentSoft : (f.isCrash ? this.theme.err : this.theme.fg))
+                .fontWeight(f.name === this.current ? FontWeight.Medium : FontWeight.Normal)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              Text(formatBytes(f.size))
+                .fontSize(10)
+                .fontColor(this.theme.dim)
+                .flexShrink(0)
+            }
+            .width('100%')
+            .padding({
+              top: this.isShortViewport() ? 6 : 9,
+              bottom: this.isShortViewport() ? 6 : 9,
+              left: 8,
+              right: 8
+            })
+            .backgroundColor(f.name === this.current ? this.theme.accentSoft : Color.Transparent)
+            .borderRadius(this.radius.item)
+            .onClick(() => this.open(f.name))
+          }, (f: LogFile) => f.name + '_' + f.size.toString() + '_' + f.mtime.toString())
+
+          if (this.files.length === 0) {
+            Text('暂无日志').fontSize(12).fontColor(this.theme.dim).padding(10)
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.TopStart)
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
+    }
+    .width(this.isNarrowWidth() ? '100%' : (this.isShortViewport() ? 192 : 236))
+    .height(this.isNarrowWidth() ? 128 : '100%')
+    .padding(this.isShortViewport() ? 7 : 10)
+    .borderRadius(this.radius.card)
+    .backgroundColor(this.theme.bgCard)
+    .border({ width: 1, color: this.theme.border })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  logViewerPanel() {
+    Column() {
+      if (this.current.length === 0) {
+        Column() {
+          Text('选择文件查看日志').fontSize(13).fontColor(this.theme.dim)
+        }.width('100%').height('100%').justifyContent(FlexAlign.Center)
+      } else {
+        Row({ space: 8 }) {
+          Text(this.current)
+            .fontSize(this.isShortViewport() ? 12 : 13)
+            .fontColor(this.theme.accent)
+            .fontWeight(FontWeight.Medium)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+          Text(this.content.length.toString() + ' 字符')
+            .fontSize(11)
+            .fontColor(this.theme.dim)
+            .flexShrink(0)
+          if (this.content.length > 0) {
+            Button('跳到底部', { type: ButtonType.Normal })
+              .backgroundColor(this.theme.btnSec)
+              .fontColor(this.theme.fg)
+              .fontSize(11)
+              .height(this.isShortViewport() ? 24 : 26)
+              .borderRadius(this.radius.btn)
+              .padding({ left: 10, right: 10 })
+              .onClick(() => this.logScroller.scrollEdge(Edge.Bottom))
+          }
+        }
+        .width('100%')
+        .margin({ bottom: this.isShortViewport() ? 5 : 8 })
+        .alignItems(VerticalAlign.Center)
+
+        Scroll(this.logScroller) {
+          Text(this.content.length > 0 ? this.content : '(空)')
+            .fontSize(11)
+            .fontColor(this.theme.fgSub)
+            .fontFamily('monospace')
+            .lineHeight(17)
+            .width('100%')
+            .padding(this.isShortViewport() ? 9 : 12)
+            .wordBreak(WordBreak.BREAK_ALL)
+            .copyOption(CopyOptions.LocalDevice)
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .align(Alignment.TopStart)
+        .borderRadius(this.radius.item)
+        .backgroundColor(this.theme.bgInput)
+        .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.Spring)
+
+        if (this.note.length > 0) {
+          Text(this.note).fontSize(11).fontColor(this.theme.err).margin({ top: 6 })
+        }
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .layoutWeight(1)
+    .padding(this.isShortViewport() ? 9 : 14)
+    .borderRadius(this.radius.card)
+    .backgroundColor(this.theme.bgCard)
+    .border({ width: 1, color: this.theme.border })
+    .height('100%')
+  }
+
   build() {
     Column() {
       Row() {
-        Text('运行日志').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+        Text('运行日志')
+          .fontSize(this.isShortViewport() ? 16 : 18)
+          .fontColor(this.theme.fg)
+          .fontWeight(FontWeight.Medium)
+          .layoutWeight(1)
         Row({ space: 8 }) {
           Button('刷新', { type: ButtonType.Normal })
-            .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
-            .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
+            .backgroundColor(this.theme.btnSec)
+            .fontColor(this.theme.fg)
+            .fontSize(this.isShortViewport() ? 11 : 12)
+            .height(this.isShortViewport() ? 28 : 34)
+            .borderRadius(this.radius.btn)
+            .padding({ left: this.isShortViewport() ? 12 : 16, right: this.isShortViewport() ? 12 : 16 })
             .onClick(() => this.refresh())
           Button('返回', { type: ButtonType.Normal })
-            .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
-            .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
+            .backgroundColor(this.theme.btnSec)
+            .fontColor(this.theme.fg)
+            .fontSize(this.isShortViewport() ? 11 : 12)
+            .height(this.isShortViewport() ? 28 : 34)
+            .borderRadius(this.radius.btn)
+            .padding({ left: this.isShortViewport() ? 12 : 16, right: this.isShortViewport() ? 12 : 16 })
             .onClick(() => router.back())
         }
       }
       .width('100%')
-      .height(58)
-      .padding({ left: 20, right: 20 })
+      .height(this.isShortViewport() ? 42 : 58)
+      .padding({ left: this.isShortViewport() ? 12 : 20, right: this.isShortViewport() ? 12 : 20 })
       .backgroundColor(this.theme.bgDock)
       .border({ width: { bottom: 1 }, color: this.theme.border })
+      .alignItems(VerticalAlign.Center)
 
-      Row({ space: 14 }) {
-        Column({ space: 4 }) {
-          Text('文件 (' + this.files.length.toString() + ')')
-            .fontSize(12).fontColor(this.theme.dim).padding({ left: 10, top: 6, bottom: 6 })
-          Scroll() {
-            Column({ space: 4 }) {
-              ForEach(this.files, (f: LogFile) => {
-                Row() {
-                  if (f.isCrash) {
-                    Circle({ width: 6, height: 6 }).fill(this.theme.err).margin({ right: 6 })
-                  }
-                  Text(f.name)
-                    .fontSize(12)
-                    .fontColor(f.name === this.current ? this.theme.onAccentSoft : (f.isCrash ? this.theme.err : this.theme.fg))
-                    .fontWeight(f.name === this.current ? FontWeight.Medium : FontWeight.Normal)
-                    .layoutWeight(1)
-                  Text(formatBytes(f.size)).fontSize(10).fontColor(this.theme.dim)
-                }
-                .width('100%')
-                .padding({ top: 9, bottom: 9, left: 10, right: 10 })
-                .backgroundColor(f.name === this.current ? this.theme.accentSoft : Color.Transparent)
-                .borderRadius(this.radius.item)
-                .onClick(() => this.open(f.name))
-              }, (f: LogFile) => f.name + '_' + f.size.toString() + '_' + f.mtime.toString())
-
-              if (this.files.length === 0) {
-                Text('暂无日志').fontSize(12).fontColor(this.theme.dim).padding(10)
-              }
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
+      if (this.isNarrowWidth()) {
+        Column({ space: 8 }) {
+          this.logFilesPanel()
+          Row() {
+            this.logViewerPanel()
           }
           .layoutWeight(1)
           .width('100%')
-          .scrollBar(BarState.Auto)
         }
-        .width(236)
-        .height('100%')
-        .padding(10)
-        .borderRadius(this.radius.card)
-        .backgroundColor(this.theme.bgCard)
-        .border({ width: 1, color: this.theme.border })
-        .alignItems(HorizontalAlign.Start)
-
-        Column() {
-          if (this.current.length === 0) {
-            Column() {
-              Text('选择左侧文件查看日志').fontSize(13).fontColor(this.theme.dim)
-            }.width('100%').height('100%').justifyContent(FlexAlign.Center)
-          } else {
-            Row({ space: 8 }) {
-              Text(this.current)
-                .fontSize(13)
-                .fontColor(this.theme.accent)
-                .fontWeight(FontWeight.Medium)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
-              Text(this.content.length.toString() + ' 字符').fontSize(11).fontColor(this.theme.dim)
-              if (this.content.length > 0) {
-                Button('跳到底部', { type: ButtonType.Normal })
-                  .backgroundColor(this.theme.btnSec)
-                  .fontColor(this.theme.fg)
-                  .fontSize(11)
-                  .height(26)
-                  .borderRadius(this.radius.btn)
-                  .padding({ left: 10, right: 10 })
-                  .onClick(() => this.logScroller.scrollEdge(Edge.Bottom))
-              }
-            }.width('100%').margin({ bottom: 8 }).alignItems(VerticalAlign.Center)
-
-            Scroll(this.logScroller) {
-              Text(this.content.length > 0 ? this.content : '(空)')
-                .fontSize(11)
-                .fontColor(this.theme.fgSub)
-                .fontFamily('monospace')
-                .lineHeight(17)
-                .width('100%')
-                .padding(12)
-                .wordBreak(WordBreak.BREAK_ALL)
-                .copyOption(CopyOptions.LocalDevice)
-            }
-            .layoutWeight(1)
-            .width('100%')
-            .borderRadius(this.radius.item)
-            .backgroundColor(this.theme.bgInput)
-            .scrollBar(BarState.Auto)
-
-            if (this.note.length > 0) {
-              Text(this.note).fontSize(11).fontColor(this.theme.err).margin({ top: 6 })
-            }
-          }
-        }
-        .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
-        .padding(14)
-        .borderRadius(this.radius.card)
-        .backgroundColor(this.theme.bgCard)
-        .border({ width: 1, color: this.theme.border })
-        .height('100%')
+        .width('100%')
+        .padding(8)
+        .alignItems(HorizontalAlign.Start)
+      } else {
+        Row({ space: this.isShortViewport() ? 8 : 14 }) {
+          this.logFilesPanel()
+          this.logViewerPanel()
+        }
+        .layoutWeight(1)
+        .width('100%')
+        .padding(this.isShortViewport() ? 8 : 16)
+        .alignItems(VerticalAlign.Top)
       }
-      .layoutWeight(1)
-      .width('100%')
-      .padding(16)
-      .alignItems(VerticalAlign.Top)
     }
     .width('100%')
     .height('100%')
     .backgroundColor(this.theme.bgRoot)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      const h: number = Number(newVal.height);
+      if (w > 0 && w !== this.winW) {
+        this.winW = w;
+      }
+      if (h > 0 && h !== this.winH) {
+        this.winH = h;
+      }
+    })
   }
 }

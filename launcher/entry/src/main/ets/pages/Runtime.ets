@@ -1,4 +1,5 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { picker, fileUri } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
@@ -35,7 +36,20 @@ struct RuntimePage {
   @State updating: boolean = false;
   @State updateResult: UpdateCheckResult | undefined = undefined;
   @State updateProgress: ProgressInfo = { phase: '', detail: '', percent: -1 };
+  @State winW: number = 0;
+  @State winH: number = 0;
   private cancelToken: DownloadCancelToken = { cancelled: false };
+
+  private isShortViewport(): boolean {
+    if (this.winH > 0) {
+      return this.winH < 520;
+    }
+    return deviceInfo.deviceType === 'phone';
+  }
+
+  private isNarrowWidth(): boolean {
+    return this.winW > 0 && this.winW < 600;
+  }
 
   aboutToAppear(): void {
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -288,194 +302,71 @@ struct RuntimePage {
     return '入口库：' + lib;
   }
 
-  @Builder
-  runtimeTag(text: string, fg: string, bg: string) {
-    Text(text)
-      .fontSize(10)
-      .fontColor(fg)
-      .backgroundColor(bg)
-      .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-      .borderRadius(this.radius.chip)
-      .margin({ right: 5, top: 3 })
-  }
-
-  @Builder
-  channelCard(c: RuntimeChannel) {
-    Column({ space: 8 }) {
-      Row({ space: 10 }) {
-        Circle({ width: 9, height: 9 })
-          .fill(c.installed ? this.theme.ok : this.theme.warn)
-
-        Column({ space: 5 }) {
-          Row({ space: 6 }) {
-            Text(channelLabel(c.channel, c))
-              .fontSize(14)
-              .fontColor(this.theme.fg)
-              .fontWeight(FontWeight.Medium)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-
-            Text(this.runtimeKindLabel(c.runtimeKind))
-              .fontSize(10)
-              .fontFamily('monospace')
-              .fontColor(this.theme.info)
-              .backgroundColor(this.theme.infoSoft)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .borderRadius(this.radius.chip)
-
-            if (c.installed && this.activeDefaultChannel === c.channel) {
-              Text('默认')
-                .fontSize(10)
-                .fontColor(this.theme.accentText)
-                .backgroundColor(this.theme.accent)
-                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .borderRadius(this.radius.chip)
-            } else if (c.installed) {
-              Button('设为默认', { type: ButtonType.Normal })
-                .height(24)
-                .borderRadius(this.radius.btn)
-                .fontSize(11)
-                .fontColor(this.theme.onAccentSoft)
-                .backgroundColor(this.theme.accentSoft)
-                .padding({ left: 9, right: 9 })
-                .enabled(!this.busy && !this.checking && !this.updating)
-                .onClick(() => { this.setAsDefaultChannel(c); })
-            }
-
-            if (c.installed) {
-              Button('删除', { type: ButtonType.Normal })
-                .height(24)
-                .borderRadius(this.radius.btn)
-                .fontSize(11)
-                .fontColor(this.theme.err)
-                .backgroundColor(this.theme.errSoft)
-                .padding({ left: 10, right: 10 })
-                .enabled(!this.busy && !this.checking && !this.updating)
-                .onClick(() => { this.confirmDeleteChannel(c); })
-            }
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Row({ space: 6 }) {
-            Text(this.statusBadgeText(c))
-              .fontSize(11)
-              .fontColor(c.installed ? this.theme.ok : this.theme.warn)
-              .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
-              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-              .borderRadius(this.radius.chip)
-            Text('通道：' + c.channel)
-              .fontSize(10)
-              .fontFamily('monospace')
-              .fontColor(this.theme.dim)
-          }
-          .width('100%')
-
-          Flex({ wrap: FlexWrap.Wrap }) {
-            if (c.capabilities.dotnet) {
-              this.runtimeTag('CoreCLR / .NET', this.theme.ok, this.theme.okSoft)
-            }
-            if (c.capabilities.gdscript) {
-              this.runtimeTag('GDScript', this.theme.info, this.theme.infoSoft)
-            }
-            if (c.capabilities.fmod || c.capabilities.spine) {
-              this.runtimeTag('FMOD / Spine', this.theme.ok, this.theme.okSoft)
-            }
-            if (c.capabilities.vulkan) {
-              this.runtimeTag('Vulkan', this.theme.fgSub, this.theme.bgCard)
-            }
-            if (c.capabilities.opengl3) {
-              this.runtimeTag('OpenGL', this.theme.fgSub, this.theme.bgCard)
-            }
-            if (c.capabilities.gles2 === true) {
-              this.runtimeTag('GLES2', this.theme.fgSub, this.theme.bgCard)
-            }
-            if (c.capabilities.python === true) {
-              this.runtimeTag('Python', this.theme.info, this.theme.infoSoft)
-            }
-            if (c.capabilities.webview === true) {
-              this.runtimeTag('WebView', this.theme.info, this.theme.infoSoft)
-            }
-            if (c.excludedGames.indexOf('sts2') >= 0 || !c.capabilities.dotnet) {
-              this.runtimeTag('不支持 STS2', this.theme.warn, this.theme.warnSoft)
-            }
-            if (c.supportedGames.indexOf('*') >= 0) {
-              this.runtimeTag('支持通用游戏', this.theme.ok, this.theme.okSoft)
-            } else if (c.supportedGames.length > 0) {
-              this.runtimeTag('支持：' + c.supportedGames.join(', '), this.theme.info, this.theme.infoSoft)
-            }
-          }
-          .width('100%')
-
-          Text(c.detail).fontSize(11).fontColor(this.theme.dim)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-      }
-      .width('100%')
-
-      if (c.installed) {
-        Text(this.runtimeMetaLine(c))
-          .fontSize(10)
-          .fontFamily('monospace')
-          .fontColor(this.theme.fgSub)
-          .wordBreak(WordBreak.BREAK_ALL)
-          .width('100%')
-      }
-
-      Text('沙盒目录：' + c.runtimeDir)
-        .fontSize(10)
-        .fontFamily('monospace')
-        .fontColor(this.theme.dim)
-        .wordBreak(WordBreak.BREAK_ALL)
-        .width('100%')
-    }
-    .width('100%')
-    .padding(14)
-    .borderRadius(this.radius.item)
-    .backgroundColor(c.installed ? this.theme.bgCardAlt : this.theme.bgInput)
-    .border({
-      width: 1,
-      color: (c.installed && this.activeDefaultChannel === c.channel) ? this.theme.accent : (c.installed ? this.theme.borderSoft : this.theme.border)
-    })
-  }
-
   build() {
     Column() {
       Row() {
-        Text('运行时管理').fontSize(18).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
+        Text('运行时管理')
+          .fontSize(this.isShortViewport() ? 16 : 18)
+          .fontColor(this.theme.fg)
+          .fontWeight(FontWeight.Medium)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
         Button('返回', { type: ButtonType.Normal })
-          .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg).fontSize(12).height(34)
-          .borderRadius(this.radius.btn).padding({ left: 16, right: 16 })
+          .backgroundColor(this.theme.btnSec)
+          .fontColor(this.theme.fg)
+          .fontSize(this.isShortViewport() ? 11 : 12)
+          .height(this.isShortViewport() ? 28 : 34)
+          .borderRadius(this.radius.btn)
+          .padding({ left: this.isShortViewport() ? 12 : 16, right: this.isShortViewport() ? 12 : 16 })
           .onClick(() => { router.back(); })
       }
       .width('100%')
-      .height(58)
-      .padding({ left: 20, right: 20 })
+      .height(this.isShortViewport() ? 42 : 58)
+      .padding({ left: this.isShortViewport() ? 12 : 20, right: this.isShortViewport() ? 12 : 20 })
       .backgroundColor(this.theme.bgDock)
       .border({ width: { bottom: 1 }, color: this.theme.border })
+      .alignItems(VerticalAlign.Center)
 
       Scroll() {
-        Column({ space: 14 }) {
-          Column({ space: 10 }) {
-            Row({ space: 8 }) {
-              Text('安装与导入运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium).layoutWeight(1)
-              Button(this.checking ? '检查中…' : '检查更新', { type: ButtonType.Normal })
-                .backgroundColor(this.theme.btnSec).fontColor(this.theme.fg)
-                .fontSize(12).height(34)
-                .borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
-                .enabled(!this.busy && !this.checking && !this.updating)
-                .onClick(() => { this.checkUpdates(); })
-              Button('导入 (.zip)', { type: ButtonType.Normal })
-                .backgroundColor(this.theme.accent).fontColor(this.theme.accentText)
-                .fontWeight(FontWeight.Medium).fontSize(12).height(34)
-                .borderRadius(this.radius.btn).padding({ left: 14, right: 14 })
-                .enabled(!this.busy && !this.checking && !this.updating)
-                .onClick(() => { this.pick(); })
-            }.width('100%')
+        Column({ space: this.isShortViewport() ? 10 : 14 }) {
+          Column({ space: this.isShortViewport() ? 8 : 10 }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              justifyContent: FlexAlign.SpaceBetween,
+              alignItems: ItemAlign.Center
+            }) {
+              Text('安装与导入运行时')
+                .fontSize(this.isShortViewport() ? 14 : 15)
+                .fontColor(this.theme.fg)
+                .fontWeight(FontWeight.Medium)
+                .margin({ right: 8, top: 2, bottom: 2 })
+              Row({ space: this.isShortViewport() ? 6 : 8 }) {
+                Button(this.checking ? '检查中…' : '检查更新', { type: ButtonType.Normal })
+                  .backgroundColor(this.theme.btnSec)
+                  .fontColor(this.theme.fg)
+                  .fontSize(this.isShortViewport() ? 11 : 12)
+                  .height(this.isShortViewport() ? 28 : 34)
+                  .borderRadius(this.radius.btn)
+                  .padding({ left: this.isShortViewport() ? 10 : 14, right: this.isShortViewport() ? 10 : 14 })
+                  .enabled(!this.busy && !this.checking && !this.updating)
+                  .onClick(() => { this.checkUpdates(); })
+                Button('导入 (.zip)', { type: ButtonType.Normal })
+                  .backgroundColor(this.theme.accent)
+                  .fontColor(this.theme.accentText)
+                  .fontWeight(FontWeight.Medium)
+                  .fontSize(this.isShortViewport() ? 11 : 12)
+                  .height(this.isShortViewport() ? 28 : 34)
+                  .borderRadius(this.radius.btn)
+                  .padding({ left: this.isShortViewport() ? 10 : 14, right: this.isShortViewport() ? 10 : 14 })
+                  .enabled(!this.busy && !this.checking && !this.updating)
+                  .onClick(() => { this.pick(); })
+              }
+              .margin({ top: 2, bottom: 2 })
+            }
+            .width('100%')
 
-            Text('HSL 3.0 采用单包 + ZIP 运行时架构：选择 hsl-runtime-coreclr.zip 后会自动解压至应用沙盒并立即生效，无需额外签名或安装独立运行时应用。也可点击「检查更新」或前往「导入与安装 / 一键安装」直接在线下载部署。')
+            Text('HSL 采用单包 + ZIP 运行时架构：导入任意运行时包（hsl-runtime-*.zip，含 runtime_manifest.json）后会自动解压至应用沙盒并立即生效，无需额外签名或安装独立运行时应用。也可点击「检查更新」或前往「导入与安装 / 一键安装」直接在线下载部署。')
               .fontSize(11).fontColor(this.theme.dim).width('100%')
 
             if (this.updateResult !== undefined) {
@@ -516,7 +407,7 @@ struct RuntimePage {
                         : (this.updateResult.runtime.status === 'not_installed' ? '立即安装运行时' : '立即更新运行时'),
                       { type: ButtonType.Normal }
                     )
-                      .height(30).borderRadius(this.radius.btn).fontSize(12)
+                      .height(this.isShortViewport() ? 28 : 30).borderRadius(this.radius.btn).fontSize(12)
                       .fontWeight(FontWeight.Medium)
                       .fontColor(this.theme.accentText).backgroundColor(this.theme.accent)
                       .padding({ left: 12, right: 12 })
@@ -586,7 +477,7 @@ struct RuntimePage {
                 }
               }
               .width('100%')
-              .padding(12)
+              .padding(this.isShortViewport() ? 10 : 12)
               .borderRadius(this.radius.item)
               .backgroundColor(this.theme.bgCardAlt)
               .border({ width: 1, color: this.theme.borderSoft })
@@ -609,18 +500,241 @@ struct RuntimePage {
                 .backgroundColor(this.theme.bgInput)
             }
           }
-          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+          .width('100%').padding(this.isShortViewport() ? 11 : 16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
           .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
-          Column({ space: 10 }) {
-            Text('已识别运行时').fontSize(15).fontColor(this.theme.fg).fontWeight(FontWeight.Medium)
+          Column({ space: this.isShortViewport() ? 8 : 10 }) {
+            Text('已识别运行时')
+              .fontSize(this.isShortViewport() ? 14 : 15)
+              .fontColor(this.theme.fg)
+              .fontWeight(FontWeight.Medium)
             ForEach(this.channels, (c: RuntimeChannel) => {
-              this.channelCard(c)
+              Column({ space: this.isShortViewport() ? 6 : 8 }) {
+                Row({ space: this.isShortViewport() ? 8 : 10 }) {
+                  Circle({ width: 9, height: 9 })
+                    .fill(c.installed ? this.theme.ok : this.theme.warn)
+                    .flexShrink(0)
+
+                  Column({ space: this.isShortViewport() ? 4 : 5 }) {
+                    Flex({
+                      wrap: FlexWrap.Wrap,
+                      justifyContent: FlexAlign.SpaceBetween,
+                      alignItems: ItemAlign.Center
+                    }) {
+                      Row({ space: 6 }) {
+                        Text(channelLabel(c.channel, c))
+                          .fontSize(this.isShortViewport() ? 13 : 14)
+                          .fontColor(this.theme.fg)
+                          .fontWeight(FontWeight.Medium)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .constraintSize({ maxWidth: this.isNarrowWidth() ? 180 : 320 })
+
+                        Text(this.runtimeKindLabel(c.runtimeKind))
+                          .fontSize(10)
+                          .fontFamily('monospace')
+                          .fontColor(this.theme.info)
+                          .backgroundColor(this.theme.infoSoft)
+                          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .flexShrink(0)
+                      }
+                      .alignItems(VerticalAlign.Center)
+                      .margin({ right: 6, top: 2, bottom: 2 })
+
+                      Row({ space: 6 }) {
+                        if (c.installed && this.activeDefaultChannel === c.channel) {
+                          Text('默认')
+                            .fontSize(10)
+                            .fontColor(this.theme.accentText)
+                            .backgroundColor(this.theme.accent)
+                            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                            .borderRadius(this.radius.chip)
+                        } else if (c.installed) {
+                          Button('设为默认', { type: ButtonType.Normal })
+                            .height(24)
+                            .borderRadius(this.radius.btn)
+                            .fontSize(11)
+                            .fontColor(this.theme.onAccentSoft)
+                            .backgroundColor(this.theme.accentSoft)
+                            .padding({ left: 9, right: 9 })
+                            .enabled(!this.busy && !this.checking && !this.updating)
+                            .onClick(() => { this.setAsDefaultChannel(c); })
+                        }
+
+                        if (c.installed) {
+                          Button('删除', { type: ButtonType.Normal })
+                            .height(24)
+                            .borderRadius(this.radius.btn)
+                            .fontSize(11)
+                            .fontColor(this.theme.err)
+                            .backgroundColor(this.theme.errSoft)
+                            .padding({ left: 10, right: 10 })
+                            .enabled(!this.busy && !this.checking && !this.updating)
+                            .onClick(() => { this.confirmDeleteChannel(c); })
+                        }
+                      }
+                      .alignItems(VerticalAlign.Center)
+                      .margin({ top: 2, bottom: 2 })
+                    }
+                    .width('100%')
+
+                    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+                      Text(this.statusBadgeText(c))
+                        .fontSize(11)
+                        .fontColor(c.installed ? this.theme.ok : this.theme.warn)
+                        .backgroundColor(c.installed ? this.theme.okSoft : this.theme.warnSoft)
+                        .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                        .borderRadius(this.radius.chip)
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .margin({ right: 6, top: 2 })
+                      Text('通道：' + c.channel)
+                        .fontSize(10)
+                        .fontFamily('monospace')
+                        .fontColor(this.theme.dim)
+                        .margin({ top: 2 })
+                    }
+                    .width('100%')
+
+                    Flex({ wrap: FlexWrap.Wrap }) {
+                      if (c.capabilities.dotnet) {
+                        Text('CoreCLR / .NET')
+                          .fontSize(10)
+                          .fontColor(this.theme.ok)
+                          .backgroundColor(this.theme.okSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.capabilities.gdscript) {
+                        Text('GDScript')
+                          .fontSize(10)
+                          .fontColor(this.theme.info)
+                          .backgroundColor(this.theme.infoSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.capabilities.fmod || c.capabilities.spine) {
+                        Text('FMOD / Spine')
+                          .fontSize(10)
+                          .fontColor(this.theme.ok)
+                          .backgroundColor(this.theme.okSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.capabilities.vulkan) {
+                        Text('Vulkan')
+                          .fontSize(10)
+                          .fontColor(this.theme.fgSub)
+                          .backgroundColor(this.theme.bgCard)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.capabilities.opengl3) {
+                        Text('OpenGL')
+                          .fontSize(10)
+                          .fontColor(this.theme.fgSub)
+                          .backgroundColor(this.theme.bgCard)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.capabilities.gles2 === true) {
+                        Text('GLES2')
+                          .fontSize(10)
+                          .fontColor(this.theme.fgSub)
+                          .backgroundColor(this.theme.bgCard)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.capabilities.python === true) {
+                        Text('Python')
+                          .fontSize(10)
+                          .fontColor(this.theme.info)
+                          .backgroundColor(this.theme.infoSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.capabilities.webview === true) {
+                        Text('WebView')
+                          .fontSize(10)
+                          .fontColor(this.theme.info)
+                          .backgroundColor(this.theme.infoSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.excludedGames.indexOf('sts2') >= 0 || !c.capabilities.dotnet) {
+                        Text('不支持 STS2')
+                          .fontSize(10)
+                          .fontColor(this.theme.warn)
+                          .backgroundColor(this.theme.warnSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                      if (c.supportedGames.indexOf('*') >= 0) {
+                        Text('支持通用游戏')
+                          .fontSize(10)
+                          .fontColor(this.theme.ok)
+                          .backgroundColor(this.theme.okSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      } else if (c.supportedGames.length > 0) {
+                        Text('支持：' + c.supportedGames.join(', '))
+                          .fontSize(10)
+                          .fontColor(this.theme.info)
+                          .backgroundColor(this.theme.infoSoft)
+                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                          .borderRadius(this.radius.chip)
+                          .margin({ right: 5, top: 3 })
+                      }
+                    }
+                    .width('100%')
+
+                    Text(c.detail).fontSize(11).fontColor(this.theme.dim)
+                  }
+                  .alignItems(HorizontalAlign.Start)
+                  .layoutWeight(1)
+                }
+                .width('100%')
+
+                if (c.installed) {
+                  Text(this.runtimeMetaLine(c))
+                    .fontSize(10)
+                    .fontFamily('monospace')
+                    .fontColor(this.theme.fgSub)
+                    .wordBreak(WordBreak.BREAK_ALL)
+                    .width('100%')
+                }
+
+                Text('沙盒目录：' + c.runtimeDir)
+                  .fontSize(10)
+                  .fontFamily('monospace')
+                  .fontColor(this.theme.dim)
+                  .wordBreak(WordBreak.BREAK_ALL)
+                  .width('100%')
+              }
+              .width('100%')
+              .padding(this.isShortViewport() ? 10 : 14)
+              .borderRadius(this.radius.item)
+              .backgroundColor(c.installed ? this.theme.bgCardAlt : this.theme.bgInput)
+              .border({
+                width: 1,
+                color: (c.installed && this.activeDefaultChannel === c.channel) ? this.theme.accent : (c.installed ? this.theme.borderSoft : this.theme.border)
+              })
             }, (c: RuntimeChannel) => c.channel + '_' + (c.installed ? '1' : '0') + '_' +
               c.installedAt.toString() + '_' + c.versionName + '_' + c.runtimeKind + '_' +
               c.entryLib + '_' + this.activeDefaultChannel)
           }
-          .width('100%').padding(16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
+          .width('100%').padding(this.isShortViewport() ? 11 : 16).borderRadius(this.radius.card).backgroundColor(this.theme.bgCard)
           .border({ width: 1, color: this.theme.border }).alignItems(HorizontalAlign.Start)
 
           Column({ space: 6 }) {
@@ -635,20 +749,33 @@ struct RuntimePage {
               .width('100%')
           }
           .width('100%')
-          .padding(14)
+          .padding(this.isShortViewport() ? 11 : 14)
           .borderRadius(this.radius.card)
           .backgroundColor(this.theme.bgCardAlt)
           .border({ width: 1, color: this.theme.border })
           .alignItems(HorizontalAlign.Start)
         }
-        .padding(18)
+        .padding(this.isShortViewport() ? 10 : 18)
         .width('100%')
       }
       .layoutWeight(1)
+      .width('100%')
+      .align(Alignment.Top)
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .width('100%')
     .height('100%')
     .backgroundColor(this.theme.bgRoot)
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      const h: number = Number(newVal.height);
+      if (w > 0 && w !== this.winW) {
+        this.winW = w;
+      }
+      if (h > 0 && h !== this.winH) {
+        this.winH = h;
+      }
+    })
   }
 }
