@@ -725,6 +725,11 @@ struct SettingsPage {
             .fontSize(11)
             .fontColor(this.theme.err)
             .width('100%')
+        } else {
+          Text('查询为已授权并不等于系统放行：实测 release 签名的包在手机上仍会被内核拒绝匿名可执行内存（RW→RX 返回 EINVAL），同一份代码用 debug 签名则可通过。')
+            .fontSize(11)
+            .fontColor(this.theme.warn)
+            .width('100%')
         }
       }
       .width('100%')

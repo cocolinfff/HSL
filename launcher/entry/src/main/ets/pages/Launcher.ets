@@ -3868,7 +3868,7 @@ struct Launcher {
   @Builder
   jitAclBanner() {
     Row({ space: 8 }) {
-      Text('当前签名未授予 ALLOW_WRITABLE_CODE_MEMORY (JIT ACL)，启动游戏将被系统拦截；真机请使用 HoKit / DevEco 带 ACL 签名')
+      Text('当前签名未授予 ALLOW_WRITABLE_CODE_MEMORY；即便已授权，release 签名在手机上仍可能被内核拒绝，详见设置页与 docs/ohos-quirks.md')
         .fontSize(this.isShortViewport() ? 10 : 11)
         .fontColor(this.theme.err)
         .maxLines(1)

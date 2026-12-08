@@ -1130,11 +1130,18 @@ int prot_of(uint32_t flags) {
 
 // Make every PT_LOAD segment of `o` match its final protection, then drop
 // PT_GNU_RELRO to read-only. Returns false when an EXECUTABLE segment could not
-// be made executable: on HarmonyOS that means the HAP's signing profile does not
-// carry ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY, so the kernel refuses
-// the RW->RX transition (EACCES/EPERM). The caller MUST NOT run initialisers in
-// that case; jumping into a writable mapping faults with SEGV_ACCERR inside an
-// unnamed anonymous region, which is indistinguishable from a real engine crash.
+// be made executable.
+//
+// Measured on HarmonyOS 7.0 phones (see docs/ohos-quirks.md §2): the kernel
+// refuses `RW -> RX` on anonymous memory with EINVAL even when the access token
+// reports ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY as granted. A
+// release-signed package is refused on phones, while a debug-signed package of
+// the same code is allowed on some of them. Do not attribute this to a missing
+// ACL: a HAP without the declaration behaves identically.
+//
+// The caller MUST NOT run initialisers in that case; jumping into a writable
+// mapping faults with SEGV_ACCERR inside an unnamed anonymous region, which is
+// indistinguishable from a real engine crash.
 bool protect_object(Impl *o, std::string *err) {
     bool ok = true;
     for (int i = 0; i < o->eh->e_phnum; i++) {
@@ -1157,7 +1164,8 @@ bool protect_object(Impl *o, std::string *err) {
         const std::string what = "mprotect RX failed for " + o->pub.soname + ": " +
                                  strerror(saved_errno) +
                                  " (errno=" + std::to_string(saved_errno) +
-                                 "; check ALLOW_WRITABLE_CODE_MEMORY ACL in signing profile)";
+                                 "; the platform refused an executable anonymous mapping; "
+                                 "the ACL may still report granted -- see docs/ohos-quirks.md)";
         logf_error("%s [seg=%p len=%zu flags=0x%x]", what.c_str(), seg, len,
                    (unsigned)p.p_flags);
         if (ok && err != nullptr && err->empty()) *err = what;
