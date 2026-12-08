@@ -12,6 +12,15 @@
 
 基于 Godot 4.5.1 + OpenHarmony Vulkan 后端与 CoreCLR 运行时，通过单 HAP 与进程内 ELF 加载器，在 HarmonyOS 手机、平板与 PC 上原生运行《杀戮尖塔 2》，支持原版模组与好友联机。
 
+> ⚠️ **兼容性警告（先读这条）**
+>
+> 手机端只有**部分较新设备**允许应用申请**可执行匿名内存**——JIT 与进程内 ELF 装载器都依赖它。在 release 签名下，
+> 实测的多款手机都被内核拒绝（`mprotect(RW→RX)` 返回 `EINVAL`），**平板与二合一不受影响**。
+>
+> - `deviceTypes` 仍保留 `phone`：部分设备可正常运行，其余设备至少能安装并启动启动器；
+> - 因限制来自系统策略而非本应用，**后续暂不把手机兼容作为发布承诺**，也不再为手机单独适配；
+> - 逐机型实测与失败证据见 **[docs/device-matrix.md](docs/device-matrix.md)**。
+
 [实机画面](#实机画面) · [HSL 3.1 与测试矩阵](#hsl-31与测试矩阵) · [快速上手](#快速上手) · [联机与原版模组](#联机与原版模组) · [路线规划](#路线规划) · [开发者文档](#开发者文档)
 
 <br />
@@ -56,11 +65,27 @@
 
 ### 兼容性与实测矩阵
 
-**结论先行**：手机端只有部分较新设备允许应用申请**可执行匿名内存**（JIT 与自研 ELF 装载器都依赖它）；在 release 签名下实测的多款手机都被内核拒绝（`mprotect(RW→RX)` 返回 `EINVAL`），平板与二合一不受影响。
+“可执行内存”两列是能否运行 C# 运行时的**判定项**（`mprotect(匿名页, RW→RX)`）；“运行情况”列记录实际装机结果。
+✅ 通过 · ❌ 被拒（`EINVAL`）· ⭕ 未测（按同类别推断）· — 不适用。
 
-- 清单里的 `deviceTypes` **仍保留 `phone`**：部分设备可以正常运行，其余设备至少能安装并启动启动器；
-- 因该限制来自系统策略而非本应用，**后续暂不把手机兼容作为发布承诺**，也不再为此做专门适配；
-- 逐机型实测结果、失败证据与判定标准见 **[docs/device-matrix.md](docs/device-matrix.md)**；
+| 设备 | 类型 | 系统 | 可执行内存（release） | 可执行内存（debug） | 运行情况 |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| MateBook Pro S | PC / 2in1 | API 26 | — | ✅ | 完整游戏 + 4 个 DLL Mod + 好友大厅 |
+| MateBook Fold S（SPN-W52） | 2in1 | 7.0.0.109 | ✅ | ⭕ | — |
+| MatePad Air（WKI-W10） | 平板 | 7.0.0.111 | ✅ | ⭕ | — |
+| MatePad Mini（MLR-AL10） | 平板 | 6.1.0.125 | ✅ | ⭕ | 着色器渲染通过 |
+| Mate 90（HLS-AL00） | 手机 | 7.0.0.111 | ❌ | ✅ | debug 签名可进主界面 |
+| Mate 90 Air（SUP-AL91） | 手机 | 7.0.0.111 | ❌ | ✅ | — |
+| OSTA O1 Pro（ACO-AL00） | 手机 | 7.0.0.111 | ❌ | ✅ | — |
+| Mate 90 Pro Max（CMM-AL00） | 手机 | 7.0.0.111 | ❌ | ⭕ | — |
+| Pura 90 Pro Max（SCA-AL00） | 手机 | 7.0.0.105 | ❌ | ⭕ | — |
+| Pura 90 Plus | 手机 | — | ❌ | ❌ | — |
+| 畅享 100 Pro Max | 手机 | — | ❌ | ❌ | — |
+| Mate 80 Pro | 手机 | — | ❌ | ❌ | — |
+| Mate 80 | 手机 | — | ❌ | ❌ | — |
+| nova 16 | 手机 | — | ❌ | ❌ | — |
+| x86_64 模拟器 | 模拟器 | — | — | — | 不支持（缺 ARM64 原生库，`9568347`） |
+
 - **系统要求**：最低 API 20（HarmonyOS 6.0），`targetSdkVersion` 23；HarmonyOS 5.x 会被 `bm install` 拒绝；x86_64 模拟器因缺少 ARM64 原生库会报 `9568347`。
 - **已验证 Mod（MateBook Pro S）**：`BaseLib`、`BaseLibCompatibilityHelper`、`RitsuLib v0.6.16`、`LexNinja2`（4 个 DLL Mod 同局共存无冲突）、`HslLanMultiplayer`、`LieRenTVmod`（PCK 资源 Mod）。
 - **已知无害日志噪声**：`dxgi.dll` 缺失、`text_server_adv` 字体缓存警告及 `Sentry` GDExtension 报错均为非阻塞项，不影响运行。

@@ -19,6 +19,7 @@ CoreCLR 能否 JIT，也就是 C# 游戏与 .NET mod 能否运行。
 
 | 设备 | 型号 | 类型 | 系统 | release 签名 | debug 签名 |
 |---|---|---|---|---|---|
+| MateBook Pro S | — | 2in1 | API 26 | — | ✅ 3.1 实测：完整游戏 + 4 个 DLL Mod |
 | MateBook Fold S | SPN-W52 | 2in1 | 7.0.0.109 | ✅通过 | ⭕预测通过 |
 | MatePad Air | WKI-W10 | 平板 | 7.0.0.111 | ✅通过 | ⭕预测通过 |
 | MatePad Mini | MLR-AL10 | 平板 | 6.1.0.125 | ✅通过 | ⭕预测通过 |
@@ -32,6 +33,7 @@ CoreCLR 能否 JIT，也就是 C# 游戏与 .NET mod 能否运行。
 | Mate 80 Pro | — | 手机 | — | ❌ `EINVAL` | ❌ `EINVAL` |
 | Mate 80 | — | 手机 | — | ❌ `EINVAL` | ❌ `EINVAL` |
 | nova 16 | — | 手机 | — | ❌ `EINVAL` | ❌ `EINVAL` |
+| x86_64 模拟器 | — | 模拟器 | — | — | —（缺 ARM64 原生库，`9568347`） |
 
 补充：合并运行时形态（`libcoreclr.so` 等全部在 HAP `libs/`、无 ELF 装载器）在 release 手机
 上同样失败，卡在 PAL 提交 RWX 页：
@@ -40,6 +42,8 @@ CoreCLR 能否 JIT，也就是 C# 游戏与 .NET mod 能否运行。
 [pal-ohos] VIRTUALCommitMemory mprotect FAILED ... nProtect=7 ... errno=22
 [fatal] signal 11 si_code=2 addr=0x5d77700000
 ```
+
+README 的兼容性警告与矩阵与本文保持一致；README 只列结论，逐机型证据、复现方法与判据留在本文。
 
 ## 2. 从数据能得出的规律
 
