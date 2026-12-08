@@ -10,7 +10,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/cocolinfff/HSL?style=flat-square&label=Releases)](https://github.com/cocolinfff/HSL/releases/tag/3.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2EA043?style=flat-square)](LICENSE)
 
-基于 Godot 4.5.1 + OpenHarmony Vulkan 后端与 CoreCLR 运行时，通过单 HAP 与进程内 ELF 加载器，在 HarmonyOS 手机、平板与 PC 上原生运行《杀戮尖塔 2》，支持原版模组与好友联机。
+基于 Godot 4.5.1 + OpenHarmony Vulkan 后端与 CoreCLR 运行时，通过单 HAP 与进程内 ELF 加载器，在 HarmonyOS 手机\*（部分）、平板与 PC 上原生运行《杀戮尖塔 2》，支持原版模组与好友联机。
 
 > ⚠️ **兼容性警告（先读这条）**
 >
