@@ -487,7 +487,8 @@ def sign_app(app: Path, args) -> tuple[Path, dict]:
         pack_cmd = [java(), "-jar", pack_tool, "--mode", "app",
                     "--hap-path", str(hap_signed),
                     "--pack-info-path", str(work / "pack.info"),
-                    "--out-path", str(packed), "--force", "true"]
+                    "--out-path", str(packed), "--force", "true",
+                    "--replace-pack-info", "false"]
         if (work / "pac.json").is_file():
             pack_cmd += ["--pac-json-path", str(work / "pac.json")]
         run(pack_cmd)
@@ -503,6 +504,10 @@ def sign_app(app: Path, args) -> tuple[Path, dict]:
                       alias=args.alias, alg=alg, store_pwd=store_pwd,
                       key_pwd=key_pwd, in_form="zip", secrets=secrets)
 
+        # Rewriting the HAP's pack.info during repacking strips its signing block.
+        with zipfile.ZipFile(SIGNED_APP) as z:
+            if z.read(hap_signed.name) != hap_signed.read_bytes():
+                die("signed App Pack did not preserve the signed HAP")
         info = verify_signature(tool, SIGNED_APP, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
