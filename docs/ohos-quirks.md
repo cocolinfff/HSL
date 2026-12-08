@@ -14,8 +14,9 @@
 | `mmap(PROT_READ, fd)` 源文件 + 匿名 `mmap` 段 + `mprotect(PROT_EXEC)` | ✅（见 §2） |
 
 内核在 `MAP_XPM` 里校验可执行页的代码签名，数据目录的 `.so` 不能走系统加载器。由此推出
-3.0 的唯一合规路径：**自己映射**（`hsl_elf_loader`，见 `architecture.md` §2）。需要
-`ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY`，否则匿名页 `mprotect(PROT_EXEC)` 失败。
+3.0 的唯一合规路径：**自己映射**（`hsl_elf_loader`，见 `architecture.md` §2）。这条路要求
+匿名页能做可执行转换；`ALLOW_WRITABLE_CODE_MEMORY` 只是必要条件，实测上架用的 release
+签名在手机上仍会被内核拒绝，见 §2.1。
 
 ## 2. 可执行内存：匿名 RWX 可以，文件页 RX 不行
 
@@ -30,6 +31,60 @@
 结论：只拒绝**文件页**可执行。这决定了 CoreCLR 的两个默认策略都不可用（W^X 关闭时它对镜像页
 做 `mprotect(RWX)`；W^X 打开时它走 memfd 双映射），因此必须用打过补丁的 CoreCLR
 （见 `building.md` §5.1），并且必须声明 `ALLOW_WRITABLE_CODE_MEMORY`。
+
+### 2.1 上表只对 debug 签名成立（HarmonyOS 7.0 手机实测）
+
+同一份探针（`loader/execmem-probe`，`scripts/build_execmem_variants.py` 构建）在
+Mate 90（HLS-AL00，OpenHarmony-7.0.0.111）上，只有**签名形态**改变、代码完全相同：
+
+| 项 | A: release + 声明 ACL | B: release + 不声明 | C: debug + 声明 ACL |
+|---|---|---|---|
+| `ALLOW_WRITABLE_CODE_MEMORY` 查询 | `granted=yes` | `granted=no (state=-1)` | `granted=yes` |
+| 匿名 RW → RX | ❌ `EINVAL` | ❌ `EINVAL` | ✅ |
+| 匿名 RWX 直接 mmap | ❌ `EINVAL` | ❌ `EINVAL` | ✅ |
+| 匿名 `PROT_NONE` → RWX | ❌ `EINVAL` | ❌ `EINVAL` | ✅ |
+| memfd 四种（含直接 RX、`MAP_FIXED` 换视图） | ❌ `EACCES` | ❌ `EACCES` | ❌ `EACCES` |
+| `dlopen` HAP 内 `libs/arm64-v8a/*.so` 并调用 | ✅ 返回 42 | ✅ 返回 42 | ✅ 返回 42 |
+| HAP 内文件直接 `mmap(PROT_READ\|PROT_EXEC)` | ✅ | ✅ | ✅ |
+| HAP 内文件 `MAP_PRIVATE` RW → RX | ❌ `EPERM` | ❌ `EPERM` | ❌ `EPERM` |
+| 沙盒副本同名文件（`filesDir/dl/`） | ❌ `EACCES` | ❌ `EACCES` | ❌ `EACCES` |
+
+由此得出三条硬结论：
+
+1. **声明该权限不影响内核行为。** A 与 B 的唯一差别是访问令牌里有没有这条 ACL，所有
+   `mprotect`/`mmap` 结果逐项相同。不要再把 `EINVAL` 归因为“签名缺 ACL”。
+2. **决定因素是签名形态，不是机型也不是代码。** 同一台手机、同一份 HAP 内容，debug 签名
+   可以匿名 `RW→RX`，release 签名被拒。这解释了“3.1 能跑、3.2 不能”：能跑的 3.1 是
+   HoKit debug 侧载包；上架的 release 包在手机上会卡在 `end_batch()`。
+3. **文件页可执行只对 HAP 成员成立。** `dlopen` HAP 里的 `.so`、以及直接给 HAP 文件映射
+   `PROT_EXEC` 都成功；同一份字节复制到沙盒后 `dlopen`/`mmap` 全部 `EACCES`。所以“复制到
+   沙盒再自己映射”这条路在 release + 手机上是死路，`hsl_elf_loader` 无法靠放宽检查救活。
+
+对产品的含义：手机 + release 签名下不可能跑 CoreCLR JIT（.NET 没有解释器），所以要么把
+手机从 release 的设备范围里去掉，要么改成“可执行字节全部来自 HAP”的形态（对 C# 而言即整包
+AOT，且放弃需要动态代码的 mod 机制）。
+
+### 2.2 “把运行时放进 HAP” 也救不了 C#（实测）
+
+按“合并 HAP”形态（`libcoreclr.so` / `libclrjit.so` / `libgodot.so` 全在
+`libs/arm64-v8a/`，系统加载器 `dlopen`，托管 DLL 从 rawfile 解到沙盒，无 ELF 装载器）
+在手机上用 release 签名运行 CoreCLR 探针，崩溃回收后拿到的日志是：
+
+```
+[pal-ohos] VIRTUALCommitMemory mprotect FAILED addr=0x5d77700000 size=0x1000
+          nProtect=7 flProtect=0x40 flAlloc=0x1000 errno=22 (Invalid argument)
+[fatal] signal 11 si_code=2 addr=0x5d77700000 pc=0x...(ld-musl-aarch64.so.1+0x147b38)
+```
+
+要点：
+
+- `nProtect=7` 是 RWX：CoreCLR 即使关掉 W^X（`DOTNET_EnableWriteXorExecute=0`），仍要向
+  匿名页申请可执行权限，与 §2.1 的 A/C 结论一致；
+- PAL 拿不到该权限后没有优雅退出，而是在同一地址上 `SEGV_ACCERR`，所以现象是“点一下闪退”；
+- 换签名形态（debug）即可越过这一步，说明差异仍在签名策略，与打包方式无关。
+
+因此“手机 + release”对 C# 是死路：**合并 HAP 只解决装载，不解决 JIT**。手机端若仍要出货，
+只能是无需 JIT 的运行时（Godot GDScript 一类，资源 `.pck` mod 可用，.NET DLL mod 不可用）。
 
 ## 3. CFI shadow：`ld-musl` 的 2 GiB `PROT_NONE` 表
 
