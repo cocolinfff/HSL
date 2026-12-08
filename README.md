@@ -56,13 +56,11 @@
 
 ### 兼容性与实测矩阵
 
-| 设备 / 平台 | 形态 | 着色器渲染 | 游戏运行（无 Mod） | Mod 加载 | Steam 联机 |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| MateBook Pro S（API 26） | PC / 2in1 | ✅ 通过 | ✅ 完整游戏 | ✅ 通过 | ⚠️ 已进好友大厅（未测完整对局） |
-| Mate 90 Pro | 手机 | ✅ 通过 | ✅ 进入主界面并可游玩 | ⬜ 未测 | ⬜ 未测 |
-| MatePad Mini | 平板 | ✅ 通过 | ⬜ 未测 | ⬜ 未测 | ⬜ 未测 |
-| x86_64 模拟器 | 模拟器 | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 | ❌ 不支持 |
+**结论先行**：手机端只有部分较新设备允许应用申请**可执行匿名内存**（JIT 与自研 ELF 装载器都依赖它）；在 release 签名下实测的多款手机都被内核拒绝（`mprotect(RW→RX)` 返回 `EINVAL`），平板与二合一不受影响。
 
+- 清单里的 `deviceTypes` **仍保留 `phone`**：部分设备可以正常运行，其余设备至少能安装并启动启动器；
+- 因该限制来自系统策略而非本应用，**后续暂不把手机兼容作为发布承诺**，也不再为此做专门适配；
+- 逐机型实测结果、失败证据与判定标准见 **[docs/device-matrix.md](docs/device-matrix.md)**；
 - **系统要求**：最低 API 20（HarmonyOS 6.0），`targetSdkVersion` 23；HarmonyOS 5.x 会被 `bm install` 拒绝；x86_64 模拟器因缺少 ARM64 原生库会报 `9568347`。
 - **已验证 Mod（MateBook Pro S）**：`BaseLib`、`BaseLibCompatibilityHelper`、`RitsuLib v0.6.16`、`LexNinja2`（4 个 DLL Mod 同局共存无冲突）、`HslLanMultiplayer`、`LieRenTVmod`（PCK 资源 Mod）。
 - **已知无害日志噪声**：`dxgi.dll` 缺失、`text_server_adv` 字体缓存警告及 `Sentry` GDExtension 报错均为非阻塞项，不影响运行。
