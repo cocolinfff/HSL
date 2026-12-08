@@ -14,20 +14,22 @@
 
 > ⚠️ **兼容性警告（先读这条）**
 >
-> 手机端只有**部分较新设备**允许应用申请**可执行匿名内存**——JIT 与进程内 ELF 装载器都依赖它。在 release 签名下，
-> 实测的多款手机都被内核拒绝（`mprotect(RW→RX)` 返回 `EINVAL`），**平板与二合一不受影响**。
+> 手机端只有**部分较新设备**允许应用申请**可执行匿名内存**：IT 与进程内 ELF 装载器都依赖它。在 release 签名下，实测的多款手机都被内核拒绝（`mprotect(RW→RX)` 返回 `EINVAL`），**平板与PC不受影响**。
 >
-> - `deviceTypes` 仍保留 `phone`：部分设备可正常运行，其余设备至少能安装并启动启动器；
-> - 因限制来自系统策略而非本应用，**后续暂不把手机兼容作为发布承诺**，也不再为手机单独适配；
-> - 逐机型实测与失败证据见 **[docs/device-matrix.md](docs/device-matrix.md)**。
+> - `deviceTypes` 仍保留 `phone`：部分设备可正常运行，其余设备至少能安装并启动启动器； 限制来自系统策略而非本应用
 
-[实机画面](#实机画面) · [HSL 3.1 与测试矩阵](#hsl-31与测试矩阵) · [快速上手](#快速上手) · [联机与原版模组](#联机与原版模组) · [路线规划](#路线规划) · [开发者文档](#开发者文档)
+[实机画面](#实机画面) · [兼容性测试](#兼容性测试) · [快速上手](#快速上手) · [联机与原版模组](#联机与原版模组) · [路线规划](#路线规划) · [开发者文档](#开发者文档)
 
 <br />
 
 <img src="docs/assets/launcher.jpg" alt="HSL 3.1 启动器主界面" width="880" />
 
-<sub>HSL 3.1 启动器主界面</sub>
+<sub>启动器主界面</sub>
+
+| 资产 | 体积 | 说明 |
+| :--- | ---: | :--- |
+| `hsl-launcher-unsigned.hap`（`com.sts2ohos.hsl`） | **~3.7 MiB** | 启动器  |
+| `hsl-runtime-coreclr.zip` | **~66.6 MiB** | 运行时 |
 
 </div>
 
@@ -52,43 +54,29 @@
 
 ---
 
-## HSL 3.1 与测试矩阵
+## 兼容性测试
 
-单 HAP + 共享运行时 ZIP 架构，三端共用安装包与运行时（底层细节见 [RELEASE.md](RELEASE.md) 与 [docs/architecture.md](docs/architecture.md)）：
+> 其中，Debug签为走第三方启动器（Hokit、轻启等）自签可运行状态，Release签为上架后可运行状态。
+✅ 通过 · ❌ 被拒（`EINVAL`）· ⭕ 未测（推断可运行或反馈可运行）
 
-| 资产 | 体积 | 说明 |
-| :--- | ---: | :--- |
-| `hsl-launcher-unsigned.hap`（`com.sts2ohos.hsl`） | **~3.7 MiB** | 启动器 + `GameAbility`（`phone / tablet / 2in1`），内置 ELF 加载器与 `OHAudio` 桥接 |
-| `hsl-runtime-coreclr.zip` | **~66.6 MiB** | Godot 4.5.1 引擎 + CoreCLR + 187 个托管程序集（三端共用，与 3.0 一致） |
-
-- **三端适配与优化**：手机走零权限沙盒（`<filesDir>/HSL`）与紧凑布局，平板 / PC 走 `<Download>/HSL`；默认开启粒子裁剪、异步 PSO、VFX 预热与 GC 优化，支持 JIT ACL 检测与符号化崩溃日志。
-
-### 兼容性与实测矩阵
-
-“可执行内存”两列是能否运行 C# 运行时的**判定项**（`mprotect(匿名页, RW→RX)`）；“运行情况”列记录实际装机结果。
-✅ 通过 · ❌ 被拒（`EINVAL`）· ⭕ 未测（按同类别推断）· — 不适用。
-
-| 设备 | 类型 | 系统 | 可执行内存（release） | 可执行内存（debug） | 运行情况 |
+| 设备 | 类型 | 系统 | Debug签 | Release签 | 运行情况 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| MateBook Pro S | PC / 2in1 | API 26 | — | ✅ | 完整游戏 + 4 个 DLL Mod + 好友大厅 |
-| MateBook Fold S（SPN-W52） | 2in1 | 7.0.0.109 | ✅ | ⭕ | — |
-| MatePad Air（WKI-W10） | 平板 | 7.0.0.111 | ✅ | ⭕ | — |
-| MatePad Mini（MLR-AL10） | 平板 | 6.1.0.125 | ✅ | ⭕ | 着色器渲染通过 |
-| Mate 90（HLS-AL00） | 手机 | 7.0.0.111 | ❌ | ✅ | debug 签名可进主界面 |
-| Mate 90 Air（SUP-AL91） | 手机 | 7.0.0.111 | ❌ | ✅ | — |
-| OSTA O1 Pro（ACO-AL00） | 手机 | 7.0.0.111 | ❌ | ✅ | — |
-| Mate 90 Pro Max（CMM-AL00） | 手机 | 7.0.0.111 | ❌ | ⭕ | — |
-| Pura 90 Pro Max（SCA-AL00） | 手机 | 7.0.0.105 | ❌ | ⭕ | — |
+| MateBook Pro S | PC / 2in1 | API 26 | ✅ | ✅ | 完整测试 |
+| MateBook Fold S（SPN-W52） | 2in1 | 7.0.0.109 | ✅ | ✅ | — |
+| MatePad Air（WKI-W10） | 平板 | 7.0.0.111 | ✅ | ✅ | — |
+| MatePad Mini（MLR-AL10） | 平板 | 6.1.0.125 | ✅ | ✅ | — |
+| Mate 90（HLS-AL00） | 手机 | 7.0.0.111 | ✅ | ❌ | — |
+| Mate 90 Air（SUP-AL91） | 手机 | 7.0.0.111 | ✅ | ❌ | — |
+| OSTA O1 Pro（ACO-AL00） | 手机 | 7.0.0.111 | ✅ | ❌ | — |
+| Mate 90 Pro Max（CMM-AL00） | 手机 | 7.0.0.111 | ⭕ | ❌ | — |
+| Pura 90 Pro Max（SCA-AL00） | 手机 | 7.0.0.105 | ⭕ | ❌ | — |
 | Pura 90 Plus | 手机 | — | ❌ | ❌ | — |
 | 畅享 100 Pro Max | 手机 | — | ❌ | ❌ | — |
 | Mate 80 Pro | 手机 | — | ❌ | ❌ | — |
 | Mate 80 | 手机 | — | ❌ | ❌ | — |
 | nova 16 | 手机 | — | ❌ | ❌ | — |
-| x86_64 模拟器 | 模拟器 | — | — | — | 不支持（缺 ARM64 原生库，`9568347`） |
 
-- **系统要求**：最低 API 20（HarmonyOS 6.0），`targetSdkVersion` 23；HarmonyOS 5.x 会被 `bm install` 拒绝；x86_64 模拟器因缺少 ARM64 原生库会报 `9568347`。
 - **已验证 Mod（MateBook Pro S）**：`BaseLib`、`BaseLibCompatibilityHelper`、`RitsuLib v0.6.16`、`LexNinja2`（4 个 DLL Mod 同局共存无冲突）、`HslLanMultiplayer`、`LieRenTVmod`（PCK 资源 Mod）。
-- **已知无害日志噪声**：`dxgi.dll` 缺失、`text_server_adv` 字体缓存警告及 `Sentry` GDExtension 报错均为非阻塞项，不影响运行。
 
 ---
 
@@ -97,9 +85,6 @@
 ### 1. 签名与安装
 
 从 [3.1 Release](https://github.com/cocolinfff/HSL/releases/tag/3.1) 下载 `hsl-launcher-unsigned.hap`，使用 **[HoKit](https://github.com/yabi-zzh/HoKit)** 或个人证书自签名（见 [docs/building.md](docs/building.md#8-签名与安装)）。
-
-> [!NOTE]
-> 签名 profile **须包含 `ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY`（JIT ACL）**（华为云调试默认签名不含此权限）。从 3.0 升级直接 `hdc install -r` 覆盖安装，存档与运行时保留。
 
 ### 2. 一键安装运行时与游戏包
 
@@ -148,13 +133,13 @@
 
 以下为后续探索方向，顺序代表当前优先级，不构成版本或时间承诺：
 
-1. **完善手机 / 平板兼容性与测试**：扩大设备覆盖，持续验证安装、运行稳定性与不同屏幕形态下的体验。
-2. **拓展 Godot 3 运行时**：探索支持《土豆兄弟》（Brotato），并补充运行效果截图（图 1）。
+1. <del>**完善手机 / 平板兼容性与测试**：扩大设备覆盖，持续验证安装、运行稳定性与不同屏幕形态下的体验。</del> **很遗憾，我感觉短期内大部分华为移动端设备都兼容不了....隐忍....**
+2. **拓展 Godot 3 运行时**：探索支持《土豆兄弟》（Brotato），并补充运行效果截图。
 
    <p align="center">
    <img src="docs/assets/roadmap-godot3-brotato.png" alt="HarmonyOS 上使用 Godot 3 运行《土豆兄弟》" width="880" />
    <br />
-   <sub>图 1：Godot 3 运行《土豆兄弟》效果</sub>
+   <sub>Godot 3 运行《土豆兄弟》效果</sub>
    </p>
 
 3. **探索 MonoGame / FNA / XNA 系运行时**：评估对 tModLoader、Celeste 等游戏的支持可能。
