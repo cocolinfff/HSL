@@ -89,6 +89,9 @@ UNSIGNED_APP = PROJECT_OUT / "launcher-default-unsigned.app"
 SIGNED_APP = PROJECT_OUT / "launcher-default-signed.app"
 
 ALLOWED_LIB = launcher.ALLOWED_LIB          # libentry.so
+# Known device classes. A build may ship any non-empty subset: devices
+# outside the measured working set (docs/device-matrix.md) must not be
+# offered a package that cannot run.
 DEVICE_TYPES = ["phone", "tablet", "2in1"]
 DEFAULT_BUNDLE = env.BUNDLE_LAUNCHER
 
@@ -318,8 +321,11 @@ def verify_app(app: Path, want_debug: bool = False) -> dict:
             f"(buildMode=release is required for AGC)")
     if fields["compileSdkType"] != "HarmonyOS":
         die(f"compileSdkType={fields['compileSdkType']!r}, expected 'HarmonyOS'")
-    if fields["deviceTypes"] != DEVICE_TYPES:
-        die(f"deviceTypes={fields['deviceTypes']}, expected {DEVICE_TYPES}")
+    types = fields["deviceTypes"] or []
+    unknown = [t for t in types if t not in DEVICE_TYPES]
+    if not types or unknown:
+        die(f"deviceTypes={types} is not a usable subset of {DEVICE_TYPES}")
+    print(f"  deviceTypes        {types}")
     if [n for n, _ in libs] != [f"libs/arm64-v8a/{ALLOWED_LIB}"]:
         die(f"libs/ must be exactly libs/arm64-v8a/{ALLOWED_LIB}, found {[n for n, _ in libs]}")
     if dll:
