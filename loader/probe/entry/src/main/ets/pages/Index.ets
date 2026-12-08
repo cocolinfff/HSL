@@ -7,29 +7,32 @@ import { common } from '@kit.AbilityKit';
 struct Index {
   @State result: string = 'idle';
   @State detail: string = '';
+  @State report: string = '';
   @State running: boolean = false;
   context = this.getUIContext().getHostContext() as common.UIAbilityContext;
   resMgr: resourceManager.ResourceManager = this.context.resourceManager;
 
-  aboutToAppear(): void {
-    this.run();
-  }
-
+  // Deliberately NOT in aboutToAppear: the probe runs a full CoreCLR bring-up on
+  // the UI thread, and doing that while the first frame is still pending is what
+  // makes the system put up its own "not responding" sheet. The user starts it.
   private run(): void {
     if (this.running) {
       return;
     }
     this.running = true;
     this.result = 'running...';
-    this.detail = 'files/probe.log + hilog tag HslProbe';
+    this.detail = '';
+    this.report = '';
     try {
       probe.setResourceManager(this.resMgr);
       probe.setEnv(AppStorage.get<string>('probeEnv') ?? '');
-      const rc: number = probe.runProbe();
-      this.result = rc === 49 ? 'PASS  coreclr + Harmony detour' : ('FAIL  rc=' + rc);
-      this.detail = rc === 49
-        ? 'CoreCLR initialized, JIT ran, Harmony prefix/postfix hit.'
-        : 'Read files/probe.log and files/stderr.log (hdc pull) for the failing stage.';
+      // runReport returns the resolved files dir, the return code and both log
+      // tails, so nothing depends on guessing where the native side wrote.
+      const text: string = probe.runReport();
+      this.report = text;
+      const first: string = text.split('\n')[0];
+      this.result = first.startsWith('rc=49') ? 'PASS  coreclr + Harmony detour' : 'FAIL';
+      this.detail = first;
     } catch (e) {
       this.result = 'THREW';
       this.detail = JSON.stringify(e);
@@ -39,20 +42,28 @@ struct Index {
 
   build() {
     Column() {
-      Text('HSL Phase 0 — CoreCLR probe').fontSize(28).fontWeight(FontWeight.Bold)
-      Text('libcoreclr.so (JIT) + 0Harmony detour inside the OHOS sandbox')
-        .fontSize(15).fontColor('#888').margin({ top: 8, bottom: 28 })
+      Text('HSL Phase 0 — CoreCLR probe').fontSize(20).fontWeight(FontWeight.Bold)
+        .margin({ top: 10 })
+      Text('libcoreclr.so + libclrjit.so inside libs/ — no unpack, no ELF loader')
+        .fontSize(11).fontColor('#888').margin({ top: 4, bottom: 8 })
 
-      Text(this.result).fontSize(24)
+      Text(this.result).fontSize(18)
         .fontColor(this.result.startsWith('PASS') ? '#2e7d32' : (this.result.startsWith('FAIL') ? '#c62828' : '#666'))
-        .margin({ bottom: 12 })
-      Text(this.detail).fontSize(13).fontColor('#888').textAlign(TextAlign.Center).padding({ left: 24, right: 24 })
+      Text(this.detail).fontSize(11).fontColor('#444').textAlign(TextAlign.Center)
+        .padding({ left: 12, right: 12, top: 2, bottom: 6 })
 
-      Button(this.running ? 'Running…' : 'Run again', { type: ButtonType.Capsule })
+      Button(this.running ? 'Running…' : (this.report.length > 0 ? 'Run again' : 'Run probe'),
+        { type: ButtonType.Capsule })
         .onClick(() => this.run())
-        .width(240).height(48).margin({ top: 28 })
+        .width(180).height(36).margin({ bottom: 6 })
+
+      Scroll() {
+        Text(this.report.length > 0 ? this.report : 'Tap Run probe — the report appears here.')
+          .fontSize(10).fontFamily('monospace').width('100%')
+      }
+      .layoutWeight(1).width('100%').padding(6)
+      .backgroundColor('#F2F2F2').borderRadius(6)
     }
-    .width('100%').height('100%')
-    .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center)
+    .width('100%').height('100%').padding(10)
   }
 }

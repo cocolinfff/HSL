@@ -550,6 +550,12 @@ void apply_probe_cfg(const std::string &files) {
     fclose(f);
 }
 
+#include <setjmp.h>
+
+sigjmp_buf g_recover;
+volatile sig_atomic_t g_guarded = 0;
+volatile sig_atomic_t g_fault_sig = 0;
+
 void crash_handler(int sig, siginfo_t *info, void *uctx) {
     char msg[256];
     unsigned long sysnr = 0;
@@ -610,6 +616,14 @@ void crash_handler(int sig, siginfo_t *info, void *uctx) {
             (void)fault_pc;
             return;
         }
+    }
+
+    // A diagnostic run must survive its subject crashing: when the guarded
+    // region is active, report the fault through the log and hand control back
+    // to the caller instead of taking the whole app down.
+    if (g_guarded) {
+        g_fault_sig = sig;
+        siglongjmp(g_recover, 1);
     }
 
     signal(sig, SIG_DFL);
@@ -744,8 +758,10 @@ int run_probe(NativeResourceManager *rm) {
     // Trace every mapping PAL/GC performs; the shim writes them to this file.
     setenv("HSL_TRACE_MMAP", (std::string(files) + "/mm.log").c_str(), 1);
     setenv("HSL_SKIP_ELF_SELFTEST", "1", 1);
-    setenv("HSL_TRACE_MMAP", (std::string(files) + "/mm.log").c_str(), 1);
-    setenv("HSL_TRACE_SYSCALL", (std::string(files) + "/sys.log").c_str(), 1);
+    // Syscall tracing stays OFF unless probe.cfg asks for it: the tracer forks and
+    // ptrace()s a child, and the sandbox refuses ptrace, so enabling it by default
+    // made every run fail with rc=-1 before CoreCLR was even loaded.
+    unsetenv("HSL_TRACE_SYSCALL");
     apply_probe_cfg(files);
     apply_env_spec();
 
@@ -956,12 +972,83 @@ napi_value js_run_probe(napi_env env, napi_callback_info info) {
     return ret;
 }
 
+// Same run, but the report is self-describing: the resolved files directory, the
+// return code, and the tail of both logs. The UI then shows the truth even when
+// the native side writes somewhere other than the ability's filesDir.
+std::string tail_of(const std::string &path, size_t limit) {
+    FILE *f = fopen(path.c_str(), "r");
+    if (f == nullptr) {
+        return std::string("(missing) ") + path;
+    }
+    std::string all;
+    char buf[4096];
+    size_t got = 0;
+    while ((got = fread(buf, 1, sizeof(buf), f)) > 0) {
+        all.append(buf, got);
+    }
+    fclose(f);
+    if (all.size() > limit) {
+        all = all.substr(all.size() - limit);
+    }
+    return all.empty() ? std::string("(empty)") : all;
+}
+
+// Returns the last line of `path` that contains `needle`, or an empty string.
+std::string last_line_with(const std::string &path, const char *needle) {
+    FILE *f = fopen(path.c_str(), "r");
+    if (f == nullptr) {
+        return std::string();
+    }
+    char buf[1024];
+    std::string found;
+    while (fgets(buf, sizeof(buf), f) != nullptr) {
+        if (strstr(buf, needle) != nullptr) {
+            found = buf;
+            while (!found.empty() && (found.back() == '\n' || found.back() == '\r')) {
+                found.pop_back();
+            }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+napi_value js_run_report(napi_env env, napi_callback_info info) {
+    (void)info;
+    // Run under a recovery point: CoreCLR calls abort()/faults when it cannot get
+    // executable memory, and a diagnostic must report that instead of vanishing.
+    g_fault_sig = 0;
+    g_guarded = 1;
+    int rc = 0;
+    if (sigsetjmp(g_recover, 1) == 0) {
+        rc = run_probe(g_rm);
+    } else {
+        rc = -200 - (int)g_fault_sig;
+    }
+    g_guarded = 0;
+
+    std::string report = "rc=" + std::to_string(rc) + "  files=" + g_files_dir + "\n";
+    const std::string fatal = last_line_with(g_files_dir + "/probe.log", "[fatal]");
+    if (g_fault_sig != 0) {
+        report += "CRASH signal=" + std::to_string((int)g_fault_sig) + "\n";
+    }
+    if (!fatal.empty()) {
+        report += fatal + "\n";
+    }
+    report += "\n--- probe.log tail ---\n" + tail_of(g_files_dir + "/probe.log", 1200);
+    report += "\n--- stderr.log tail ---\n" + tail_of(g_files_dir + "/stderr.log", 700);
+    napi_value ret = nullptr;
+    napi_create_string_utf8(env, report.c_str(), report.size(), &ret);
+    return ret;
+}
+
 } // namespace
 
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"setResourceManager", nullptr, js_set_resource_manager, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runProbe", nullptr, js_run_probe, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"runReport", nullptr, js_run_report, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setEnv", nullptr, js_set_env, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

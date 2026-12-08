@@ -1,0 +1,8 @@
+{
+  "modelVersion": "6.0.1",
+  "name": "hsl-execmem-probe",
+  "version": "1.0.0",
+  "description": "Minimal HSL executable memory diagnostic app",
+  "dependencies": {},
+  "devDependencies": {}
+}

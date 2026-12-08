@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.sts2ohos.hsl",
+    "vendor": "hsl",
+    "versionCode": 7000205,
+    "versionName": "3.2.0-execmem-test",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

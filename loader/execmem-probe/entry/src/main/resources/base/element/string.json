@@ -1,0 +1,8 @@
+{
+  "string": [
+    { "name": "app_name", "value": "HSL ExecMem Test" },
+    { "name": "module_desc", "value": "HSL executable memory diagnostic" },
+    { "name": "ability_desc", "value": "Tests writable-to-executable memory in this app process" },
+    { "name": "perm_download_reason", "value": "HSL 使用下载目录存放游戏数据。" }
+  ]
+}

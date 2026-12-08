@@ -1,0 +1,6 @@
+{
+  "name": "libhsl_exec_probe.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "HSL anonymous executable memory test"
+}
